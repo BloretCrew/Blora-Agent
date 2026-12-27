@@ -77,7 +77,7 @@ jobs:
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
-          "$PY" scripts/ci_test_guard.py --log test.log --serial-only --stall 90 --max-total 420 -- cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored
+          "$PY" scripts/ci_test_guard.py --log test.log --serial-only --stall 90 --max-total 420 -- cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored --nocapture
       - name: Smoke-test Unix background daemon CLI lifecycle
         if: runner.os == 'macOS' || runner.os == 'Linux'
         shell: bash
@@ -107,8 +107,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           try {
-            cargo test --locked -p blora-cli daemon_home_and_control_token_have_protected_current_user_only_acl
-            if ($LASTEXITCODE -ne 0) { throw "Windows owner-only ACL unit test failed" }
+            $aclOut = cargo test --locked -p blora-cli daemon_home_and_control_token_have_protected_current_user_only_acl 2>&1 | Out-String
+            Write-Output $aclOut
+            if ($LASTEXITCODE -ne 0) { throw "Windows owner-only ACL unit test failed:\n$aclOut" }
             cargo build --locked -p blora-cli
             if ($LASTEXITCODE -ne 0) { throw 'Windows CLI build failed' }
             $blora = (Resolve-Path 'target/debug/blora.exe').Path
@@ -135,6 +136,7 @@ jobs:
           } catch {
             $line = $_.InvocationInfo.ScriptLineNumber
             $msg = ($_.Exception.Message -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A')
+            if ($msg.Length -gt 4000) { $msg = $msg.Substring($msg.Length - 4000) }
             Write-Output "::error title=Windows owner-only ACL step failed::line $line : $msg"
             exit 1
           }

@@ -1,3 +1,4 @@
+
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
@@ -1573,8 +1574,21 @@ fn agent_403_pty() {
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&discovery).unwrap()).unwrap();
     let endpoint = record["endpoint"].as_str().unwrap().to_owned();
+    eprintln!("[agent_403] daemon started at {endpoint}");
+    let http = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(15))
+        .build();
+    let daemon_stderr = || {
+        stderr_text
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    };
     let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
-    let created: serde_json::Value = ureq::post(&format!("http://{endpoint}/api/sessions"))
+    let created: serde_json::Value = http
+        .post(&format!("http://{endpoint}/api/sessions"))
         .set("Authorization", &format!("Bearer {token}"))
         .send_json(serde_json::json!({
             "title":"agent-403-pty",
@@ -1584,6 +1598,7 @@ fn agent_403_pty() {
         .into_json()
         .unwrap();
     let session_id = created["id"].as_str().unwrap().to_owned();
+    eprintln!("[agent_403] session created: {session_id}");
     let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
         endpoint.parse().unwrap(),
         Some(token.clone()),
@@ -1606,6 +1621,7 @@ fn agent_403_pty() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    eprintln!("[agent_403] subagent completed: {}", agent.agent_id);
     let mut proxied = record;
 
     let pair = portable_pty::native_pty_system()
@@ -1651,6 +1667,7 @@ fn agent_403_pty() {
     };
     wait_for("agent-403-pty", &mut parser);
     wait_for("subagent:worker", &mut parser);
+    eprintln!("[agent_403] first viewer ready");
 
     let proxy = Agents403Proxy::start(
         endpoint.parse().unwrap(),
@@ -1674,6 +1691,7 @@ fn agent_403_pty() {
     send_to_pty(&mut writer, b"\x03");
     viewer.0.kill().unwrap();
     viewer.0.wait().unwrap();
+    eprintln!("[agent_403] first viewer closed, restarting with 403 proxy");
 
     let pair = portable_pty::native_pty_system()
         .openpty(PtySize {
@@ -1718,6 +1736,7 @@ fn agent_403_pty() {
     };
     wait_for("agent-403-pty", &mut parser);
     wait_for("subagent:worker", &mut parser);
+    eprintln!("[agent_403] second viewer attached");
     std::thread::sleep(Duration::from_millis(250));
     send_to_pty(&mut writer, b"/agents all\r");
     wait_for("子代理 · 共享工作区", &mut parser);
@@ -1728,14 +1747,17 @@ fn agent_403_pty() {
     send_to_pty(&mut writer, b"r");
     wait_for("错误：Agents API 权限不足（HTTP 403）", &mut parser);
     assert_eq!(proxy.resume_requests(), 0);
-    let events: serde_json::Value = ureq::get(&format!(
-        "http://{endpoint}/api/sessions/{session_id}/events/history"
-    ))
-    .set("Authorization", &format!("Bearer {token}"))
-    .call()
-    .unwrap()
-    .into_json()
-    .unwrap();
+    eprintln!("[agent_403] denied resume verified");
+    let events: serde_json::Value = http
+        .get(&format!(
+            "http://{endpoint}/api/sessions/{session_id}/events/history"
+        ))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    eprintln!("[agent_403] events history fetched");
     assert!(
         !events["events"]
             .as_array()
@@ -1757,10 +1779,12 @@ fn agent_403_pty() {
     }
     wait_for("worker  completed", &mut parser);
     wait_for("Agents API 权限已恢复，可重试控制", &mut parser);
-    send_to_pty(&mut writer, b"r");
-    wait_for("恢复 prompt", &mut parser);
+    eprintln!("[agent_403] reconnect refreshed details; pressing r");
+    press_until_screen(&mut writer, &rx, &mut parser, b"r", "恢复 prompt");
+    eprintln!("[agent_403] resume prompt visible");
     send_to_pty(&mut writer, b"retry from the PTY\r");
     wait_for("恢复请求已提交", &mut parser);
+    eprintln!("[agent_403] resume submitted");
     assert_eq!(proxy.resume_requests(), 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !client
@@ -1769,20 +1793,32 @@ fn agent_403_pty() {
         .iter()
         .any(|agent| agent.status == "completed")
     {
-        assert!(Instant::now() < deadline, "retry resume did not complete");
+        assert!(
+            Instant::now() < deadline,
+            "retry resume did not complete; daemon stderr: {}",
+            daemon_stderr()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    eprintln!("[agent_403] retry resume completed; stopping viewer and daemon");
     viewer.0.kill().unwrap();
     viewer.0.wait().unwrap();
+    eprintln!("[agent_403] viewer stopped; dropping proxy");
     drop(proxy);
-    ureq::post(&format!("http://{endpoint}/daemon/stop"))
+    eprintln!("[agent_403] proxy dropped; posting /daemon/stop");
+    http.post(&format!("http://{endpoint}/daemon/stop"))
         .set("X-Blora-Daemon-Control", &token)
         .send_json(serde_json::json!({"stop_running":false}))
         .unwrap();
+    eprintln!("[agent_403] /daemon/stop responded");
     let deadline = Instant::now() + Duration::from_secs(10);
     while daemon.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "daemon did not stop");
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not stop; daemon stderr: {}",
+            daemon_stderr()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
