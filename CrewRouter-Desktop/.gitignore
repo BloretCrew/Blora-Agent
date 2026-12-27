@@ -1,7 +1,0 @@
-node_modules/
-dist/
-staging/
-src/renderer/theme-assets/
-release/
-*.log
-.DS_Store

@@ -1,4 +1,0 @@
-- insert:
-    - id: crewrouter-agent-tools
-      name: '@bloret-crew/dsh-crewrouter'
-      config: {}

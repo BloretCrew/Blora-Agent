@@ -3,7 +3,7 @@
 'use strict';
 
 // Integration test for the Liquid Glass optics pipeline used by Intelligent UI:
-// loads the real public/js/liquid-optics.js and public/js/liquid-switch.js into a
+// loads the real web/liquid-optics.js and web/liquid-switch.js into a
 // VM sandbox alongside web/blora-ui-glass.js and web/blora-ui.js, and asserts:
 //   - glass panels and floating menus get an SVG feDisplacementMap lens (`--lens`)
 //   - segmented controls position their droplet over the selected item
@@ -241,8 +241,8 @@ function buildSandbox({ supportsLens = true, reduceMotion = false } = {}) {
   const context = vm.createContext(sandbox);
   const rootDir = path.resolve(__dirname, '..');
   for (const file of [
-    'public/js/liquid-optics.js',
-    'public/js/liquid-switch.js',
+    'web/liquid-optics.js',
+    'web/liquid-switch.js',
     'web/blora-ui-glass.js',
     'web/blora-ui-charts.js',
     'web/blora-ui.js',

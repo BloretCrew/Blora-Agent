@@ -5,10 +5,10 @@
  *
  * Reuses the console's liquid material engine without taking over the chat
  * page's wallpaper, hue or global motion preferences:
- *   - `window.CrewRouterLiquidOptics` (public/js/liquid-optics.js) builds the
+ *   - `window.CrewRouterLiquidOptics` (web/liquid-optics.js) builds the
  *     SVG edge-refraction filters (`feDisplacementMap` bevel maps) for glass
  *     panels, floating menus, and the rim of the selection droplet.
- *   - `window.CrewRouterLiquidSwitch` (public/js/liquid-switch.js) mounts the
+ *   - `window.CrewRouterLiquidSwitch` (web/liquid-switch.js) mounts the
  *     pressed-switch glass thumb lens for `.blora-switch` tracks inside
  *     `.lg-scope` (every Intelligent UI root carries `lg-scope`).
  *
