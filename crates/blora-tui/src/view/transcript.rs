@@ -834,6 +834,23 @@ fn render_transcript_scrollbar(
 }
 
 const LIVE_REVEAL_MS_PER_GRAPHEME: u64 = 24;
+/// Upper bound on how long newly streamed text may stay concealed. Fast model
+/// output would otherwise build an unbounded backlog at the base reveal rate
+/// and only finish revealing long after generation completed.
+const REVEAL_CATCH_UP_WINDOW_MS: u64 = 180;
+const MIN_REVEAL_MICROS_PER_GRAPHEME: u64 = 1;
+const BASE_REVEAL_MICROS_PER_GRAPHEME: u64 = LIVE_REVEAL_MS_PER_GRAPHEME * 1_000;
+
+fn reveal_micros_per_grapheme(backlog: usize) -> u64 {
+    if backlog == 0 {
+        return BASE_REVEAL_MICROS_PER_GRAPHEME;
+    }
+    let window_micros = REVEAL_CATCH_UP_WINDOW_MS * 1_000;
+    (window_micros / backlog as u64).clamp(
+        MIN_REVEAL_MICROS_PER_GRAPHEME,
+        BASE_REVEAL_MICROS_PER_GRAPHEME,
+    )
+}
 
 #[derive(Clone, Debug)]
 struct RevealEntry {
@@ -842,6 +859,8 @@ struct RevealEntry {
     total: usize,
     text: String,
     live: bool,
+    micros_per_grapheme: u64,
+    carry_micros: u64,
 }
 
 impl RevealEntry {
@@ -856,18 +875,32 @@ impl RevealEntry {
         total: usize,
         block: &AssistantBlock,
     ) -> Self {
+        let visible_base = visible_base.min(total);
         Self {
             started,
-            visible_base: visible_base.min(total),
+            visible_base,
             total,
             text: block.text.clone(),
             live: block.live,
+            micros_per_grapheme: reveal_micros_per_grapheme(total.saturating_sub(visible_base)),
+            carry_micros: 0,
         }
     }
 
+    fn progress_micros(&self, now: Instant) -> u128 {
+        u128::from(self.carry_micros) + now.saturating_duration_since(self.started).as_micros()
+    }
+
+    fn progress_parts(&self, now: Instant) -> (usize, u128) {
+        let rate = u128::from(self.micros_per_grapheme.max(1));
+        let progress = self.progress_micros(now);
+        let steps = usize::try_from(progress / rate).unwrap_or(usize::MAX);
+        (steps, progress % rate)
+    }
+
     fn target(&self, now: Instant) -> usize {
-        let elapsed = now.saturating_duration_since(self.started);
-        let steps = elapsed.as_millis() / u128::from(LIVE_REVEAL_MS_PER_GRAPHEME);
+        let rate = u128::from(self.micros_per_grapheme.max(1));
+        let steps = self.progress_micros(now) / rate;
         let steps = usize::try_from(steps).unwrap_or(usize::MAX);
         self.visible_base.saturating_add(steps).min(self.total)
     }
@@ -1239,6 +1272,8 @@ impl RevealState {
                 total,
                 text: text.to_owned(),
                 live: false,
+                micros_per_grapheme: reveal_micros_per_grapheme(total),
+                carry_micros: 0,
             },
         );
     }
@@ -1249,32 +1284,39 @@ fn update_entry(entry: &mut RevealEntry, block: &AssistantBlock, now: Instant, l
         entry.live = live;
         return;
     }
-    if block.text.starts_with(&entry.text) {
-        let total = entry.total + block.text[entry.text.len()..].graphemes(true).count();
-        let was_caught_up = entry.target(now) >= entry.total;
-        if was_caught_up {
-            entry.started = now;
-            entry.visible_base = entry.total.min(total);
-        }
-        entry.text.clone_from(&block.text);
-        entry.total = total;
-        entry.live = live;
-        entry.visible_base = entry.visible_base.min(total);
+    let old_rate = u128::from(entry.micros_per_grapheme.max(1));
+    let (steps, old_remainder) = entry.progress_parts(now);
+    let old_visible = entry.visible_base.saturating_add(steps);
+    let caught_up = old_visible >= entry.total;
+    let old_visible = old_visible.min(entry.total);
+    let (new_total, visible, remainder) = if block.text.starts_with(&entry.text) {
+        let added = block.text[entry.text.len()..].graphemes(true).count();
+        let remainder = if caught_up { 0 } else { old_remainder };
+        (entry.total + added, old_visible, remainder)
     } else if entry.text.starts_with(&block.text) {
-        let total = entry.text[block.text.len()..].graphemes(true).count();
-        let total = entry.total.saturating_sub(total);
-        entry.text.clone_from(&block.text);
-        entry.total = total;
-        entry.live = live;
-        entry.visible_base = entry.visible_base.min(total);
+        let removed = entry.text[block.text.len()..].graphemes(true).count();
+        let total = entry.total.saturating_sub(removed);
+        (total, old_visible.min(total), old_remainder)
     } else {
-        let total = block.text.graphemes(true).count();
-        entry.started = now;
-        entry.visible_base = 0;
-        entry.total = total;
-        entry.text.clone_from(&block.text);
-        entry.live = live;
-    }
+        (block.text.graphemes(true).count(), 0, 0)
+    };
+    entry.text.clone_from(&block.text);
+    entry.total = new_total;
+    entry.live = live;
+    let visible = visible.min(new_total);
+    let backlog = new_total.saturating_sub(visible);
+    let new_rate = reveal_micros_per_grapheme(backlog);
+    let carry = if visible >= new_total {
+        0
+    } else {
+        u64::try_from(remainder * u128::from(new_rate) / old_rate)
+            .unwrap_or(0)
+            .min(new_rate.saturating_sub(1))
+    };
+    entry.started = now;
+    entry.visible_base = visible;
+    entry.micros_per_grapheme = new_rate;
+    entry.carry_micros = carry;
 }
 
 fn block_grapheme_count(block: &AssistantBlock) -> usize {
@@ -2943,8 +2985,12 @@ mod tests {
         assert!(!text.contains("本地用户"), "{text}");
     }
 
-    use super::{AssistantBlock, RevealState, conceal_line_consume, spinner, spinner_line};
+    use super::{
+        AssistantBlock, REVEAL_CATCH_UP_WINDOW_MS, RevealState, conceal_line_consume, spinner,
+        spinner_line,
+    };
     use crate::theme::Theme;
+    use unicode_segmentation::UnicodeSegmentation;
 
     fn spinner_line_text(tick: u64) -> String {
         let theme = Theme::dark();
@@ -3233,6 +3279,84 @@ mod tests {
         assert_eq!(
             state.counts("ses", &[historical, fresh], next, false),
             vec![None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn fast_stream_reveal_keeps_up_with_generation_instead_of_waiting_for_completion() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let mut text = String::new();
+        let mut block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: String::new(),
+            grapheme_count: 0,
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        let mut now = start;
+        let mut saw_visible_during_generation = false;
+        for step in 0..20 {
+            text.push_str("abcdefghijklmnopqrstuvwxyz0123456789abcd");
+            block.text.clone_from(&text);
+            block.grapheme_count = text.graphemes(true).count();
+            state.advance("ses", std::slice::from_ref(&block), now, false);
+            now += std::time::Duration::from_millis(40);
+            let counts = state.counts("ses", std::slice::from_ref(&block), now, false);
+            let visible = match counts[0] {
+                Some(visible) => visible,
+                None => block.grapheme_count,
+            };
+            if visible > 0 {
+                saw_visible_during_generation = true;
+            }
+            assert!(
+                block.grapheme_count - visible <= 260,
+                "step {step}: only {visible}/{} graphemes visible while streaming",
+                block.grapheme_count
+            );
+        }
+        assert!(saw_visible_during_generation);
+        let done = now + std::time::Duration::from_millis(REVEAL_CATCH_UP_WINDOW_MS + 20);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), done, false),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn completed_block_without_deltas_reveals_within_catch_up_window() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        state.advance("ses", &[], start, false);
+        let text = "x".repeat(400);
+        let block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text,
+            grapheme_count: 400,
+            key: "assistant:big".to_owned(),
+            live: false,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), start, false),
+            vec![Some(0)]
+        );
+        let mid = start + std::time::Duration::from_millis(90);
+        let counts = state.counts("ses", std::slice::from_ref(&block), mid, false);
+        assert!(matches!(counts[0], Some(visible) if visible > 100 && visible < 400));
+        let done = start + std::time::Duration::from_millis(REVEAL_CATCH_UP_WINDOW_MS);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), done, false),
+            vec![None]
         );
     }
 }

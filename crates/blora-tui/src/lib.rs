@@ -395,6 +395,9 @@ fn run_main(
                     sessions_changed = true;
                 }
                 drain_resync_required |= drained.projection_resync_required;
+                if drained.projection_resync_required {
+                    let _ = daemon_ui.dispatch(daemon, main_daemon::Command::Refresh);
+                }
             } else if sessions_refresh_pending {
                 if let Ok(list) = picker_backend.session_summaries() {
                     sessions_changed = session_lifecycle::apply_session_refresh_if_changed(

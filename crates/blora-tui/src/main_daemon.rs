@@ -42,6 +42,9 @@ pub(crate) struct ViewUpdate {
 
 pub(crate) enum Command {
     Select(SessionId),
+    /// Force a full projection refresh after an incremental update could not
+    /// be applied (for example after a dropped/out-of-order event batch).
+    Refresh,
     Create(Option<SessionId>, Option<Mode>),
     CreateAt {
         workspace: String,
@@ -1153,10 +1156,8 @@ impl Worker {
             || include_projection && self.last_view.as_ref() != Some(&fingerprint);
         let projection = include_projection.then(|| active.projection.clone());
         let projection_sequence = active.projection.last_sequence;
+        let projection_sent = projection.is_some();
         if self.last_view.as_ref() != Some(&fingerprint) || force {
-            if projection.is_none() {
-                return Ok(());
-            }
             self.last_view = Some(fingerprint);
             if !self.send_view(
                 if include_sessions {
@@ -1174,7 +1175,9 @@ impl Worker {
             )? {
                 return Err("terminal closed".into());
             }
-            self.last_sent_sequence = projection_sequence;
+            if projection_sent {
+                self.last_sent_sequence = projection_sequence;
+            }
         }
         if let Some(notice) = terminal_notice {
             self.send(Reply::Status(notice));
@@ -1220,6 +1223,10 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
+                Command::Refresh => {
+                    self.full_refresh_requested = true;
+                    self.update()?;
+                }
                 Command::CrewRoute {
                     session: id,
                     model: model_id,
