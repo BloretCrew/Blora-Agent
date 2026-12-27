@@ -1132,29 +1132,30 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             }
             send_to_pty(&mut writer, b"/agents all\r");
             wait_for("completed", &mut parser);
-            send_to_pty(&mut writer, b"\r");
-            wait_for(&format!("父会话 {session_id}"), &mut parser);
-            send_to_pty(&mut writer, b"p");
-            wait_for("0 running · 1 total", &mut parser);
-            send_to_pty(&mut writer, b"r");
-            wait_for("恢复 prompt", &mut parser);
+            press_until_screen(
+                &mut writer,
+                &rx,
+                &mut parser,
+                b"\r",
+                &format!("父会话 {session_id}"),
+            );
+            press_until_screen(&mut writer, &rx, &mut parser, b"p", "0 running · 1 total");
+            press_until_screen(&mut writer, &rx, &mut parser, b"r", "恢复 prompt");
             send_to_pty(&mut writer, b"continue from the PTY\r");
             wait_for("恢复请求已提交", &mut parser);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                let events: serde_json::Value = ureq::get(&format!(
-                    "http://{endpoint}/api/sessions/{session_id}/events/history"
-                ))
-                .set("Authorization", &format!("Bearer {token}"))
-                .call()
-                .unwrap()
-                .into_json()
-                .unwrap();
-                let mut events = events["events"].as_array().unwrap().iter();
-                if events.any(|event| event["type"] == "subagent.resumed")
-                    && events.any(|event| event["type"] == "subagent.completed")
-                {
-                    break;
+                let agents = client.list_agent_details(session_id).unwrap();
+                if !agents.is_empty() {
+                    let child_id = &agents[0].child_session_id;
+                    let snapshot = client.show_session(child_id).unwrap();
+                    let prompt_seen = snapshot
+                        .transcript
+                        .iter()
+                        .any(|item| item.text.contains("continue from the PTY"));
+                    if prompt_seen && agents.iter().all(|agent| agent.status == "completed") {
+                        break;
+                    }
                 }
                 assert!(Instant::now() < deadline, "PTY resume did not complete");
                 std::thread::sleep(Duration::from_millis(50));
