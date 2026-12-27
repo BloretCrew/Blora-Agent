@@ -523,6 +523,62 @@
     pinToBottom(thread, scrollState);
   }
 
+  // Mirrors blora-types::im_sender (FNV-1a over Unicode code points, 5 palette slots).
+  function imSenderColorSlot(name) {
+    let hash = 2166136261 >>> 0;
+    for (const ch of String(name || '').trim()) {
+      hash ^= ch.codePointAt(0);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return hash % 5;
+  }
+
+  function parseImSenderSegments(text) {
+    const OPEN = '<im-meta>';
+    const CLOSE = '</im-meta>';
+    let rest = String(text || '').replace(/^\s+/, '');
+    if (!rest.startsWith(OPEN)) return null;
+    const out = [];
+    while (rest.startsWith(OPEN)) {
+      const afterOpen = rest.slice(OPEN.length);
+      const closeAt = afterOpen.indexOf(CLOSE);
+      if (closeAt < 0 || closeAt > 8192) return null;
+      let meta = null;
+      try { meta = JSON.parse(afterOpen.slice(0, closeAt)); } catch (_) { return null; }
+      if (!meta || typeof meta !== 'object') return null;
+      const name = String(meta.name || '').trim();
+      const id = String(meta.id || '').trim();
+      if (!name && !id) return null;
+      const bodyAndMore = afterOpen.slice(closeAt + CLOSE.length).replace(/\s+$/, '');
+      let nextIdx = -1;
+      let searchFrom = 0;
+      while (searchFrom <= bodyAndMore.length) {
+        const found = bodyAndMore.indexOf(OPEN, searchFrom);
+        if (found < 0) break;
+        const before = bodyAndMore.slice(0, found);
+        const nl = before.lastIndexOf('\n');
+        const sinceNl = nl >= 0 ? before.slice(nl + 1) : before;
+        if (/^[ \t]*$/.test(sinceNl)) { nextIdx = found; break; }
+        searchFrom = found + OPEN.length;
+      }
+      const body = (nextIdx >= 0 ? bodyAndMore.slice(0, nextIdx) : bodyAndMore).trim();
+      const label = name || id;
+      out.push({ name: label, id, body, colorSlot: imSenderColorSlot(meta.name || label) });
+      rest = nextIdx >= 0 ? bodyAndMore.slice(nextIdx).replace(/^\s+/, '') : '';
+    }
+    return out.length && !rest ? out : null;
+  }
+
+  function imSenderSegmentsHtml(segments, escapeHtml) {
+    return segments.map(seg => {
+      const initial = Array.from(seg.name)[0] || '·';
+      return '<div class="ba-im-segment">'
+        + `<div class="ba-im-sender ba-im-c${seg.colorSlot}"><span class="ba-im-avatar" aria-hidden="true">${escapeHtml(initial)}</span>`
+        + `<span class="ba-im-name">${escapeHtml(seg.name)}</span></div>`
+        + `<div class="ba-im-body">${escapeHtml(seg.body).replace(/\n/g, '<br>')}</div></div>`;
+    }).join('');
+  }
+
   const page = {
     bloraStar,
     localContextVersion: 0,
@@ -5171,6 +5227,8 @@
       const queuedTag = role === 'user' && message._queued
         ? `<span class="ba-queued-tag">${t('已排队 · 将注入当前任务')}</span>` : '';
       const raw = String(message.content || '');
+      const imSegments = role === 'user' ? parseImSenderSegments(raw) : null;
+      const imContent = imSegments ? imSenderSegmentsHtml(imSegments, Dom.escapeHtml) : '';
       let content;
       let watchToggle = '';
       if (watchMode) {
@@ -5200,9 +5258,11 @@
           watchToggle = `<button type="button" class="ba-watch-expand" data-watch-expand="${Dom.escapeHtml(watchKey)}" aria-expanded="${String(watchExpanded)}">${label}</button>`;
         }
       } else {
-        content = role === 'user'
-          ? Dom.escapeHtml(raw).replace(/\n/g, '<br>')
-          : (role === 'assistant' ? this.assistantContentHtml(raw, message, rowKey) : this.renderRich(raw));
+        content = imContent
+          ? imContent
+          : (role === 'user'
+            ? Dom.escapeHtml(raw).replace(/\n/g, '<br>')
+            : (role === 'assistant' ? this.assistantContentHtml(raw, message, rowKey) : this.renderRich(raw)));
       }
       const reasoning = message.reasoning
         ? `<details class="ba-thinking-detail"><summary><span class="ba-activity__dot ba-activity__dot--thinking" aria-hidden="true"></span><span>${t('思考')}</span></summary><pre>${Dom.escapeHtml(watchMode ? watchTextPreview(message.reasoning).preview : String(message.reasoning))}</pre></details>`
@@ -8008,5 +8068,10 @@
     }
   };
 
+  page.imSender = {
+    parse: parseImSenderSegments,
+    html: imSenderSegmentsHtml,
+    colorSlot: imSenderColorSlot,
+  };
   window.BloraAgentPage = page;
 }());

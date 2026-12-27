@@ -313,6 +313,9 @@ async fn handle_message(
         AuthzDecision::Allowed => {}
     }
 
+    let mut msg = msg;
+    ensure_sender_name(app_state, mgr, &mut msg).await;
+
     let session_key = session_key_for(&msg);
     let trimmed = msg.text.trim().to_owned();
 
@@ -371,7 +374,28 @@ async fn handle_message(
             first_at: Instant::now(),
             last_at: Instant::now(),
         });
-    entry.texts.push(trimmed);
+    let entry_text = if msg.chat_type == ChatType::Group {
+        let name = msg
+            .user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(msg.user_id.as_str());
+        let meta = blora_types::im_sender::ImSenderMeta {
+            name: name.to_owned(),
+            id: msg.user_id.clone(),
+            platform: msg.platform.clone(),
+            chat_type: "group".to_owned(),
+            guide: Some(
+                "这是IM群聊消息。name是发言者昵称，id是其openid；回复中如需主动@某人，在文本里写<@其openid>即可。"
+                    .to_owned(),
+            ),
+        };
+        blora_types::im_sender::encode_prompt(&meta, &trimmed)
+    } else {
+        trimmed
+    };
+    entry.texts.push(entry_text);
     entry.template = msg;
     entry.last_at = Instant::now();
 }
@@ -697,6 +721,75 @@ async fn cfg_label(mgr: &ChannelManager, channel_id: &str) -> String {
         .unwrap_or_else(|| channel_id.to_owned())
 }
 
+fn has_known_name(msg: &InboundMessage) -> bool {
+    msg.user_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|n| !n.is_empty() && n != msg.user_id.trim())
+}
+
+fn sender_label(msg: &InboundMessage) -> String {
+    if has_known_name(msg) {
+        msg.user_name
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    } else {
+        msg.user_id.clone()
+    }
+}
+
+fn channel_session_title(cfg: &ChannelConfig, msg: &InboundMessage) -> String {
+    let p = match cfg.platform.as_str() {
+        "qq" => "QQ".to_owned(),
+        "feishu" => "飞书".to_owned(),
+        "wecom" => "企微".to_owned(),
+        "weixin" => "微信".to_owned(),
+        other => other.to_owned(),
+    };
+    if msg.chat_type == ChatType::Group {
+        truncate(&format!("{p}群 · {}", sender_label(msg)), 80)
+    } else {
+        truncate(&format!("{p} · {}", sender_label(msg)), 80)
+    }
+}
+
+/// Resolve a human-readable nickname (never grant access here) and cache it on
+/// approved pairing entries so subsequent group messages and titles use it.
+async fn ensure_sender_name(
+    _app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    msg: &mut InboundMessage,
+) {
+    if has_known_name(msg) {
+        if let Some(name) = msg.user_name.as_deref() {
+            let _ = mgr.pairing.remember_user_name(&msg.user_id, name);
+        }
+        return;
+    }
+    if let Some(cached) = mgr.pairing.approved_user_name(&msg.user_id) {
+        msg.user_name = Some(cached);
+        return;
+    }
+    let Some(adapter) = mgr.get_adapter(&msg.channel_id).await else {
+        return;
+    };
+    let fetched = tokio::time::timeout(
+        Duration::from_secs(4),
+        adapter.fetch_user_name(&msg.chat_id, &msg.user_id),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty() && s != msg.user_id.trim());
+    if let Some(name) = fetched {
+        let _ = mgr.pairing.remember_user_name(&msg.user_id, &name);
+        msg.user_name = Some(name);
+    }
+}
+
 fn session_id_for(mgr: &ChannelManager, session_key: &str) -> Option<SessionId> {
     mgr.sessions
         .get(session_key)
@@ -710,14 +803,29 @@ async fn ensure_session(
     session_key: &str,
     msg: &InboundMessage,
 ) -> Result<SessionId, String> {
+    let title = channel_session_title(cfg, msg);
     if let Some(existing) = mgr.sessions.get(session_key)
         && let Ok(sid) = SessionId::parse(&existing)
     {
-        // Verify session still exists in runtime.
+        // Verify session still exists in runtime; refresh title once nickname is known.
+        let known_name = has_known_name(msg);
         let check = tokio::task::spawn_blocking({
             let runtime = app_state.runtime.clone();
             let sid_c = sid.clone();
-            move || runtime.show_session(&sid_c).map(|p| p.session.is_some())
+            let title_c = title.clone();
+            move || {
+                runtime.show_session(&sid_c).map(|p| {
+                    let existing_title = p
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.title.as_deref())
+                        .unwrap_or("");
+                    if p.session.is_some() && known_name && existing_title != title_c {
+                        let _ = runtime.set_session_title(&sid_c, &title_c, false);
+                    }
+                    p.session.is_some()
+                })
+            }
         })
         .await;
         if matches!(check, Ok(Ok(true))) {
@@ -731,12 +839,6 @@ async fn ensure_session(
         .clone()
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| mgr.default_workspace.to_string_lossy().to_string());
-    let label = msg
-        .user_name
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| msg.user_id.clone());
-    let title = truncate(&format!("{} · {}", cfg.platform, label), 80);
     let created = tokio::task::spawn_blocking({
         let runtime = app_state.runtime.clone();
         move || {

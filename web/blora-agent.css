@@ -622,6 +622,43 @@
   background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 16%, transparent);
 }
 
+.ba-im-segment + .ba-im-segment {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.ba-im-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+  padding: 1px 8px 1px 2px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  background: color-mix(in srgb, var(--blora-color-surface, #ffffff) 60%, transparent);
+}
+
+.ba-im-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ba-im-c0 .ba-im-avatar { background: #3b82f6; }
+.ba-im-c1 .ba-im-avatar { background: #10b981; }
+.ba-im-c2 .ba-im-avatar { background: #d97706; }
+.ba-im-c3 .ba-im-avatar { background: #ec4899; }
+.ba-im-c4 .ba-im-avatar { background: #8b5cf6; }
+
 .ba-bubble--assistant,
 .ba-card {
   align-self: flex-start;

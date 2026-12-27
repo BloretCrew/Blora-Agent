@@ -358,6 +358,7 @@ impl SqliteStore {
 
 /// About 240 characters of `body` around the first matching term.
 fn snippet(body: &str, needles: &[String]) -> String {
+    let body = blora_types::im_sender::strip_envelope(body);
     let chars: Vec<char> = body.chars().collect();
     let lower: Vec<char> = body.to_lowercase().chars().collect();
     let hit = needles

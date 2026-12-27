@@ -10,6 +10,7 @@ pub mod daemon_network;
 mod error;
 mod harness;
 mod id;
+pub mod im_sender;
 mod mode;
 mod private_fs;
 mod status;

@@ -919,6 +919,39 @@ impl PairingStore {
             .any(|entry| entry.channel_id == channel_id && entry.user_id == user_id)
     }
 
+    /// Nickname remembered for an already-approved user (never grants access).
+    pub fn approved_user_name(&self, user_id: &str) -> Option<String> {
+        self.approved
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .find(|entry| entry.user_id == user_id)
+            .and_then(|entry| entry.user_name.as_deref().map(str::trim))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Cache a learned display name onto existing approved records only.
+    pub fn remember_user_name(&self, user_id: &str, user_name: &str) -> io::Result<()> {
+        let name = user_name.trim();
+        if name.is_empty() || name == user_id.trim() {
+            return Ok(());
+        }
+        let mut approved = self.approved.lock().unwrap_or_else(|err| err.into_inner());
+        if !approved.iter().any(|entry| {
+            entry.user_id == user_id && entry.user_name.as_deref().map(str::trim) != Some(name)
+        }) {
+            return Ok(());
+        }
+        let mut next = approved.clone();
+        for entry in next.iter_mut().filter(|e| e.user_id == user_id) {
+            entry.user_name = Some(name.to_owned());
+        }
+        self.persist_approved(&next)?;
+        *approved = next;
+        Ok(())
+    }
+
     pub fn issue_or_existing(
         &self,
         cfg: &ChannelConfig,

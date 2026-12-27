@@ -197,6 +197,19 @@ pub trait ChannelAdapter: Send + Sync {
         reply_to: Option<&'a str>,
     ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>>;
 
+    /// Best-effort lookup of a human-readable sender nickname when the event only
+    /// carried an opaque openid. Cached by platform implementations.
+    fn fetch_user_name<'a>(
+        &'a self,
+        _chat_id: &'a str,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let _ = user_id;
+            None
+        })
+    }
+
     fn edit_text<'a>(
         &'a self,
         _target: &'a ChatTarget,

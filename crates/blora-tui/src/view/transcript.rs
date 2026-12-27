@@ -1588,7 +1588,8 @@ fn imagine_lines(
     for item in &projection.transcript {
         match item {
             TranscriptItem::User { text, origin, .. } if origin.is_user() => {
-                prompt = text.lines().next().unwrap_or("").trim().to_owned();
+                let body = blora_types::im_sender::strip_envelope(text);
+                prompt = body.lines().next().unwrap_or("").trim().to_owned();
             }
             TranscriptItem::Tool { status, output, .. } => {
                 let output = output.as_deref().unwrap_or("");
@@ -2048,7 +2049,29 @@ pub(super) fn transcript_lines(
         index += 1;
         match item {
             TranscriptItem::User { text, origin, .. } => {
-                if origin.is_user() {
+                if origin.is_user()
+                    && let Some(segments) = blora_types::im_sender::split_envelope_segments(text)
+                    && !segments.is_empty()
+                {
+                    for (meta, body) in &segments {
+                        let label = if meta.name.trim().is_empty() {
+                            user_label.to_owned()
+                        } else {
+                            meta.name.trim().to_owned()
+                        };
+                        let accent = sender_palette_color(theme, &meta.name);
+                        push_block(
+                            &mut out,
+                            &label,
+                            accent,
+                            body,
+                            width,
+                            needle.as_deref(),
+                            message_roles,
+                            theme,
+                        );
+                    }
+                } else if origin.is_user() {
                     let label = if user_label.trim().is_empty() {
                         "you"
                     } else {
@@ -2518,6 +2541,16 @@ pub(crate) fn plain_transcript_lines(lines: &[Line<'static>]) -> Vec<String> {
         .collect()
 }
 
+fn sender_palette_color(theme: &Theme, name: &str) -> ratatui::style::Color {
+    match blora_types::im_sender::color_slot(name) {
+        0 => theme.accent,
+        1 => theme.sage,
+        2 => theme.amber,
+        3 => theme.rose,
+        _ => theme.rust,
+    }
+}
+
 /// Header label for a `user.input` row that was produced by a subagent or
 /// another agent rather than typed by the user.
 fn user_input_origin_label(origin: blora_session::UserInputOrigin, text: &str) -> String {
@@ -2868,6 +2901,46 @@ pub(super) fn highlight_spans(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn envelope_user_messages_render_sender_labels_and_clean_bodies() {
+        let mut proj = blora_session::SessionProjection::default();
+        for (name, id, body) in [
+            ("小明", "OPENID_A", "大家好"),
+            ("小红", "OPENID_B", "你好呀\n第二行"),
+        ] {
+            let meta = blora_types::im_sender::ImSenderMeta {
+                name: name.to_owned(),
+                id: id.to_owned(),
+                platform: "qq".to_owned(),
+                chat_type: "group".to_owned(),
+                guide: Some("写<@openid>提及".to_owned()),
+            };
+            proj.transcript.push(blora_session::TranscriptItem::User {
+                text: blora_types::im_sender::encode_prompt(&meta, body),
+                attachments: Vec::new(),
+                event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
+            });
+        }
+        let theme = crate::theme::Theme::dark();
+        let rendered = super::transcript_lines(&proj, None, false, true, 80, "本地用户", &theme);
+        let text = rendered
+            .lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("小明"), "{text}");
+        assert!(text.contains("小红"), "{text}");
+        assert!(text.contains("大家好"), "{text}");
+        assert!(text.contains("你好呀"), "{text}");
+        assert!(!text.contains("<im-meta>"), "{text}");
+        assert!(!text.contains("im-meta"), "{text}");
+        assert!(!text.contains("写<@openid>提及"), "{text}");
+        // Envelope should not use generic viewer label.
+        assert!(!text.contains("本地用户"), "{text}");
+    }
+
     use super::{AssistantBlock, RevealState, conceal_line_consume, spinner, spinner_line};
     use crate::theme::Theme;
 

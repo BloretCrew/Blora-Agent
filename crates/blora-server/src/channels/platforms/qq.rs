@@ -88,6 +88,206 @@ fn strip_leading_mentions(text: &str) -> String {
     s.to_owned()
 }
 
+/// Map mentioned non-bot members (`member_openid` -> nickname) from `d.mentions`.
+fn mention_display_map(d: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(items) = d.get("mentions").and_then(Value::as_array) {
+        for item in items {
+            if item.get("is_you").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let openid = nonempty_str(item, "member_openid")
+                .or_else(|| nonempty_str(item, "id"))
+                .unwrap_or("")
+                .trim();
+            let name = nonempty_str(item, "member_nickname")
+                .or_else(|| nonempty_str(item, "username"))
+                .unwrap_or("")
+                .trim();
+            if !openid.is_empty() && !name.is_empty() {
+                map.insert(openid.to_owned(), name.to_owned());
+            }
+        }
+    }
+    map
+}
+
+/// Convert `<@member_openid>` mentions of *other users* into readable `@昵称` so
+/// neither the model nor the UI has to read raw openids. `<@all>` becomes
+/// `@全体成员`; bot mention tags and unknown tags are left for stripping/pass-through.
+fn expand_user_mentions(text: &str, names: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<@") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let after_prefix = tail
+            .strip_prefix("<@!")
+            .map(|s| (s, 3))
+            .or_else(|| tail.strip_prefix("<@").map(|s| (s, 2)));
+        let Some((inner, open_len)) = after_prefix else {
+            out.push_str(&tail[..2]);
+            rest = &tail[2..];
+            continue;
+        };
+        let Some(end) = inner.find('>') else {
+            out.push_str(tail);
+            return out;
+        };
+        let id = &inner[..end];
+        if id == "all" {
+            out.push_str("@全体成员");
+        } else if let Some(name) = names.get(id) {
+            out.push('@');
+            out.push_str(name);
+        } else {
+            // Preserve exact tag (e.g. bot mention handled by strip_leading_mentions).
+            out.push_str(&tail[..open_len + end + 1]);
+        }
+        rest = &inner[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Collect distinct member_openid targets mentioned via `<@id>`, `<@!id>` or
+/// `<qqbot-at-user id="..." />` (ignores `<@all>`).
+fn extract_mention_targets(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_id = |id: &str| {
+        let id = id.trim();
+        if !id.is_empty()
+            && id != "all"
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && !out.iter().any(|existing| existing == id)
+        {
+            out.push(id.to_owned());
+        }
+    };
+    let mut rest = text;
+    while let Some(pos) = rest.find("<") {
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("<qqbot-at-user") {
+            if let Some(end) = after.find('>') {
+                let tag_inner = &after[..end];
+                if let Some(id_pos) = tag_inner.find("id=\"") {
+                    let val = &tag_inner[id_pos + 4..];
+                    if let Some(qend) = val.find('"') {
+                        push_id(&val[..qend]);
+                    }
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        } else if let Some(after) = tail
+            .strip_prefix("<@!")
+            .map(|s| (s, 3))
+            .or_else(|| tail.strip_prefix("<@").map(|s| (s, 2)))
+            .map(|(s, _)| s)
+        {
+            if let Some(end) = after.find('>') {
+                push_id(&after[..end]);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        rest = &tail[1..];
+    }
+    out
+}
+
+/// Rewrite mention tags into QQ's official markdown `<qqbot-at-user>` tags.
+fn mentions_to_markdown(text: &str) -> String {
+    rewrite_mention_tags(text, |id| {
+        if id == "all" {
+            "@全体成员".to_owned()
+        } else {
+            format!("<qqbot-at-user id=\"{id}\" />")
+        }
+    })
+}
+
+/// Rewrite mention tags into legacy `<@id>` text protocol.
+fn mentions_to_legacy_text(text: &str) -> String {
+    rewrite_mention_tags(text, |id| {
+        if id == "all" {
+            "@全体成员".to_owned()
+        } else {
+            format!("<@{id}>")
+        }
+    })
+}
+
+/// Rewrite mention tags into plain readable `@昵称` labels (guaranteed deliverable).
+fn mentions_to_plain_labels(text: &str, names: &HashMap<String, String>) -> String {
+    rewrite_mention_tags(text, |id| {
+        if id == "all" {
+            return "@全体成员".to_owned();
+        }
+        match names
+            .get(id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(name) => format!("@{name}"),
+            None => "@成员".to_owned(),
+        }
+    })
+}
+
+fn rewrite_mention_tags(text: &str, render: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let after_open: Option<(&str, bool)> = if let Some(s) = tail.strip_prefix("<@!") {
+            Some((s, false))
+        } else if let Some(s) = tail.strip_prefix("<@") {
+            Some((s, false))
+        } else if let Some(s) = tail.strip_prefix("<qqbot-at-user") {
+            Some((s, true))
+        } else {
+            None
+        };
+        let Some((after, is_at_user_tag)) = after_open else {
+            out.push('<');
+            rest = &tail[1..];
+            continue;
+        };
+        let Some(end) = after.find('>') else {
+            out.push_str(tail);
+            return out;
+        };
+        let inner = after[..end].trim_end_matches('/').trim();
+        let id_opt = if is_at_user_tag {
+            inner
+                .find("id=\"")
+                .and_then(|i| inner[i + 4..].split('"').next())
+                .map(str::trim)
+        } else {
+            Some(inner)
+        };
+        if let Some(id) = id_opt.filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            out.push_str(&render(id));
+            rest = &after[end + 1..];
+        } else {
+            out.push('<');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Parse an official QQ gateway dispatch event into a unified inbound message.
 /// `GROUP_MESSAGE_CREATE`（全量群消息）有意不处理，避免未开启全量权限时误收群聊所有消息。
 pub(crate) fn parse_qq_message_event(
@@ -153,7 +353,9 @@ pub(crate) fn parse_qq_message_event(
         .or_else(|| nonempty_str(&author, "username"))
         .map(str::to_owned);
 
-    let mut text = strip_leading_mentions(nonempty_str(d, "content").unwrap_or(""));
+    let mention_names = mention_display_map(d);
+    let expanded = expand_user_mentions(nonempty_str(d, "content").unwrap_or(""), &mention_names);
+    let mut text = strip_leading_mentions(&expanded);
 
     if text.is_empty()
         && let Some(prompt) = d.pointer("/ark_data/prompt").and_then(Value::as_str)
@@ -516,6 +718,8 @@ struct QqShared {
     seen_order: Mutex<VecDeque<String>>,
     seen_set: Mutex<HashSet<String>>,
     session: Mutex<Option<(String, i64)>>,
+    /// Cached user nicknames: user_openid -> (resolved name, looked-up at).
+    names: Mutex<HashMap<String, (Option<String>, Instant)>>,
 }
 
 impl QqShared {
@@ -1008,6 +1212,56 @@ impl ChannelAdapter for QqAdapter {
         })
     }
 
+    fn fetch_user_name<'a>(
+        &'a self,
+        _chat_id: &'a str,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        let user_id = user_id.trim().to_owned();
+        let api = self.api.clone();
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            if user_id.is_empty() {
+                return None;
+            }
+            {
+                let cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((name, at)) = cache.get(&user_id) {
+                    let ttl = if name.is_some() {
+                        Duration::from_secs(12 * 3600)
+                    } else {
+                        Duration::from_secs(5 * 60)
+                    };
+                    if at.elapsed() < ttl {
+                        return name.clone();
+                    }
+                }
+            }
+            let path = format!("/v2/users/{}/info", url_segment(&user_id));
+            let resolved = tokio::task::spawn_blocking(move || {
+                api.authorized_call("GET", &path, None)
+                    .ok()
+                    .and_then(|v| {
+                        nonempty_str(&v, "username")
+                            .map(str::trim)
+                            .map(str::to_owned)
+                    })
+                    .filter(|name| !name.is_empty())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(name) = &resolved {
+                let mut cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(user_id, (Some(name.clone()), Instant::now()));
+            } else {
+                let mut cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(user_id, (None, Instant::now()));
+            }
+            resolved
+        })
+    }
+
     fn send_typing<'a>(&'a self, target: &'a ChatTarget, typing: bool) -> BoxFuture<'a, ()> {
         if !typing || self.shared.lookup_kind(&target.chat_id) != QqChatKind::C2c {
             return Box::pin(async {});
@@ -1050,37 +1304,88 @@ fn post_message_owned(
 ) -> Result<SendReceipt, AdapterError> {
     let limit = kind.passive_seq_limit();
     let reserved = anchor.and_then(|a| shared.reserve_seq(a, limit));
-    let mut body = match kind {
+    let mut base = match kind {
         QqChatKind::Guild => json!({ "content": text }),
         _ => json!({ "msg_type": 0, "content": text }),
     };
     if let (Some(a), Some(seq)) = (anchor.filter(|_| reserved.is_some()), reserved) {
-        body["msg_id"] = json!(a);
+        base["msg_id"] = json!(a);
         if kind != QqChatKind::Guild {
-            body["msg_seq"] = json!(seq);
+            base["msg_seq"] = json!(seq);
         }
     }
 
-    match api.authorized_call("POST", path, Some(&body)) {
-        Ok(v) => Ok(SendReceipt {
-            message_id: nonempty_str(&v, "id").map(str::to_owned),
-        }),
-        Err(err) => {
-            let passive_expired = ["40034005", "304103", "40034128", "40034024", "40034027"]
-                .iter()
-                .any(|code| err.message.contains(&format!("err_code={code}")));
-            if passive_expired && body.get("msg_id").is_some() {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("msg_id");
-                    obj.remove("msg_seq");
-                }
-                let v = api.authorized_call("POST", path, Some(&body))?;
-                return Ok(SendReceipt {
-                    message_id: nonempty_str(&v, "id").map(str::to_owned),
-                });
+    // Proactive @ user in QQ group chats: official mention tag <qqbot-at-user> is a
+    // markdown-only capability. Try markdown mention first, then legacy <@id> text,
+    // then plain @昵称 labels so the reply always reaches the group.
+    if kind == QqChatKind::Group {
+        let targets = extract_mention_targets(text);
+        if !targets.is_empty() {
+            let mut md_body = base.clone();
+            if let Some(obj) = md_body.as_object_mut() {
+                obj.remove("content");
             }
+            md_body["msg_type"] = json!(2);
+            md_body["markdown"] = json!({ "content": mentions_to_markdown(text) });
+            if let Ok(receipt) = try_send_once(api, path, &md_body, text) {
+                return Ok(receipt);
+            }
+
+            let legacy_text = mentions_to_legacy_text(text);
+            let mut legacy_body = base.clone();
+            legacy_body["msg_type"] = json!(0);
+            legacy_body["content"] = json!(legacy_text);
+            if legacy_text.trim() != text.trim() {
+                if let Ok(receipt) = try_send_once(api, path, &legacy_body, &legacy_text) {
+                    return Ok(receipt);
+                }
+            }
+
+            let cached_names: HashMap<String, String> = {
+                let cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .iter()
+                    .filter_map(|(id, (name, _))| name.as_ref().map(|n| (id.clone(), n.clone())))
+                    .collect()
+            };
+            let label_text = mentions_to_plain_labels(text, &cached_names);
+            let mut label_body = base.clone();
+            label_body["msg_type"] = json!(0);
+            label_body["content"] = json!(label_text);
+            return send_plain_body(
+                api, shared, path, label_body, label_text, anchor, limit, reserved,
+            );
+        }
+    }
+
+    send_plain_body(
+        api,
+        shared,
+        path,
+        base,
+        text.to_owned(),
+        anchor,
+        limit,
+        reserved,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_plain_body(
+    api: &QqApi,
+    shared: &QqShared,
+    path: &str,
+    body: Value,
+    text: String,
+    anchor: Option<&str>,
+    limit: u32,
+    reserved: Option<u32>,
+) -> Result<SendReceipt, AdapterError> {
+    match try_send_once(api, path, &body, &text) {
+        Ok(receipt) => Ok(receipt),
+        Err(err) => {
             if err.message.contains("err_code=40054010") && text.contains("http") {
-                let cleaned = strip_urls(text);
+                let cleaned = strip_urls(&text);
                 if cleaned != text {
                     let mut b2 = body.clone();
                     b2["content"] = json!(cleaned);
@@ -1100,9 +1405,97 @@ fn post_message_owned(
     }
 }
 
+fn try_send_once(
+    api: &QqApi,
+    path: &str,
+    body: &Value,
+    _plain: &str,
+) -> Result<SendReceipt, AdapterError> {
+    match api.authorized_call("POST", path, Some(body)) {
+        Ok(v) => Ok(SendReceipt {
+            message_id: nonempty_str(&v, "id").map(str::to_owned),
+        }),
+        Err(err) => {
+            let passive_expired = ["40034005", "304103", "40034128", "40034024", "40034027"]
+                .iter()
+                .any(|code| err.message.contains(&format!("err_code={code}")));
+            if passive_expired && body.get("msg_id").is_some() {
+                let mut b = body.clone();
+                if let Some(obj) = b.as_object_mut() {
+                    obj.remove("msg_id");
+                    obj.remove("msg_seq");
+                }
+                let v = api.authorized_call("POST", path, Some(&b))?;
+                return Ok(SendReceipt {
+                    message_id: nonempty_str(&v, "id").map(str::to_owned),
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_mentions_to_names_and_builds_outbound_mention_variants() {
+        let d = json!({
+            "mentions": [
+                { "member_openid": "M1", "member_nickname": "小明", "username": "小明QQ", "is_you": false },
+                { "member_openid": "BOT1", "is_you": true }
+            ]
+        });
+        let names = mention_display_map(&d);
+        assert_eq!(names.get("M1").map(String::as_str), Some("小明"));
+        assert!(!names.contains_key("BOT1"));
+
+        let expanded = expand_user_mentions("<@BOT1> <@M1> 帮我看下 <@all>", &names);
+        assert_eq!(expanded, "<@BOT1> @小明 帮我看下 @全体成员");
+        assert_eq!(
+            strip_leading_mentions(&expanded),
+            "@小明 帮我看下 @全体成员"
+        );
+
+        // User mention at the very beginning is NOT stripped away.
+        let start_mention = expand_user_mentions("<@M1> 你怎么看", &names);
+        assert_eq!(strip_leading_mentions(&start_mention), "@小明 你怎么看");
+
+        let targets =
+            extract_mention_targets("问下 <@!M1> 和 <qqbot-at-user id=\"M2\" /> 与 <@M1>、<@all>");
+        assert_eq!(targets, vec!["M1".to_owned(), "M2".to_owned()]);
+        assert_eq!(
+            mentions_to_markdown("hi <@M1> <qqbot-at-user id=\"M2\"/>"),
+            "hi <qqbot-at-user id=\"M1\" /> <qqbot-at-user id=\"M2\" />"
+        );
+        assert_eq!(
+            mentions_to_legacy_text("<qqbot-at-user id=\"M2\" /> 好"),
+            "<@M2> 好"
+        );
+        let mut label_names = HashMap::new();
+        label_names.insert("M1".to_owned(), "小明".to_owned());
+        assert_eq!(
+            mentions_to_plain_labels("<@M1> 和 <@UNKNOWN>", &label_names),
+            "@小明 和 @成员"
+        );
+        assert!(extract_mention_targets("没有提及").is_empty());
+    }
+
+    #[test]
+    fn parse_group_event_preserves_mentioned_user_names() {
+        let g = json!({
+            "id": "MSG_MENTION_1",
+            "group_openid": "GROUP_OPENID_1",
+            "content": "<@OTHER_1> 看看这个",
+            "message_type": 0,
+            "author": { "member_openid": "M1", "member_nickname": "小明" },
+            "mentions": [ { "member_openid": "OTHER_1", "member_nickname": "小红", "is_you": false } ]
+        });
+        let parsed = parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &g).unwrap();
+        assert_eq!(parsed.message.text, "@小红 看看这个");
+        assert_eq!(parsed.message.user_name.as_deref(), Some("小明"));
+    }
 
     #[test]
     fn parses_group_at_and_c2c_events_and_filters_noise() {
