@@ -525,14 +525,15 @@ impl RpcContext {
     }
 
     fn resolve_workspace_id(&self, id: &str) -> Result<String, (&'static str, String)> {
-        let default_path = self
+        let default_path = self.app.workspace.display().to_string();
+        let canonical_default = self
             .app
             .workspace
             .canonicalize()
             .unwrap_or_else(|_| self.app.workspace.clone())
             .display()
             .to_string();
-        if workspace_id(&default_path) == id {
+        if workspace_id(&default_path) == id || workspace_id(&canonical_default) == id {
             return Ok(default_path);
         }
         let workspaces = self
@@ -553,7 +554,8 @@ impl RpcContext {
             .runtime
             .list_workspaces()
             .map_err(|e| ("internal_error", e.to_string()))?;
-        let default_path = self
+        let default_path = self.app.workspace.display().to_string();
+        let canonical_default = self
             .app
             .workspace
             .canonicalize()
@@ -581,7 +583,7 @@ impl RpcContext {
             .collect();
         Ok(json!({
             "workspaces": workspaces,
-            "defaultId": workspace_id(&default_path),
+            "defaultId": workspace_id(&canonical_default),
             "roots": allowed_workspace_roots(&self.app.workspace)
                 .iter()
                 .map(|root| root.display().to_string())
