@@ -796,7 +796,7 @@ fn session(runtime: &Runtime, mode: Mode, workspace: &str) -> SessionId {
 #[test]
 fn mock_run_persists_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     crate::test_support::run_text(&runtime, &session, "hello", &["Hello, world."]).unwrap();
     let projection = runtime.show_session(&session).unwrap();
     assert!(
@@ -850,7 +850,7 @@ fn imagine_run_with_disabled_tool_records_failure_then_completes() {
 #[test]
 fn cancel_before_stream_is_idempotent() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     let cancel = CancelToken::new();
     cancel.cancel();
     let err = crate::test_support::run_text_cancelled(
@@ -942,7 +942,7 @@ fn cron_task_advances_and_never_double_fires() {
 #[test]
 fn forks_session() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     let fork = runtime.fork_session(&session).unwrap();
     assert_ne!(fork, session);
     let projection = runtime.show_session(&fork).unwrap();
@@ -998,7 +998,7 @@ fn agent_mode_spawns_code_child_with_usage_rollup() {
 #[test]
 fn compact_uses_model_and_keeps_tail() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     for i in 0..4 {
         crate::test_support::run_text(
             &runtime,
@@ -6369,7 +6369,7 @@ impl Provider for FlakyProvider {
 #[test]
 fn retries_transient_provider_errors_then_succeeds() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -6439,7 +6439,7 @@ fn retries_transient_provider_errors_then_succeeds() {
 #[test]
 fn exports_and_archives_session() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     let exported = runtime.export_session(&session).unwrap();
     assert!(exported.as_array().unwrap().iter().any(|event| {
         event.get("type").and_then(|value| value.as_str()) == Some("session.created")
@@ -6460,7 +6460,7 @@ fn exports_and_archives_session() {
 #[test]
 fn pause_and_resume_task() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Work, "/tmp");
+    let session = session(&runtime, Mode::Work, env!("CARGO_MANIFEST_DIR"));
     let task_id = runtime
         .create_task(CreateTask {
             session_id: session,
@@ -6505,7 +6505,7 @@ fn remembers_and_recalls() {
 #[test]
 fn searches_session_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, "/tmp");
+    let session = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     crate::test_support::run_text(&runtime, &session, "unique-needle-xyz", &["found"]).unwrap();
     let hits = runtime.search_sessions("unique-needle-xyz").unwrap();
     assert_eq!(hits.len(), 1);
@@ -6517,8 +6517,8 @@ fn search_sessions_for_user_scopes_text_and_metadata() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let (alice, _) = runtime.create_user("alice").unwrap();
     let (bob, _) = runtime.create_user("bob").unwrap();
-    let a = session(&runtime, Mode::Code, "/tmp");
-    let b = session(&runtime, Mode::Code, "/tmp");
+    let a = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
+    let b = session(&runtime, Mode::Code, env!("CARGO_MANIFEST_DIR"));
     runtime.set_session_user(&a, &alice.id).unwrap();
     runtime.set_session_user(&b, &bob.id).unwrap();
     runtime

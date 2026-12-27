@@ -177,9 +177,18 @@ pub(super) fn search_options(
             return report;
         }
     };
+    // scan_report returns canonical paths; key drafts canonically as well so
+    // lookups and dedup match on macOS/Windows symlink or verbatim prefixes.
+    let canonical_drafts: std::collections::HashMap<PathBuf, &str> = drafts
+        .iter()
+        .map(|(path, text)| {
+            let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+            (key, text.as_str())
+        })
+        .collect();
     let (mut paths, incomplete) = scan_report(root, cancel);
     report.limited = incomplete;
-    paths.extend(drafts.keys().cloned());
+    paths.extend(canonical_drafts.keys().cloned());
     paths.sort();
     paths.dedup();
     let canonical_root = root.canonicalize().ok();
@@ -190,8 +199,8 @@ pub(super) fn search_options(
             report.limited = true;
             break;
         }
-        let text = if let Some(draft) = drafts.get(&path) {
-            draft.clone()
+        let text = if let Some(draft) = canonical_drafts.get(&path) {
+            (*draft).to_owned()
         } else if canonical_root
             .as_ref()
             .is_some_and(|canonical_root| path.starts_with(canonical_root))
@@ -583,12 +592,16 @@ mod tests {
         ] {
             fs::write(root.path().join(name), "needle").unwrap();
         }
+        let canonical_root = root.path().canonicalize().unwrap();
         let paths = scan(root.path(), &CancelToken::new());
         for excluded in ["generated/output", "error.log", "src/secret-key"] {
-            assert!(!paths.contains(&root.path().join(excluded)), "{excluded}");
+            assert!(
+                !paths.contains(&canonical_root.join(excluded)),
+                "{excluded}"
+            );
         }
         for included in ["keep.log", "src/secret-keep", "src/main.rs"] {
-            assert!(paths.contains(&root.path().join(included)), "{included}");
+            assert!(paths.contains(&canonical_root.join(included)), "{included}");
         }
         let report = search(
             root.path(),
@@ -658,7 +671,7 @@ mod tests {
         assert_eq!(report.skipped, 1);
         let results = report.matches;
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].path, path);
+        assert_eq!(results[0].path, path.canonicalize().unwrap());
         assert_eq!(results[0].line, 2);
         assert_eq!(results[0].text, "中文 query");
         assert_eq!(results[1].line, 3);
@@ -678,7 +691,10 @@ mod tests {
         fs::write(root.path().join("target/ignored"), "test").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.path(), root.path().join("cycle")).unwrap();
-        assert_eq!(scan(root.path(), &CancelToken::new()), vec![path]);
+        assert_eq!(
+            scan(root.path(), &CancelToken::new()),
+            vec![path.canonicalize().unwrap()]
+        );
         let cancel = CancelToken::new();
         cancel.cancel();
         assert!(scan(root.path(), &cancel).is_empty());

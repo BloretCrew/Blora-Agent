@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn external_model_does_not_overwrite_native_routing() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         runtime
             .set_session_routing(&id, "scripted", "native-model")
             .unwrap();
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn context_cursor_only_sends_missing_history() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         crate::test_support::run_text(&runtime, &id, "old-user", &["old reply"]).unwrap();
         let cursor = runtime.show_session(&id).unwrap().last_sequence;
         let all = context_prompt(&runtime.events(&id).unwrap(), 0, "new-user");
@@ -473,7 +473,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
     #[test]
     fn concurrent_same_name_tools_complete_by_call_id() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         let run = RunId::generate();
         let turn = TurnId::generate();
         runtime
@@ -550,7 +550,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
     #[test]
     fn queue_cancel_after_success_restores_unsent_messages() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         for message in ["first", "second", "third"] {
             runtime.queue_steer(&id, message).unwrap();
         }
@@ -590,7 +590,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
     #[test]
     fn queue_cancel_before_input_restores_current_message() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         runtime.queue_steer(&id, "first").unwrap();
         runtime.queue_steer(&id, "second").unwrap();
         let pending = runtime.pending_inputs(&id).unwrap();
@@ -602,7 +602,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
     #[test]
     fn warning_is_visible_status_not_reasoning_or_context() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         let run = RunId::generate();
         let turn = TurnId::generate();
         runtime
@@ -643,7 +643,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
     #[test]
     fn context_history_is_bounded_utf8_tail() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let id = session(&runtime, "/tmp");
+        let id = session(&runtime, env!("CARGO_MANIFEST_DIR"));
         runtime
             .emit(
                 &id,

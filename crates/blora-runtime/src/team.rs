@@ -1264,7 +1264,7 @@ mod tests {
             .store
             .create_session(CreateSession {
                 title: None,
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 mode: blora_types::Mode::Code,
                 parent_session_id: None,
             })
@@ -1276,7 +1276,7 @@ mod tests {
             .insert_team(&TeamRecord {
                 owner_session_id: Some(owner_session.clone()),
                 id: team_id.clone(),
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 name: "Board".to_owned(),
                 description: None,
                 created_at: now,
@@ -1352,7 +1352,7 @@ mod tests {
             .insert_team(&TeamRecord {
                 owner_session_id: None,
                 id: other.clone(),
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 name: "Other".to_owned(),
                 description: None,
                 created_at: now,
@@ -1397,7 +1397,7 @@ mod tests {
             .store
             .create_session(CreateSession {
                 title: None,
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 mode: blora_types::Mode::Code,
                 parent_session_id: None,
             })
@@ -1421,7 +1421,12 @@ mod tests {
                 &RunOptions::default(),
             )
             .unwrap();
-        let team = runtime.store.list_teams("/tmp").unwrap()[0].id.clone();
+        let team = runtime
+            .store
+            .list_teams(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()[0]
+            .id
+            .clone();
         for status in [
             "in_progress",
             "review",

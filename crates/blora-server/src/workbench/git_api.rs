@@ -233,6 +233,7 @@ mod tests {
         assert!(!paths.iter().any(|path| path.ends_with('/')), "{paths:?}");
     }
 
+    #[cfg(unix)] // Windows filenames cannot contain '"'
     #[test]
     fn git_files_are_relative_to_nested_workspace() {
         let root = tempfile::tempdir().unwrap();

@@ -788,13 +788,13 @@ fn scripted_runs_have_separate_canonical_transcripts() {
     let main = runtime
         .create_session(CreateSession {
             title: None,
-            workspace_path: "/tmp".into(),
+            workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
             mode: Mode::Code,
             parent_session_id: None,
         })
         .unwrap();
     let mut panel = RightPanel::default();
-    panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
+    panel.open(Tab::Chat, &runtime, Path::new(env!("CARGO_MANIFEST_DIR")));
     let side = panel.chat.as_ref().unwrap().id.clone();
     let options = crate::tui_run_options(blora_policy::PermissionMode::Ask, "scripted", "scripted");
     thread::scope(|scope| {

@@ -55,16 +55,18 @@ jobs:
           cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui -p blora-desktop --no-default-features --no-fail-fast 2>&1 | tee test.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            awk '
+            summary=$(tr -d '\r' < test.log | awk '
+              /Running / { line=$0; sub(/^[ \t]+/, "", line); target=line }
+              /test result: FAILED/ { line=$0; sub(/^[ \t]+/, "", line); print target " => " line }
+            ' | head -15 | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
+            if [ -n "$summary" ]; then printf '::error::%s\n' "$summary"; fi
+            reasons=$(tr -d '\r' < test.log | awk '
               /^---- .* stdout ----$/ { name=$2 }
-              /^thread .* panicked at/ { if ((getline msg) > 0) { sub(/^[ \t]+/, "", msg); key=name ": " msg; count[key]++ } }
-              END { for (k in count) printf "%4d  %s\n", count[k], k }
-            ' test.log | sort -rn | head -10 | while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done
-            if ! grep -q 'panicked at' test.log; then
-              grep -E '^error' test.log | head -5 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
-            fi
+              /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
+              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra; cnt[k]++; ex[k]=name; n=0 } }
+              END { for (k in cnt) printf "%04d\t%s (%s)\n", cnt[k], k, ex[k] }
+            ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
+            if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
           fi
           exit "$status"
       - name: Verify cancellable foreground shell by platform
@@ -86,17 +88,21 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored 2>&1 | tee pty-test.log
+          cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored 2>&1 | tee test.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            awk '
+            summary=$(tr -d '\r' < test.log | awk '
+              /Running / { line=$0; sub(/^[ \t]+/, "", line); target=line }
+              /test result: FAILED/ { line=$0; sub(/^[ \t]+/, "", line); print target " => " line }
+            ' | head -15 | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
+            if [ -n "$summary" ]; then printf '::error::%s\n' "$summary"; fi
+            reasons=$(tr -d '\r' < test.log | awk '
               /^---- .* stdout ----$/ { name=$2 }
-              /^thread .* panicked at/ { if ((getline msg) > 0) { sub(/^[ \t]+/, "", msg); key=name ": " msg; count[key]++ } }
-              END { for (k in count) printf "%4d  %s\n", count[k], k }
-            ' pty-test.log | sort -rn | head -10 | while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done
-            grep -E '^failures:$|^    [a-zA-Z0-9_:]+$' pty-test.log | tail -12
+              /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
+              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra; cnt[k]++; ex[k]=name; n=0 } }
+              END { for (k in cnt) printf "%04d\t%s (%s)\n", cnt[k], k, ex[k] }
+            ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
+            if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
           fi
           exit "$status"
       - name: Smoke-test Unix background daemon CLI lifecycle
