@@ -2684,6 +2684,28 @@ impl SqliteStore {
         .map_err(BloraError::storage)
     }
 
+    pub fn get_agent_message_by_key(
+        &self,
+        sender_session: &SessionId,
+        target_agent: &AgentId,
+        key: &str,
+    ) -> Result<Option<InboxItem>> {
+        let conn = self.lock();
+        let now = self.clock.now();
+        conn.query_row(
+            "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id,
+                    sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at,
+                    message_kind, correlation_id, rejection_reason
+             FROM steers
+             WHERE sender_session_id=?1 AND target_agent_id=?2 AND mode='agent_message' AND agent_message_key=?3
+             LIMIT 1",
+            params![sender_session.as_str(), target_agent.as_str(), key],
+            move |row| read_item(row, now),
+        )
+        .optional()
+        .map_err(BloraError::storage)
+    }
+
     pub fn get_agent_message_by_client_id(
         &self,
         agent: &AgentId,

@@ -5005,10 +5005,11 @@ fn tool_search_enables_deferred_plugin_tools() {
 #[test]
 fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(dir_path.as_path().join(".blora")).unwrap();
     let fake_server =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
-    let mcp_config = dir.path().join("mcp.json");
+    let mcp_config = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &mcp_config,
         serde_json::to_string(&json!({
@@ -5021,7 +5022,7 @@ fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
     )
     .unwrap();
     std::fs::write(
-        dir.path().join(".blora/mcp.json"),
+        dir_path.as_path().join(".blora/mcp.json"),
         std::fs::read(&mcp_config).unwrap(),
     )
     .unwrap();
@@ -5032,7 +5033,7 @@ fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
     config.include_workspace_plugins = false;
     config.tool_search_eager = true;
     let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let recorder = Recorder::install(&runtime, vec![text_reply("done", "stop")], None);
     runtime
         .run(
@@ -5055,7 +5056,7 @@ fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
     assert!(tools.contains(&"mcp__query__add"));
     assert!(!tools.iter().any(|name| name.starts_with("mcp__writer__")));
     drop(requests);
-    let manager = crate::McpManager::load_with(dir.path(), None, true, false).unwrap();
+    let manager = crate::McpManager::load_with(dir_path.as_path(), None, true, false).unwrap();
     assert!(manager.server_tool_is_read_only("mcp__query__echo"));
     assert!(!manager.server_tool_is_read_only("mcp__writer__echo"));
 }
@@ -5063,11 +5064,12 @@ fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
 #[test]
 fn switching_to_plan_mid_run_hides_write_mcp_tools_and_keeps_read_tools() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(dir_path.as_path().join(".blora")).unwrap();
     let fake_server =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
     std::fs::write(
-        dir.path().join(".blora/mcp.json"),
+        dir_path.as_path().join(".blora/mcp.json"),
         serde_json::to_string(&json!({
             "servers": {
                 "query": {"command": "python3", "args": [fake_server.display().to_string()], "read_only": true},
@@ -5084,7 +5086,7 @@ fn switching_to_plan_mid_run_hides_write_mcp_tools_and_keeps_read_tools() {
     config.include_workspace_plugins = false;
     config.tool_search_eager = true;
     let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let recorder = Recorder::install(
         &runtime,
         vec![
@@ -5186,8 +5188,9 @@ fn mcp_config_changes_take_effect_on_the_next_run() {
 #[test]
 fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
     let dir = tempfile::tempdir().unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5202,7 +5205,7 @@ fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
             }),
         )
         .unwrap();
-    let policy = Policy::with_mode(dir.path(), PermissionMode::Ask)
+    let policy = Policy::with_mode(dir_path.as_path(), PermissionMode::Ask)
         .unwrap()
         .with_rules(blora_policy::RuleSet {
             version: 1,
@@ -5211,7 +5214,7 @@ fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
                 target: blora_policy::RuleTarget::Tool("mcp__blocked__*".to_owned()),
             }],
         });
-    let manager = crate::McpManager::load_with(dir.path(), None, false, false);
+    let manager = crate::McpManager::load_with(dir_path.as_path(), None, false, false);
     let call = ToolCall {
         id: "call_blocked_mcp".to_owned(),
         name: "mcp__blocked__echo".to_owned(),
@@ -5233,7 +5236,7 @@ fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
             Mode::Code,
             manager.as_ref(),
             &[],
-            dir.path().to_str().unwrap(),
+            dir_path.as_path().to_str().unwrap(),
             None,
             false,
         )
@@ -5250,7 +5253,8 @@ fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
 #[test]
 fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("mcp.json");
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5264,7 +5268,8 @@ fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     assert_eq!(
         manager
             .as_ref()
@@ -5273,7 +5278,7 @@ fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
         crate::mcp::McpToolPolicy::Deny
     );
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5298,7 +5303,9 @@ fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
             &session,
             &run_id,
             &turn_id,
-            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &LocalBackend::new(
+                Policy::with_mode(dir_path.as_path(), PermissionMode::Yolo).unwrap(),
+            ),
             &call,
             &RunOptions {
                 permission: Some(PermissionMode::Yolo),
@@ -5308,7 +5315,7 @@ fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
             Mode::Code,
             manager.as_ref(),
             &[],
-            dir.path().to_str().unwrap(),
+            dir_path.as_path().to_str().unwrap(),
             None,
             false,
         )
@@ -5324,9 +5331,10 @@ fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
 #[test]
 fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
     let dir = tempfile::tempdir().unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
     let fake_server =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
-    let config_path = dir.path().join("mcp.json");
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5341,9 +5349,10 @@ fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5358,7 +5367,7 @@ fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
             }),
         )
         .unwrap();
-    let policy = Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap();
+    let policy = Policy::with_mode(dir_path.as_path(), PermissionMode::Auto).unwrap();
     let call = ToolCall {
         id: "call_allowed_mcp".to_owned(),
         name: "mcp__allowed__echo".to_owned(),
@@ -5380,7 +5389,7 @@ fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
             Mode::Code,
             manager.as_ref(),
             &[],
-            dir.path().to_str().unwrap(),
+            dir_path.as_path().to_str().unwrap(),
             None,
             false,
         )
@@ -5397,9 +5406,10 @@ fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
 #[test]
 fn mcp_server_policy_controls_resource_tools_before_connection() {
     let dir = tempfile::tempdir().unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
     let fake_server =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
-    let config_path = dir.path().join("mcp.json");
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5415,9 +5425,10 @@ fn mcp_server_policy_controls_resource_tools_before_connection() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5451,14 +5462,16 @@ fn mcp_server_policy_controls_resource_tools_before_connection() {
                 &session,
                 &run_id,
                 &turn_id,
-                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap()),
+                &LocalBackend::new(
+                    Policy::with_mode(dir_path.as_path(), PermissionMode::Auto).unwrap(),
+                ),
                 &call,
                 &options,
                 &CancelToken::new(),
                 Mode::Code,
                 manager.as_ref(),
                 &[],
-                dir.path().to_str().unwrap(),
+                dir_path.as_path().to_str().unwrap(),
                 None,
                 false,
             )
@@ -5483,9 +5496,10 @@ fn mcp_server_policy_controls_resource_tools_before_connection() {
 #[test]
 fn mcp_server_ask_requires_approval_before_resource_connection() {
     let dir = tempfile::tempdir().unwrap();
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
     let fake_server =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
-    let config_path = dir.path().join("mcp.json");
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5500,9 +5514,10 @@ fn mcp_server_ask_requires_approval_before_resource_connection() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5539,7 +5554,9 @@ fn mcp_server_ask_requires_approval_before_resource_connection() {
                 &session,
                 &run_id,
                 &turn_id,
-                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+                &LocalBackend::new(
+                    Policy::with_mode(dir_path.as_path(), PermissionMode::Yolo).unwrap(),
+                ),
                 &call,
                 &RunOptions {
                     permission: Some(PermissionMode::Yolo),
@@ -5550,7 +5567,7 @@ fn mcp_server_ask_requires_approval_before_resource_connection() {
                 Mode::Code,
                 manager.as_ref(),
                 &[],
-                dir.path().to_str().unwrap(),
+                dir_path.as_path().to_str().unwrap(),
                 None,
                 false,
             )
@@ -5568,7 +5585,8 @@ fn mcp_server_ask_requires_approval_before_resource_connection() {
 #[test]
 fn mcp_config_ask_requires_approval_in_noninteractive_run() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("mcp.json");
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5582,9 +5600,10 @@ fn mcp_config_ask_requires_approval_in_noninteractive_run() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5608,7 +5627,7 @@ fn mcp_config_ask_requires_approval_in_noninteractive_run() {
         &session,
         &run_id,
         &turn_id,
-        &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+        &LocalBackend::new(Policy::with_mode(dir_path.as_path(), PermissionMode::Yolo).unwrap()),
         &call,
         &RunOptions {
             permission: Some(PermissionMode::Yolo),
@@ -5619,7 +5638,7 @@ fn mcp_config_ask_requires_approval_in_noninteractive_run() {
         Mode::Code,
         manager.as_ref(),
         &[],
-        dir.path().to_str().unwrap(),
+        dir_path.as_path().to_str().unwrap(),
         None,
         false,
     );
@@ -5632,7 +5651,8 @@ fn mcp_config_ask_requires_approval_in_noninteractive_run() {
 #[test]
 fn mcp_config_ask_waits_for_human_approval_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("mcp.json");
+    let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+    let config_path = dir_path.as_path().join("mcp.json");
     std::fs::write(
         &config_path,
         serde_json::json!({
@@ -5646,9 +5666,10 @@ fn mcp_config_ask_waits_for_human_approval_before_connecting() {
         .to_string(),
     )
     .unwrap();
-    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let manager =
+        crate::McpManager::load_with(dir_path.as_path(), Some(&config_path), false, false);
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let session = session(&runtime, Mode::Code, dir_path.as_path().to_str().unwrap());
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     runtime
@@ -5684,7 +5705,9 @@ fn mcp_config_ask_waits_for_human_approval_before_connecting() {
             &session,
             &run_id,
             &turn_id,
-            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &LocalBackend::new(
+                Policy::with_mode(dir_path.as_path(), PermissionMode::Yolo).unwrap(),
+            ),
             &call,
             &RunOptions {
                 permission: Some(PermissionMode::Yolo),
@@ -5695,7 +5718,7 @@ fn mcp_config_ask_waits_for_human_approval_before_connecting() {
             Mode::Code,
             manager.as_ref(),
             &[],
-            dir.path().to_str().unwrap(),
+            dir_path.as_path().to_str().unwrap(),
             None,
             false,
         );

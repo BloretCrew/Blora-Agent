@@ -525,7 +525,13 @@ impl RpcContext {
     }
 
     fn resolve_workspace_id(&self, id: &str) -> Result<String, (&'static str, String)> {
-        let default_path = self.app.workspace.display().to_string();
+        let default_path = self
+            .app
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| self.app.workspace.clone())
+            .display()
+            .to_string();
         if workspace_id(&default_path) == id {
             return Ok(default_path);
         }

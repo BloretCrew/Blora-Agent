@@ -1669,21 +1669,27 @@ impl Runtime {
             }
             None
         };
-        if matches!(
-            target.status.as_str(),
-            "failed" | "cancelled" | "interrupted" | "archived"
-        ) && !(delivery == "wake" && target.status == "failed")
-        {
-            return Err(BloraError::IllegalTransition {
-                from: target.status,
-                to: "message accepted".to_owned(),
-            });
-        }
-        if target.status != "running" && delivery == "queue" {
-            return Err(BloraError::IllegalTransition {
-                from: target.status,
-                to: "message accepted".to_owned(),
-            });
+        let already_queued = self
+            .store
+            .get_agent_message_by_key(sender_session, target_agent, key)?
+            .is_some();
+        if !already_queued {
+            if matches!(
+                target.status.as_str(),
+                "failed" | "cancelled" | "interrupted" | "archived"
+            ) && !(delivery == "wake" && target.status == "failed")
+            {
+                return Err(BloraError::IllegalTransition {
+                    from: target.status,
+                    to: "message accepted".to_owned(),
+                });
+            }
+            if target.status != "running" && delivery == "queue" {
+                return Err(BloraError::IllegalTransition {
+                    from: target.status,
+                    to: "message accepted".to_owned(),
+                });
+            }
         }
         let sender_id = sender_agent.as_ref().map(|agent| &agent.id);
         let sender_session_for_event = sender_session.clone();

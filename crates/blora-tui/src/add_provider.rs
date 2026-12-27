@@ -1775,15 +1775,38 @@ mod oauth_enrollment_tests {
         );
     }
 
+    fn read_enroll_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let mut len = 0usize;
+                for line in head.lines() {
+                    if let Some(v) = line.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if buf.len() >= pos + 4 + len {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return String::from_utf8_lossy(&buf).into_owned(),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
     #[test]
     fn connector_scope_enrolls_with_bearer_token() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 8192];
-            let n = stream.read(&mut request).unwrap_or(0);
-            let head = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+            let request = read_enroll_request(&mut stream);
+            let head = String::from_utf8_lossy(request.as_bytes()).to_ascii_lowercase();
             assert!(
                 head.starts_with("post /api/user/connectors/enroll "),
                 "{head}"
@@ -1797,6 +1820,7 @@ mod oauth_enrollment_tests {
                 body
             )
             .unwrap();
+            std::io::Write::flush(&mut stream).unwrap();
         });
         let enrollment =
             enroll_after_authorization(&base, &credential(blora_crewrouter::DEFAULT_SCOPE))
@@ -1813,8 +1837,7 @@ mod oauth_enrollment_tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
+            let _ = read_enroll_request(&mut stream);
             let body = r#"{"error":"insufficient_scope"}"#;
             write!(
                 stream,
@@ -1823,6 +1846,7 @@ mod oauth_enrollment_tests {
                 body
             )
             .unwrap();
+            std::io::Write::flush(&mut stream).unwrap();
         });
         let result =
             enroll_after_authorization(&base, &credential(blora_crewrouter::DEFAULT_SCOPE))

@@ -194,6 +194,14 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Vec<InboxItem>> {
         Err(BloraError::storage("agent message listing not supported"))
     }
+    fn get_agent_message_by_key(
+        &self,
+        _sender_session: &SessionId,
+        _target_agent: &AgentId,
+        _key: &str,
+    ) -> Result<Option<InboxItem>> {
+        Ok(None)
+    }
     fn get_agent_message_by_client_id(
         &self,
         agent: &AgentId,
@@ -945,6 +953,14 @@ impl RuntimeStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<InboxItem>> {
         SqliteStore::list_agent_messages(self, agent, status, after, limit)
+    }
+    fn get_agent_message_by_key(
+        &self,
+        sender_session: &SessionId,
+        target_agent: &AgentId,
+        key: &str,
+    ) -> Result<Option<InboxItem>> {
+        SqliteStore::get_agent_message_by_key(self, sender_session, target_agent, key)
     }
     fn get_agent_message_by_client_id(
         &self,

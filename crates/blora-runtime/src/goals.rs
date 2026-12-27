@@ -173,7 +173,7 @@ mod tests {
         let session_id = runtime
             .create_session(CreateSession {
                 title: Some("t".to_owned()),
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 mode: blora_types::Mode::Work,
                 parent_session_id: None,
             })

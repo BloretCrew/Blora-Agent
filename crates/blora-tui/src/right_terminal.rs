@@ -624,7 +624,7 @@ mod tests {
         pane.paste("printf 'PASTE_OK\\n'").unwrap();
         pane.input(b"\r").unwrap();
         wait_for(&mut pane, "PASTE_OK");
-        pane.input(b"sleep 30; printf 'INTERRUPTED_OK\\n'\r")
+        pane.input(b"sleep 30 && printf 'INTERRUPTED_OK\\n'\r")
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while pane.master.as_ref().unwrap().process_group_leader() == pane.pid.map(|pid| pid as i32)

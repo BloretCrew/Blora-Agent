@@ -1174,7 +1174,13 @@ mod editor_tests {
         files.sync(root.path());
         assert_eq!(files.entries.len(), 1);
         assert!(files.pending_tree.is_none());
-        assert_eq!(files.preview_path.as_ref(), Some(&path));
+        assert_eq!(
+            files
+                .preview_path
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(path.clone())
+        );
         assert_eq!(files.active_document, Some(0));
         assert_eq!(files.scroll, 5);
         assert_eq!(files.editor.as_ref().unwrap().text(), "drafthello");

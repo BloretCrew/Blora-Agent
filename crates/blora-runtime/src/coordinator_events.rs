@@ -142,7 +142,7 @@ mod tests {
         runtime
             .create_session(CreateSession {
                 title: Some("events test".to_owned()),
-                workspace_path: "/tmp".to_owned(),
+                workspace_path: env!("CARGO_MANIFEST_DIR").to_owned(),
                 mode: Mode::Code,
                 parent_session_id: None,
             })

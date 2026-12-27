@@ -242,6 +242,15 @@ impl RuntimeStore for InMemoryStore {
     ) -> Result<Vec<InboxItem>> {
         self.inner.list_agent_messages(agent, status, after, limit)
     }
+    fn get_agent_message_by_key(
+        &self,
+        sender_session: &SessionId,
+        target_agent: &AgentId,
+        key: &str,
+    ) -> Result<Option<InboxItem>> {
+        self.inner
+            .get_agent_message_by_key(sender_session, target_agent, key)
+    }
     fn get_agent_message_by_client_id(
         &self,
         agent: &AgentId,
