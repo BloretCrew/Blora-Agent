@@ -4,8 +4,8 @@
 //! `/settings` 渠道分页渲染（嵌入设置页 body，非独立弹窗）。
 
 use crate::channels_wizard::{
-    ChannelsRow, ChannelsScreen, ChannelsState, FormRow, PairingSection, QrKind, dm_policy_hint,
-    group_policy_hint, permission_mode_hint, platform_label, qr_halfblock_rows,
+    ChannelsQuick, ChannelsRow, ChannelsScreen, ChannelsState, FormRow, PairingSection, QrKind,
+    dm_policy_hint, group_policy_hint, permission_mode_hint, platform_label, qr_halfblock_rows,
 };
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -96,8 +96,18 @@ pub(crate) fn render_channels_settings(
     if area.width < 8 || area.height < 3 {
         return;
     }
-    let [content, status_area] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let (content, quick_area, status_area) = if area.height >= 6 {
+        let [c, q, st] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        (c, Some(q), st)
+    } else {
+        let [c, st] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        (c, None, st)
+    };
 
     // 底部一行状态 / 错误提示（加载与保存中用项目统一星动画）。
     let spin = spinner(tick);
@@ -132,6 +142,10 @@ pub(crate) fn render_channels_settings(
     };
     frame.render_widget(Paragraph::new(status_line), status_area);
 
+    if let Some(quick) = quick_area {
+        render_quick_bar(frame, quick, channels, pointer, theme, hits);
+    }
+
     match channels.screen {
         ChannelsScreen::List => render_list(frame, content, channels, pointer, theme, tick, hits),
         ChannelsScreen::Detail => {
@@ -165,6 +179,79 @@ pub(crate) fn render_channels_settings(
         ChannelsScreen::Edit => render_edit(frame, content, channels, pointer, theme, hits),
         ChannelsScreen::Qr => render_qr(frame, content, channels, theme, tick),
         ChannelsScreen::Pairing => render_pairing(frame, content, channels, theme, tick, hits),
+    }
+}
+
+fn quick_buttons_for(screen: ChannelsScreen) -> Vec<(&'static str, ChannelsQuick)> {
+    match screen {
+        ChannelsScreen::List => vec![
+            ("+ 新增渠道", ChannelsQuick::Add),
+            ("配对审批", ChannelsQuick::Pairing),
+            ("刷新", ChannelsQuick::Refresh),
+        ],
+        ChannelsScreen::Detail => vec![("返回列表", ChannelsQuick::Back)],
+        ChannelsScreen::AddPlatform
+        | ChannelsScreen::AddFeishuMode
+        | ChannelsScreen::DeleteConfirm => vec![("返回", ChannelsQuick::Back)],
+        ChannelsScreen::Edit => vec![
+            ("保存 (Ctrl+S)", ChannelsQuick::Save),
+            ("取消返回", ChannelsQuick::Back),
+        ],
+        ChannelsScreen::Qr => vec![
+            ("重新获取二维码", ChannelsQuick::QrRefresh),
+            ("返回列表", ChannelsQuick::Back),
+        ],
+        ChannelsScreen::Pairing => vec![
+            ("批准选中待批", ChannelsQuick::Approve),
+            ("撤销选中授权", ChannelsQuick::Revoke),
+            ("刷新", ChannelsQuick::Refresh),
+            ("返回列表", ChannelsQuick::Back),
+        ],
+    }
+}
+
+fn render_quick_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let mut x = area.x;
+    let buttons = quick_buttons_for(channels.screen);
+    // Disable Approve pill visually when no pending item in that pane.
+    for (label, action) in buttons {
+        let is_approve_empty =
+            matches!(action, ChannelsQuick::Approve) && channels.pairing.pending.is_empty();
+        let is_revoke_empty =
+            matches!(action, ChannelsQuick::Revoke) && channels.pairing.approved.is_empty();
+        let text = format!("[ {label} ]");
+        let width = text.width() as u16;
+        if x.saturating_add(width) > area.right() {
+            break;
+        }
+        let rect = Rect::new(x, area.y, width, area.height);
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let (bg, fg) = if is_approve_empty || is_revoke_empty {
+            (theme.bg_raised, theme.text_dim)
+        } else if hovered {
+            (
+                super::liquid::mix(theme.bg_select, theme.accent, 0.22),
+                theme.accent,
+            )
+        } else {
+            (theme.bg_select, theme.text)
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().bg(bg).fg(fg)),
+            rect,
+        );
+        if !(is_approve_empty || is_revoke_empty) {
+            hits.settings_channel_rows
+                .push((rect, ChannelsRow::Quick(action)));
+        }
+        x = x.saturating_add(width).saturating_add(2);
     }
 }
 
@@ -1004,6 +1091,53 @@ fn draw_pairing_section(
         } else {
             hits.settings_channel_rows
                 .push((row_rect, ChannelsRow::PairingApproved(index)));
+        }
+    }
+
+    #[test]
+    fn quick_bar_renders_clickable_actions_for_each_screen() {
+        use crate::channels_wizard::ChannelsQuick;
+        use crate::dialogs::DialogStack;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let _ = DialogStack::default();
+
+        for (screen, expected) in [
+            (ChannelsScreen::List, ChannelsQuick::Add),
+            (ChannelsScreen::Edit, ChannelsQuick::Save),
+            (ChannelsScreen::Qr, ChannelsQuick::QrRefresh),
+            (ChannelsScreen::Pairing, ChannelsQuick::Approve),
+        ] {
+            let mut channels = ChannelsState::default();
+            channels.screen = screen;
+            channels.initialized = true;
+            channels.loading = false;
+            let mut hits = HitMap::default();
+            let backend = TestBackend::new(96, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let theme = Theme::dark();
+                    render_channels_settings(
+                        frame,
+                        Rect::new(0, 0, 96, area.height),
+                        &channels,
+                        None,
+                        &theme,
+                        0,
+                        &mut hits,
+                    );
+                })
+                .unwrap();
+            assert!(
+                hits.settings_channel_rows
+                    .iter()
+                    .any(|(_, row)| *row == ChannelsRow::Quick(expected)),
+                "screen {:?} should expose quick button {:?}",
+                screen,
+                expected
+            );
         }
     }
 }

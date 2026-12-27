@@ -163,6 +163,9 @@ function makeFakeDialogEnv(routes) {
     querySelector(sel) {
       if (sel === '[data-settings-body]') return bodyNode;
       if (sel === '[data-nav-pairing-count]') return badgeNode;
+      if (sel === '[data-field="allowAllUsers"]') {
+        return { closest: () => ({ scrollIntoView() {} }) };
+      }
       return null;
     },
     querySelectorAll(sel) {
@@ -398,4 +401,66 @@ test('scan QR flow posts start and renders local SVG', async () => {
   } finally {
     env.cleanup();
   }
+});
+
+
+test('planStatusPatch updates badges in place only when card id sequence unchanged', () => {
+  const next = JSON.parse(JSON.stringify(SAMPLE_ITEMS));
+  next[1].state = 'online';
+  const currentIds = ['fs-1', 'bb-1'];
+  const patches = mod.planStatusPatch(currentIds, next);
+  assert.ok(Array.isArray(patches));
+  assert.equal(patches.length, 2);
+  assert.ok(patches[1].badgeHtml.includes('运行中'));
+  assert.ok(!patches[1].badgeHtml.includes('已停止'));
+
+  // Different id order or count -> full re-render needed.
+  assert.equal(mod.planStatusPatch(['bb-1', 'fs-1'], next), null);
+  assert.equal(mod.planStatusPatch(['fs-1'], next), null);
+  assert.equal(mod.planStatusPatch(null, next), null);
+});
+
+test('renderListHtml exposes stable card/state hooks for in-place status updates', () => {
+  const html = mod.renderListHtml({
+    items: SAMPLE_ITEMS, loading: false, notice: null, pairing: { pending: [], approved: [] },
+  });
+  assert.ok(html.includes('data-channel-card="fs-1"'));
+  assert.ok(html.includes('data-state-cell="fs-1"'));
+  assert.ok(html.includes('data-error-cell="fs-1" hidden'));
+});
+
+test('pairing filter by channel only shows rows of that channel and offers clear button', () => {
+  const state = {
+    items: [{ config: { id: 'fs-1' } }, { config: { id: 'bb-1' } }],
+    pairingFilter: 'bb-1',
+    notice: null,
+    pairing: {
+      pending: [
+        { channelId: 'fs-1', platform: 'feishu', userId: 'ou_fs_user', expiresAtMs: 1800000000000 },
+        { channelId: 'bb-1', platform: 'bluebubbles', userId: '+15550009', expiresAtMs: 1800000000000 },
+      ],
+      approved: [],
+    },
+  };
+  const filtered = mod.renderPairingHtml(state);
+  assert.ok(filtered.includes('+15550009'));
+  assert.ok(!filtered.includes('ou_fs_user'));
+  assert.ok(filtered.includes('data-action="clear-pairing-filter"'));
+
+  const all = mod.renderPairingHtml({ ...state, pairingFilter: '' });
+  assert.ok(all.includes('ou_fs_user'));
+});
+
+test('form render marks allowAllUsers highlight class when highlightAllowAll set', () => {
+  const html = mod.renderFormHtml({
+    form: mod.emptyForm('bluebubbles', 'bb-1'),
+    formIsEdit: false,
+    formPreviews: null,
+    busy: '',
+    notice: null,
+    highlightAllowAll: true,
+  });
+  assert.ok(html.includes('ba-settings-attention'));
+  // group policy hint specific to BlueBubbles rendered
+  assert.ok(html.includes('iMessage 群推荐 mention'));
 });

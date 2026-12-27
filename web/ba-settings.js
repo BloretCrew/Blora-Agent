@@ -97,6 +97,19 @@
     }
   }
 
+  function planStatusPatch(currentDomIds, nextItems) {
+    const ids = (nextItems || []).map(item => (item.config && item.config.id) || '');
+    if (!Array.isArray(currentDomIds) || currentDomIds.length !== ids.length) return null;
+    for (let i = 0; i < ids.length; i += 1) {
+      if (currentDomIds[i] !== ids[i]) return null;
+    }
+    return (nextItems || []).map(item => ({
+      id: (item.config && item.config.id) || '',
+      badgeHtml: renderBadge(stateBadge(item.state)),
+      errorHtml: item.lastError ? escapeHtml(item.lastError) : '',
+    }));
+  }
+
   function cleanSvg(svg) {
     if (!svg || typeof svg !== 'string') return '';
     if (!svg.includes('<svg') || svg.includes('<script')) return '';
@@ -341,13 +354,13 @@
         const isWeixin = cfg.platform === 'weixin';
         const isFeishu = cfg.platform === 'feishu';
         const running = item.state === 'online' || item.state === 'starting' || item.state === 'reconnecting';
-        return '<section class="ba-settings-card">'
+        return '<section class="ba-settings-card" data-channel-card="' + escapeHtml(cfg.id) + '">'
           + '<div class="ba-settings-card__top">'
           + '<div class="ba-settings-platform">'
           + '<span class="ba-settings-plat-badge" style="background:' + escapeHtml(meta.tone) + '1f;color:' + escapeHtml(meta.tone) + '">' + escapeHtml(meta.badge) + '</span>'
           + '<div><strong>' + title + '</strong><div class="ba-settings-muted">' + escapeHtml(meta.label) + '</div></div>'
           + '</div>'
-          + renderBadge(badge)
+          + '<span class="ba-settings-state-cell" data-state-cell="' + escapeHtml(cfg.id) + '">' + renderBadge(badge) + '</span>'
           + '</div>'
           + '<div class="ba-settings-card__summary">'
           + '<div>' + escapeHtml(previewSummary(item)) + '</div>'
@@ -355,7 +368,7 @@
           + ' · 私聊：' + escapeHtml(cfg.dmPolicy || 'pairing')
           + ' · 群聊：' + escapeHtml(cfg.groupPolicy || 'disabled')
           + (cfg.enabled === false ? ' · <strong>配置已停用</strong>' : '') + '</div>'
-          + (item.lastError ? '<div class="ba-settings-error-text">' + escapeHtml(item.lastError) + '</div>' : '')
+          + '<div class="ba-settings-error-text" data-error-cell="' + escapeHtml(cfg.id) + '"' + (item.lastError ? '' : ' hidden') + '>' + (item.lastError ? escapeHtml(item.lastError) : '') + '</div>'
           + '</div>'
           + '<div class="ba-settings-card__actions">'
           + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="edit-channel" data-id="' + escapeHtml(cfg.id) + '">编辑</button>'
@@ -463,6 +476,13 @@
     });
   }
 
+  function groupPolicyHint(platform) {
+    if (platform === 'weixin') return '个人微信 iLink Bot 主要面向 1v1 私聊，群聊建议保持默认 disabled。';
+    if (platform === 'feishu') return '飞书群内默认需 @机器人；若使用「白名单」策略需将发言人加入白名单或先批准配对。';
+    if (platform === 'bluebubbles') return 'iMessage 群推荐 mention（提及关键词，默认 blora）或 allowlist 策略。';
+    return '按需选择群聊开放范围；disabled 时机器人在群内不响应。';
+  }
+
   function renderFormHtml(state) {
     const f = state.form;
     const meta = PLATFORMS[f.platform] || { label: f.platform };
@@ -539,14 +559,17 @@
       + '<label class="ba-settings-field"><span class="ba-settings-label">私聊访问策略</span><select class="blora-input" data-field="dmPolicy">'
       + optionsHtml(DM_POLICIES, f.dmPolicy) + '</select></label>'
       + '<label class="ba-settings-field"><span class="ba-settings-label">群聊访问策略</span><select class="blora-input" data-field="groupPolicy">'
-      + optionsHtml(GROUP_POLICIES, f.groupPolicy) + '</select></label>'
+      + optionsHtml(GROUP_POLICIES, f.groupPolicy) + '</select>'
+      + '<span class="ba-settings-hint">' + escapeHtml(groupPolicyHint(f.platform)) + '</span></label>'
       + fieldText('白名单用户 ID（逗号或空格分隔）', 'allowedUsersText', f.allowedUsersText, { hint: '非空时未列入的用户静默忽略；留空配合 pairing 策略可向陌生人发配对码。' })
-      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（open 策略必需，慎用）</span></label>'
+      + '<label class="ba-settings-field ba-settings-check' + (state.highlightAllowAll ? ' ba-settings-attention' : '') + '"><input type="checkbox" data-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（open 策略必需，慎用）</span></label>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="requireMention"' + (f.requireMention ? ' checked' : '') + '><span>群聊需要 @ 机器人或关键词才响应</span></label>'
       + '</div>'
       + '<details class="ba-settings-advanced"><summary>高级选项（群白名单、多行拆分等）</summary>'
       + '<div class="ba-settings-form-grid" style="margin-top:10px">'
-      + fieldText('允许的群 ID（逗号分隔，留空不限群）', 'groupAllowedIdsText', f.groupAllowedIdsText)
+      + fieldText('允许的群 ID（逗号分隔，留空不限群）', 'groupAllowedIdsText', f.groupAllowedIdsText, {
+        hint: f.platform === 'bluebubbles' ? 'iMessage 群 GUID 形如 iMessage;+;chat...，请完整填写（含 ;+;），切勿拆成手机号。' : '',
+      })
       + (f.platform === 'weixin' ? '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="splitMultiline"' + (f.splitMultiline ? ' checked' : '') + '><span>多行文本按行拆成多条气泡</span></label>' : '')
       + '</div></details>'
       + '</section>'
@@ -569,6 +592,10 @@
     else if (done) { statusLabel = '✅ 已完成，渠道已保存并启动'; badgeTone = 'ok'; }
     else if (failed) { statusLabel = qr.message || (qr.status === 'expired' ? '二维码已过期，请重新生成' : '扫码失败'); badgeTone = 'danger'; }
     const svg = cleanSvg(qr.qrSvg);
+    const now = Date.now();
+    const deadline = qr.deadlineMs || (now + 300000);
+    const remainSec = Math.max(0, Math.round((deadline - now) / 1000));
+    const percent = Math.max(0, Math.min(100, Math.round(((deadline - now) / 300000) * 100)));
     const hint = isWx
       ? '请使用个人微信“扫一扫”扫描下方二维码，并在手机上确认登录 iLink Bot。二维码过期会自动刷新（最多 3 次）。'
       : '请使用飞书（或 Lark）“扫一扫”扫描下方二维码并确认授权。完成后会自动获得 App ID / Secret、识别飞书或 Lark 域名并启动长连接。';
@@ -577,8 +604,14 @@
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回列表</button>'
       + '</div>'
       + '<div class="ba-settings-qr-layout">'
+      + '<div class="ba-settings-qr-col">'
       + '<div class="ba-settings-qr-box">'
       + (svg && !done ? svg : '<div class="ba-settings-qr-placeholder">' + (done ? '✅' : starHtml()) + '</div>')
+      + '</div>'
+      + (!done && !failed
+        ? '<div class="ba-settings-qr-timer" data-qr-timer>有效期约剩 ' + remainSec + ' 秒</div>'
+          + '<div class="ba-settings-qr-bar"><div class="ba-settings-qr-bar__fill" data-qr-bar style="width:' + percent + '%"></div></div>'
+        : '')
       + '</div>'
       + '<div class="ba-settings-qr-info">'
       + renderBadge({ label: statusLabel, tone: badgeTone, busy: !done && !failed && qr.status !== 'scanned' })
@@ -611,8 +644,16 @@
       + (state.pairing.pending.length ? ' <span class="ba-settings-pill">' + state.pairing.pending.length + '</span>' : '')
       + '</button></div>';
 
-    const pendingRows = state.pairing.pending.length
-      ? state.pairing.pending.map(p => {
+    const filter = state.pairingFilter || '';
+    const pendingList = filter
+      ? (state.pairing.pending || []).filter(p => p.channelId === filter)
+      : (state.pairing.pending || []);
+    const approvedList = filter
+      ? (state.pairing.approved || []).filter(p => p.channelId === filter)
+      : (state.pairing.approved || []);
+
+    const pendingRows = pendingList.length
+      ? pendingList.map(p => {
         const meta = PLATFORMS[p.platform] || { label: p.platform };
         return '<div class="ba-settings-pair-row">'
           + '<div><strong>' + escapeHtml(p.userName || p.userId) + '</strong>'
@@ -623,8 +664,8 @@
       }).join('')
       : '<p class="ba-settings-muted">当前没有待批准的配对请求。</p>';
 
-    const approvedRows = state.pairing.approved.length
-      ? state.pairing.approved.map(p => {
+    const approvedRows = approvedList.length
+      ? approvedList.map(p => {
         const meta = PLATFORMS[p.platform] || { label: p.platform };
         return '<div class="ba-settings-pair-row">'
           + '<div><strong>' + escapeHtml(p.userName || p.userId) + '</strong>'
@@ -645,6 +686,7 @@
       + '</div>'
       + renderNotice(state)
       + subTabs
+      + (filter ? '<div class="ba-settings-inline-banner">仅显示渠道「' + escapeHtml(filter) + '」的配对记录 <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="clear-pairing-filter">显示全部</button></div>' : '')
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-card__head"><strong>凭配对码批准</strong></div>'
       + '<div class="ba-settings-code-bar">'
@@ -653,8 +695,8 @@
       + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="approve-by-code">批准</button>'
       + '</div></section>'
       + '<div class="ba-settings-pair-grid">'
-      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>待批准请求 (' + state.pairing.pending.length + ')</strong></div>' + pendingRows + '</section>'
-      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>已授权用户 (' + state.pairing.approved.length + ')</strong></div>' + approvedRows + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>待批准请求 (' + pendingList.length + ')</strong></div>' + pendingRows + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>已授权用户 (' + approvedList.length + ')</strong></div>' + approvedRows + '</section>'
       + '</div>';
   }
 
@@ -693,6 +735,8 @@
       sub: 'list',
       items: [],
       pairing: { pending: [], approved: [] },
+      pairingFilter: '',
+      highlightAllowAll: false,
       loading: false,
       busy: '',
       notice: null,
@@ -708,6 +752,8 @@
     let qrPollInFlight = false;
     let qrSignature = '';
     let autoReturnTimer = null;
+    let quietInFlight = false;
+    let pointerActiveUntil = 0;
 
     async function csrf(extra) {
       if (window.app && typeof window.app._csrfHeaders === 'function') {
@@ -819,6 +865,7 @@
         state.qr.loginId = data.loginId;
         state.qr.qrUrl = data.qrUrl || '';
         state.qr.qrSvg = data.qrSvg || '';
+        state.qr.deadlineMs = Number(data.expiresAtMs) || (Date.now() + 300000);
         state.qr.status = 'wait';
         state.qr.message = '';
         render();
@@ -842,7 +889,10 @@
         const sig = [data.status, data.qrSvg || '', data.channelId || '', data.message || ''].join('|');
         qr.status = data.status || qr.status;
         if (data.qrUrl) qr.qrUrl = data.qrUrl;
-        if (data.qrSvg) qr.qrSvg = data.qrSvg;
+        if (data.qrSvg && data.qrSvg !== qr.qrSvg) {
+          qr.qrSvg = data.qrSvg;
+          qr.deadlineMs = Date.now() + 300000;
+        }
         if (data.channelId) qr.resultChannelId = data.channelId;
         qr.message = data.message || '';
         if (qr.status === 'confirmed') {
@@ -890,15 +940,21 @@
           break;
         case 'switch-sub':
           stopQrTimer();
+          state.pairingFilter = '';
           state.sub = ds.sub === 'pairing' ? 'pairing' : 'list';
           render();
           if (state.sub === 'pairing') refreshPairing();
           break;
         case 'filter-pairing':
           stopQrTimer();
+          state.pairingFilter = ds.id || '';
           state.sub = 'pairing';
           render();
           refreshPairing();
+          break;
+        case 'clear-pairing-filter':
+          state.pairingFilter = '';
+          render();
           break;
         case 'open-add':
           state.sub = 'add';
@@ -969,10 +1025,19 @@
           syncFormFromDom();
           const errMsg = validateFormClient(state.form);
           if (errMsg) {
+            state.highlightAllowAll = /允许所有用户/.test(errMsg);
             state.notice = { text: errMsg, tone: 'danger' };
             render();
+            if (state.highlightAllowAll) {
+              try {
+                const box = root.querySelector('[data-field="allowAllUsers"]');
+                const field = box && box.closest ? box.closest('.ba-settings-field') : null;
+                field?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+              } catch (_) { /* non-DOM environment */ }
+            }
             return;
           }
+          state.highlightAllowAll = false;
           state.busy = '正在保存…';
           state.notice = { text: '正在保存配置并热应用…', tone: 'busy' };
           render();
@@ -1103,8 +1168,12 @@
       const key = el.getAttribute('data-field');
       if (key && state.form && state.sub === 'form') {
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+        if (key === 'allowAllUsers' && state.form[key]) state.highlightAllowAll = false;
       }
     });
+
+    root.addEventListener('pointermove', () => { pointerActiveUntil = Date.now() + 1500; });
+    root.addEventListener('mousedown', () => { pointerActiveUntil = Date.now() + 1500; });
 
     root.addEventListener('change', event => {
       const el = event.target;
@@ -1112,23 +1181,91 @@
       const key = el.getAttribute('data-field');
       if (key && state.form && state.sub === 'form') {
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+        if (key === 'allowAllUsers' && state.form[key]) state.highlightAllowAll = false;
       }
     });
 
     render();
     refreshAll(false);
 
+    async function quietRefreshStatus() {
+      if (closed || quietInFlight || state.loading || state.busy) return;
+      if (state.section !== 'channels' || (state.sub !== 'list' && state.sub !== 'pairing')) return;
+      if (Date.now() < pointerActiveUntil) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      quietInFlight = true;
+      try {
+        const [listRes] = await Promise.all([request('/api/channels'), refreshPairingCountOnly()]);
+        if (closed) return;
+        const nextItems = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
+        state.items = nextItems;
+        if (state.sub !== 'list') return;
+        const host = bodyHost();
+        const nodes = host && host.querySelectorAll ? Array.from(host.querySelectorAll('[data-channel-card]')) : [];
+        const currentIds = nodes.map(n => n.getAttribute('data-channel-card'));
+        const patches = planStatusPatch(currentIds, nextItems);
+        let applied = Boolean(patches);
+        if (patches && host) {
+          for (const p of patches) {
+            const safeId = String(p.id).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+            const cell = host.querySelector('[data-state-cell="' + safeId + '"]');
+            if (!cell) { applied = false; break; }
+            cell.innerHTML = p.badgeHtml;
+            const errCell = host.querySelector('[data-error-cell="' + safeId + '"]');
+            if (errCell) {
+              errCell.innerHTML = p.errorHtml;
+              errCell.hidden = !p.errorHtml;
+            }
+          }
+        } else {
+          applied = false;
+        }
+        if (!applied) render();
+      } catch (_) {
+        /* keep silent on transient auto-refresh errors */
+      } finally {
+        quietInFlight = false;
+      }
+    }
+
+    async function refreshPairingCountOnly() {
+      const data = await request('/api/channels/pairing');
+      state.pairing = {
+        pending: (data && data.pending) || [],
+        approved: (data && data.approved) || [],
+      };
+      const badge = root.querySelector('[data-nav-pairing-count]');
+      if (badge) {
+        const count = state.pairing.pending.length;
+        badge.textContent = count ? String(count) : '';
+        badge.hidden = !count;
+      }
+    }
+
     const starInterval = setInterval(() => {
       if (closed) return;
       starTick += 1;
       const ch = starChar(starTick);
       root.querySelectorAll('[data-star-slot]').forEach(node => { node.textContent = ch; });
+      if (state.sub === 'qr' && state.qr && state.qr.status !== 'confirmed' && state.qr.status !== 'failed') {
+        const timerNode = root.querySelector('[data-qr-timer]');
+        const barNode = root.querySelector('[data-qr-bar]');
+        if (timerNode && state.qr.deadlineMs) {
+          const remainMs = Math.max(0, state.qr.deadlineMs - Date.now());
+          const sec = Math.round(remainMs / 1000);
+          timerNode.textContent = sec > 0 ? ('有效期约剩 ' + Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒') : '二维码即将过期…';
+          if (barNode && barNode.style) barNode.style.width = Math.max(0, Math.min(100, Math.round((remainMs / 300000) * 100))) + '%';
+        }
+      }
     }, 420);
+
+    const quietInterval = setInterval(quietRefreshStatus, 5000);
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
       clearInterval(starInterval);
+      clearInterval(quietInterval);
       stopQrTimer();
     };
     root.addEventListener('blora-close', event => {
@@ -1226,6 +1363,7 @@
       escapeHtml,
       starChar,
       stateBadge,
+      planStatusPatch,
       cleanSvg,
       parseListText,
       uniqueChannelId,

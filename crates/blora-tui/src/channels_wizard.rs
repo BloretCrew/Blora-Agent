@@ -74,6 +74,20 @@ pub(crate) enum ChannelsRow {
     Confirm(usize),
     PairingPending(usize),
     PairingApproved(usize),
+    /// Clickable quick-action button in the settings quick bar.
+    Quick(ChannelsQuick),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsQuick {
+    Add,
+    Pairing,
+    Refresh,
+    Back,
+    Save,
+    QrRefresh,
+    Approve,
+    Revoke,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2162,6 +2176,10 @@ pub(crate) fn handle_channels_pointer(
     let Hit::ChannelsSettingsRow(row) = hit else {
         return ChannelsInputOutcome::PassThrough;
     };
+    if let ChannelsRow::Quick(action) = row {
+        settings.channels.text_editing = false;
+        return run_quick_action(settings, *action, client, status);
+    }
     if settings.channels.text_editing {
         settings.channels.text_editing = false;
     }
@@ -2222,6 +2240,43 @@ pub(crate) fn handle_channels_pointer(
     }
     status.clone_from(&dialog.status);
     ChannelsInputOutcome::Consumed
+}
+
+fn run_quick_action(
+    settings: &mut SettingsDialog,
+    action: ChannelsQuick,
+    client: Option<&DaemonClient>,
+    status: &mut String,
+) -> ChannelsInputOutcome {
+    match action {
+        ChannelsQuick::Approve => {
+            let dialog = &mut settings.channels;
+            dialog.pairing_section = PairingSection::Pending;
+            dialog.pairing_cursor = dialog
+                .pairing_cursor
+                .min(dialog.pairing.pending.len().saturating_sub(1));
+        }
+        ChannelsQuick::Revoke => {
+            let dialog = &mut settings.channels;
+            dialog.pairing_section = PairingSection::Approved;
+            dialog.pairing_cursor = dialog
+                .pairing_cursor
+                .min(dialog.pairing.approved.len().saturating_sub(1));
+        }
+        _ => {}
+    }
+    let key = match action {
+        ChannelsQuick::Add => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        ChannelsQuick::Pairing => KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        ChannelsQuick::Refresh | ChannelsQuick::QrRefresh => {
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+        }
+        ChannelsQuick::Back => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ChannelsQuick::Save => KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        ChannelsQuick::Approve => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ChannelsQuick::Revoke => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    };
+    handle_channels_key(settings, key, client, status)
 }
 
 /// 供渲染与提示共用的当前屏上下文提示。
@@ -2817,5 +2872,33 @@ mod tests {
         );
         assert_eq!(settings.channels.screen, ChannelsScreen::Detail);
         assert_eq!(settings.channels.selected, 1);
+    }
+
+    #[test]
+    fn quick_action_buttons_drive_same_flow_as_keys() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.initialized = true;
+        settings.channels.loading = false;
+        let mut status = String::new();
+        let add_hit = Hit::ChannelsSettingsRow(ChannelsRow::Quick(ChannelsQuick::Add));
+        let out = handle_channels_pointer(&mut settings, Some(&add_hit), None, &mut status);
+        assert_eq!(out, ChannelsInputOutcome::Consumed);
+        assert_eq!(settings.channels.screen, ChannelsScreen::AddPlatform);
+
+        let back_hit = Hit::ChannelsSettingsRow(ChannelsRow::Quick(ChannelsQuick::Back));
+        handle_channels_pointer(&mut settings, Some(&back_hit), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::List);
+
+        let pair_hit = Hit::ChannelsSettingsRow(ChannelsRow::Quick(ChannelsQuick::Pairing));
+        handle_channels_pointer(&mut settings, Some(&pair_hit), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Pairing);
+
+        // Pairing screen Back returns to List, never closes whole settings accidentally.
+        handle_channels_pointer(&mut settings, Some(&back_hit), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::List);
+
+        // Top-level List Back closes settings.
+        let out = handle_channels_pointer(&mut settings, Some(&back_hit), None, &mut status);
+        assert_eq!(out, ChannelsInputOutcome::CloseSettings);
     }
 }
