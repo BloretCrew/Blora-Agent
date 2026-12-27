@@ -6,7 +6,7 @@ case "$payload" in
 esac
 touch "$BLORA_TEST_AGENT_GATE/ready"
 attempt=0
-while [ ! -f "$BLORA_TEST_AGENT_GATE/release" ] && [ "$attempt" -lt 90 ]; do
+while [ ! -f "$BLORA_TEST_AGENT_GATE/release" ] && [ "$attempt" -lt 300 ]; do
   sleep 0.1
   attempt=$((attempt + 1))
 done

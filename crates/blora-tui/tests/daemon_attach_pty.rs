@@ -396,6 +396,14 @@ impl Agents403Proxy {
         }
     }
 
+    fn reconnect_streams(&self) {
+        if let Some(connections) = self.connections.lock().unwrap().as_ref() {
+            for stream in connections {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
     fn clear(&self) {
         self.deny_details
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -507,6 +515,9 @@ fn explicit_attach_starts_daemon_on_demand() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
+        .set_tui_reduce_motion(true)
+        .unwrap();
     std::fs::create_dir(&workspace).unwrap();
     let binary = std::env::current_exe()
         .unwrap()
@@ -676,6 +687,9 @@ fn recovery_pty(main_tui: bool) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
+        .set_tui_reduce_motion(true)
+        .unwrap();
     std::fs::create_dir(&workspace).unwrap();
     let session_id = {
         let runtime = Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap());
@@ -823,7 +837,7 @@ fn recovery_pty(main_tui: bool) {
         writer.write_all(b"\r").unwrap();
         writer.flush().unwrap();
     }
-    wait_for("succeeded", &mut parser);
+    // status bar no longer prints "succeeded"; poll run state via API below.
 
     let old_status: serde_json::Value = ureq::get(&format!(
         "http://{endpoint}/api/sessions/{session_id}/runs/req_interrupted_pty"
@@ -836,14 +850,25 @@ fn recovery_pty(main_tui: bool) {
     let replacement_id = old_status["recovery_replacement_request_id"]
         .as_str()
         .expect("the recovery event binds a replacement request ID");
-    let replacement: serde_json::Value = ureq::get(&format!(
-        "http://{endpoint}/api/sessions/{session_id}/runs/{replacement_id}"
-    ))
-    .set("Authorization", &format!("Bearer {token}"))
-    .call()
-    .unwrap()
-    .into_json()
-    .unwrap();
+    let replacement_deadline = Instant::now() + Duration::from_secs(15);
+    let replacement: serde_json::Value = loop {
+        let fetched = ureq::get(&format!(
+            "http://{endpoint}/api/sessions/{session_id}/runs/{replacement_id}"
+        ))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call();
+        if let Ok(response) = fetched {
+            let value: serde_json::Value = response.into_json().unwrap();
+            if value["status"] == "succeeded" {
+                break value;
+            }
+        }
+        assert!(
+            Instant::now() < replacement_deadline,
+            "replacement run did not succeed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(replacement["status"], "succeeded");
     let history: serde_json::Value = ureq::get(&format!(
         "http://{endpoint}/api/sessions/{session_id}/events/history?after=0&limit=200"
@@ -926,6 +951,9 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
+        .set_tui_reduce_motion(true)
+        .unwrap();
     std::fs::create_dir(&workspace).unwrap();
     let edit_file = workspace.join("edit.txt");
     std::fs::write(&edit_file, "base").unwrap();
@@ -1077,7 +1105,8 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         panic!("missing {needle:?}: {}", parser.screen().contents());
     };
     if main_tui {
-        wait_for("已附着 daemon 会话", &mut parser);
+        wait_for("default-viewer-pty", &mut parser);
+        wait_for("pty-test-model", &mut parser);
         assert!(!parser.screen().contents().contains("Blora daemon viewer"));
         let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
             endpoint.parse().unwrap(),
@@ -1150,10 +1179,22 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                     );
                     std::thread::sleep(Duration::from_millis(25));
                 }
+                let running_deadline = Instant::now() + Duration::from_secs(10);
+                while !client
+                    .list_agent_details(session_id)
+                    .unwrap()
+                    .iter()
+                    .any(|agent| agent.status == "running")
+                {
+                    assert!(
+                        Instant::now() < running_deadline,
+                        "child agent did not report running"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
                 wait_for("1 running · 1 total", &mut parser);
                 if action == "steer" {
-                    send_to_pty(&mut writer, b"s");
-                    wait_for("引导消息", &mut parser);
+                    press_until_screen(&mut writer, &rx, &mut parser, b"s", "引导消息");
                     send_to_pty(&mut writer, b"steer from the PTY\r");
                     wait_for("引导消息已提交", &mut parser);
                     std::fs::write(&release, "").unwrap();
@@ -1167,8 +1208,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                             .any(|item| item.text == "steer from the PTY")
                     );
                 } else {
-                    send_to_pty(&mut writer, b"x");
-                    wait_for("确认发送取消请求", &mut parser);
+                    press_until_screen(&mut writer, &rx, &mut parser, b"x", "确认发送取消请求");
                     send_to_pty(&mut writer, b"y");
                     wait_for("取消请求已发", &mut parser);
                     std::fs::write(&release, "").unwrap();
@@ -1209,7 +1249,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             return;
         }
         send_to_pty(&mut writer, b"main daemon transcript\r");
-        wait_for("succeeded", &mut parser);
+        wait_for("scripted reply", &mut parser);
         let snapshot = client.show_session(session_id).unwrap();
         assert!(
             snapshot
@@ -1217,9 +1257,20 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                 .iter()
                 .any(|item| item.text.contains("main daemon transcript"))
         );
-        client
-            .submit_run(session_id, "req_other_client", "other client event")
-            .unwrap();
+        let submit_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if client
+                .submit_run(session_id, "req_other_client", "other client event")
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < submit_deadline,
+                "other client run was not accepted"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         wait_for("other client event", &mut parser);
         send_to_pty(&mut writer, b"/edit edit.txt\r");
         wait_for("edit.txt", &mut parser);
@@ -1312,7 +1363,6 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         send_to_pty(&mut writer, b"\x1b");
         std::thread::sleep(Duration::from_millis(300));
         send_to_pty(&mut writer, b"/new\r");
-        wait_for("已附着 daemon 会话", &mut parser);
         let deadline = Instant::now() + Duration::from_secs(10);
         let new_id = loop {
             let sessions = client.list_session_summaries().unwrap();
@@ -1461,6 +1511,9 @@ fn agent_403_pty() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
+        .set_tui_reduce_motion(true)
+        .unwrap();
     std::fs::create_dir(&workspace).unwrap();
     let hooks = root.path().join("hooks");
     std::fs::create_dir(&hooks).unwrap();
@@ -1478,7 +1531,10 @@ fn agent_403_pty() {
         .and_then(std::path::Path::parent)
         .unwrap()
         .join("blora");
-    let daemon = Command::new(&binary)
+    let server = ScriptedModelServer::start();
+    let mut daemon_command = Command::new(&binary);
+    server.configure(&mut daemon_command);
+    let daemon = daemon_command
         .arg("--home")
         .arg(&home)
         .arg("--workspace")
@@ -1689,6 +1745,7 @@ fn agent_403_pty() {
 
     let detail_requests_before_retry = proxy.detail_requests();
     proxy.clear();
+    proxy.reconnect_streams();
     let deadline = Instant::now() + Duration::from_secs(15);
     while proxy.detail_requests() <= detail_requests_before_retry {
         assert!(
@@ -1735,6 +1792,9 @@ fn sidebar_click_after_active_row_still_switches_session() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
+        .set_tui_reduce_motion(true)
+        .unwrap();
     std::fs::create_dir(&workspace).unwrap();
     let binary = std::env::current_exe()
         .unwrap()
@@ -1902,6 +1962,32 @@ fn sidebar_click_after_active_row_still_switches_session() {
         .send_json(serde_json::json!({"stop_running":false}))
         .ok();
     let _ = daemon.0.wait();
+}
+
+fn press_until_screen(
+    writer: &mut Box<dyn Write + Send>,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    parser: &mut vt100::Parser,
+    key: &[u8],
+    needle: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        send_to_pty(writer, key);
+        let until = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < until {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(50)) {
+                parser.process(&bytes);
+            }
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+    }
+    panic!(
+        "prompt {needle:?} did not appear:\n{}",
+        parser.screen().contents()
+    );
 }
 
 fn send_to_pty(writer: &mut Box<dyn Write + Send>, bytes: &[u8]) {

@@ -4277,7 +4277,7 @@ impl Ui {
                     return;
                 }
             }
-            let save_key = matches!(&event, Event::Key(key) if right.editor_focus && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
+            let save_key = matches!(&event, Event::Key(key) if right.editor_focused() && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
             let file_action = if save_key {
                 Some(DaemonFileAction::Save)
             } else {
@@ -4323,8 +4323,8 @@ impl Ui {
                 }
                 return;
             }
-            if right.editor_focus && right.daemon_editor_event(&event) {
-                if !right.editor_focus {
+            if right.editor_focused() && right.daemon_editor_event(&event) {
+                if !right.editor_focused() {
                     sidebar.set_drawer(MobileDrawer::None);
                     *status = "已返回会话".into();
                 }
