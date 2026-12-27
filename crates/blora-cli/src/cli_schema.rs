@@ -222,7 +222,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ConnectCommands,
     },
-    /// 管理 IM 渠道（微信、飞书、企业微信、iMessage）与配对审批。
+    /// 管理 IM 渠道（微信、飞书、企业微信、iMessage、QQ）与配对审批。
     Channels {
         #[command(subcommand)]
         command: ChannelsCommands,
@@ -383,7 +383,7 @@ pub(crate) enum ChannelsCommands {
 #[derive(Debug, Args)]
 pub(crate) struct AddChannelArgs {
     /// 平台类型。
-    #[arg(value_parser = ["weixin", "feishu", "wecom", "bluebubbles"])]
+    #[arg(value_parser = ["weixin", "feishu", "wecom", "bluebubbles", "qq"])]
     pub(crate) platform: String,
     /// 自定义渠道 id（字母、数字、-、_）。
     #[arg(long)]
@@ -406,13 +406,13 @@ pub(crate) struct AddChannelArgs {
     /// 允许所有用户私聊（谨慎开启）。
     #[arg(long)]
     pub(crate) allow_all_users: bool,
-    /// 飞书 App ID（也可用环境变量 BLORA_FEISHU_APP_ID / FEISHU_APP_ID）。
+    /// 飞书 App ID 或 QQ 机器人 AppID（也可用环境变量 BLORA_FEISHU_APP_ID / BLORA_QQ_APP_ID）。
     #[arg(long)]
     pub(crate) app_id: Option<String>,
-    /// 飞书 App Secret（也可用环境变量 BLORA_FEISHU_APP_SECRET / FEISHU_APP_SECRET）。
+    /// 飞书 App Secret 或 QQ 机器人 AppSecret（也可用 BLORA_FEISHU_APP_SECRET / BLORA_QQ_APP_SECRET）。
     #[arg(long)]
     pub(crate) app_secret: Option<String>,
-    /// 飞书域名：feishu 或 lark（默认 feishu）。
+    /// 环境/站点：飞书填 feishu 或 lark；QQ 填 sandbox 启用沙箱（默认正式环境）。
     #[arg(long)]
     pub(crate) domain: Option<String>,
     /// 飞书扫码免填 App ID 一键创建并授权应用（需要 daemon 运行）。
@@ -587,6 +587,32 @@ mod connect_tests {
             panic!("expected channels qr-weixin");
         };
         assert_eq!(id.as_deref(), Some("wx-home"));
+
+        let cli = Cli::try_parse_from([
+            "blora",
+            "channels",
+            "add",
+            "qq",
+            "--app-id",
+            "10200001",
+            "--app-secret",
+            "qq-secret",
+            "--domain",
+            "sandbox",
+            "--group-policy",
+            "mention",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Add(args),
+        }) = cli.command
+        else {
+            panic!("expected channels add qq");
+        };
+        assert_eq!(args.platform, "qq");
+        assert_eq!(args.app_id.as_deref(), Some("10200001"));
+        assert_eq!(args.domain.as_deref(), Some("sandbox"));
+        assert_eq!(args.group_policy.as_deref(), Some("mention"));
 
         assert!(Cli::try_parse_from(["blora", "channels", "add", "unknown"]).is_err());
     }

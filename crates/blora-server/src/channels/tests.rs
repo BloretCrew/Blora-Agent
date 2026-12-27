@@ -1404,3 +1404,651 @@ async fn web_settings_static_assets_are_served_and_linked_in_index() {
     assert!(html.contains("/ba-settings.css"));
     assert!(html.contains("id=\"baSettingsBtn\""));
 }
+
+// ---------------------------------------------------------------------------
+// QQ 官方开放平台机器人（mock WS 网关 + mock REST OpenAPI）
+// ---------------------------------------------------------------------------
+
+struct QqWsMockHandle {
+    commands: std::sync::mpsc::Sender<WsMessage>,
+    stop: Arc<AtomicBool>,
+    identifies: Arc<Mutex<Vec<Value>>>,
+    heartbeats: Arc<AtomicUsize>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+fn start_qq_ws_mock(ws_listener: std::net::TcpListener) -> QqWsMockHandle {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WsMessage>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let identifies = Arc::new(Mutex::new(Vec::new()));
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+
+    let stop_c = stop.clone();
+    let ids_c = identifies.clone();
+    let hbs_c = heartbeats.clone();
+    let join = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let stream = loop {
+            match ws_listener.accept() {
+                Ok((s, _)) => break Some(s),
+                Err(_) => {
+                    if stop_c.load(Ordering::SeqCst) || Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        let Some(stream) = stream else { return };
+        stream
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        let _ = ws.send(WsMessage::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}})
+                .to_string()
+                .into(),
+        ));
+
+        while !stop_c.load(Ordering::SeqCst) {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if ws.send(cmd).is_err() {
+                    return;
+                }
+            }
+            match ws.read() {
+                Ok(WsMessage::Text(t)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                        let op = v.get("op").and_then(Value::as_i64).unwrap_or(-1);
+                        if op == 2 || op == 6 {
+                            ids_c.lock().unwrap().push(v);
+                            let reply = if op == 2 {
+                                json!({"op":0,"s":1,"t":"READY","d":{"version":1,"session_id":"qq-sess-1","user":{"id":"bot1","bot":true},"shard":[0,1]}})
+                            } else {
+                                json!({"op":0,"s":2,"t":"RESUMED","d":""})
+                            };
+                            let _ = ws.send(WsMessage::Text(reply.to_string().into()));
+                        } else if op == 1 {
+                            hbs_c.fetch_add(1, Ordering::SeqCst);
+                            let _ = ws.send(WsMessage::Text(json!({"op":11}).to_string().into()));
+                        }
+                    }
+                }
+                Ok(WsMessage::Close(_)) => break,
+                Err(tungstenite::Error::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        let _ = ws.close(None);
+    });
+
+    QqWsMockHandle {
+        commands: cmd_tx,
+        stop,
+        identifies,
+        heartbeats,
+        join: Some(join),
+    }
+}
+
+impl Drop for QqWsMockHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl QqWsMockHandle {
+    fn push_dispatch(&self, seq: i64, event_type: &str, d: Value) {
+        self.commands
+            .send(WsMessage::Text(
+                json!({"op": 0, "s": seq, "t": event_type, "d": d})
+                    .to_string()
+                    .into(),
+            ))
+            .unwrap();
+    }
+}
+
+struct QqMockHttpState {
+    token_calls: AtomicUsize,
+    gateway_calls: AtomicUsize,
+    group_sends: Mutex<Vec<(String, String, Value)>>, // (group_openid, Authorization, body)
+    user_sends: Mutex<Vec<(String, String, Value)>>,  // (user_openid, Authorization, body)
+}
+
+fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
+    let token_route_state = st.clone();
+    let gateway_route_state = st.clone();
+    Router::new()
+        .route(
+            "/app/getAppAccessToken",
+            post(move || {
+                let st = token_route_state.clone();
+                async move {
+                    let n = st.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // 官方文档 expires_in 示例为字符串 "7200"，这里特意用字符串测试兼容性。
+                    Json(json!({"access_token": format!("tok-{n}"), "expires_in": "7200"}))
+                }
+            }),
+        )
+        .route(
+            "/gateway",
+            get(move || {
+                let st = gateway_route_state.clone();
+                async move {
+                    st.gateway_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"url": format!("ws://127.0.0.1:{ws_port}/websocket/")}))
+                }
+            }),
+        )
+        .route(
+            "/v2/groups/{gid}/messages",
+            post(
+                |State(st): State<Arc<QqMockHttpState>>,
+                 AxumPath(gid): AxumPath<String>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    st.group_sends
+                        .lock()
+                        .unwrap()
+                        .push((gid.clone(), auth.clone(), body.clone()));
+                    let mid = body.get("msg_id").and_then(Value::as_str).unwrap_or("");
+                    if auth == "QQBot tok-1" {
+                        return Json(
+                            json!({"err_code": 40011027, "message": "AccessToken 无效或过期"}),
+                        );
+                    }
+                    if mid == "expired_anchor" {
+                        return Json(
+                            json!({"err_code": 40034005, "message": "回复消息msg_id已过期"}),
+                        );
+                    }
+                    Json(json!({"id": "qq-out-group-1", "timestamp": "2026-12-27T12:00:00+08:00"}))
+                },
+            ),
+        )
+        .route(
+            "/v2/users/{uid}/messages",
+            post(
+                |State(st): State<Arc<QqMockHttpState>>,
+                 AxumPath(uid): AxumPath<String>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    st.user_sends
+                        .lock()
+                        .unwrap()
+                        .push((uid.clone(), auth, body));
+                    Json(json!({"id": "qq-out-user-1", "timestamp": "2026-12-27T12:00:00+08:00"}))
+                },
+            ),
+        )
+        .with_state(st)
+}
+
+#[tokio::test]
+async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
+    let mut ws_mock = start_qq_ws_mock(ws_listener);
+
+    let mut cfg = ChannelConfig::new("qq", "qq-proto");
+    cfg.enabled = true;
+    cfg.app_id = Some("102099887".to_owned());
+    cfg.app_secret = Some("qq-client-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    cfg.validate(true).unwrap();
+
+    let adapter = Arc::new(super::platforms::qq::QqAdapter::new(&cfg));
+    let (in_tx, mut in_rx) = mpsc::channel(16);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let statuses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let statuses_c = statuses.clone();
+    let ctx = AdapterRunContext {
+        channel_id: "qq-proto".to_owned(),
+        daemon_base: http_base.clone(),
+        inbound: in_tx,
+        stop: stop_rx,
+        status: Arc::new(move |s: ChannelState, _| {
+            statuses_c.lock().unwrap().push(s.as_str().to_owned())
+        }),
+    };
+    let run_adapter = adapter.clone();
+    let run_handle = tokio::spawn(async move { run_adapter.run(ctx).await });
+
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            statuses.lock().unwrap().iter().any(|s| s == "online")
+        })
+        .await,
+        "QQ WS never became online"
+    );
+
+    // Identify 使用官方 "QQBot {token}" 格式，intents 精确为 1<<25。
+    {
+        let ids = ws_mock.identifies.lock().unwrap();
+        assert_eq!(ids.len(), 1, "expected 1 Identify frame: {ids:?}");
+        assert_eq!(ids[0]["op"], json!(2));
+        assert_eq!(ids[0]["d"]["token"], json!("QQBot tok-1"));
+        assert_eq!(ids[0]["d"]["intents"], json!(1u64 << 25));
+    }
+
+    // 群@消息、重复推送（同 msg_id + msg_idx）、机器人自己发的消息、单聊消息依次下发。
+    let group_d = json!({
+        "id": "MSG_G1",
+        "group_openid": "G_OPEN_1",
+        "content": " 你好群机器人 ",
+        "message_type": 0,
+        "author": {"id": "M1", "member_openid": "MEMBER_1", "member_nickname": "阿明"},
+        "message_scene": {"ext": ["msg_idx=GIDX1"]}
+    });
+    ws_mock.push_dispatch(2, "GROUP_AT_MESSAGE_CREATE", group_d.clone());
+    ws_mock.push_dispatch(3, "GROUP_AT_MESSAGE_CREATE", group_d.clone());
+    let mut self_bot = group_d;
+    self_bot["id"] = json!("MSG_BOT");
+    self_bot["author"]["bot"] = json!(true);
+    ws_mock.push_dispatch(4, "GROUP_AT_MESSAGE_CREATE", self_bot);
+    ws_mock.push_dispatch(
+        5,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "MSG_C1",
+            "content": "私聊消息测试",
+            "message_type": 0,
+            "author": {"user_openid": "U_OPEN_1", "username": "小红"}
+        }),
+    );
+
+    let g_msg = match tokio::time::timeout(Duration::from_secs(5), in_rx.recv()).await {
+        Ok(Some(ChannelEvent::Message(m))) => m,
+        other => panic!("expected group message, got {other:?}"),
+    };
+    assert_eq!(g_msg.platform, "qq");
+    assert_eq!(g_msg.chat_id, "G_OPEN_1");
+    assert_eq!(g_msg.user_id, "MEMBER_1");
+    assert_eq!(g_msg.text, "你好群机器人");
+
+    let dm_msg = match tokio::time::timeout(Duration::from_secs(5), in_rx.recv()).await {
+        Ok(Some(ChannelEvent::Message(m))) => m,
+        other => panic!("expected DM message (dedup/filter failed?), got {other:?}"),
+    };
+    assert_eq!(dm_msg.chat_id, "U_OPEN_1");
+    assert_eq!(dm_msg.chat_type, super::adapter::ChatType::Dm);
+    assert_eq!(dm_msg.text, "私聊消息测试");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), in_rx.recv())
+            .await
+            .is_err(),
+        "duplicate or bot-self messages leaked through dedup filter"
+    );
+
+    // 第一次群回复遇到 40011027 -> 刷新 token (tok-2) 并用同一 msg_id + msg_seq 重试。
+    adapter
+        .send_text(&g_msg.target(), "第一段回复", None)
+        .await
+        .unwrap();
+    adapter
+        .send_text(&g_msg.target(), "第二段回复", None)
+        .await
+        .unwrap();
+
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let m1: Vec<_> = sends
+            .iter()
+            .filter(|(_, _, b)| b.get("msg_id").and_then(Value::as_str) == Some("MSG_G1"))
+            .collect();
+        assert_eq!(
+            m1.len(),
+            3,
+            "expected 2 attempts for chunk1 + 1 for chunk2, got {m1:?}"
+        );
+        assert_eq!(m1[0].1, "QQBot tok-1");
+        assert_eq!(m1[1].1, "QQBot tok-2");
+        assert_eq!(m1[0].2["msg_seq"], json!(1));
+        assert_eq!(
+            m1[1].2["msg_seq"],
+            json!(1),
+            "idempotent retry must reuse msg_seq"
+        );
+        assert_eq!(m1[0].2["content"], m1[1].2["content"]);
+        assert_eq!(
+            m1[2].2["msg_seq"],
+            json!(2),
+            "next chunk must increment msg_seq"
+        );
+        assert_eq!(m1[2].2["msg_type"], json!(0));
+        assert!(sends.iter().all(|(gid, _, _)| gid == "G_OPEN_1"));
+    }
+    assert_eq!(http_state.token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(http_state.gateway_calls.load(Ordering::SeqCst), 1);
+
+    // 被动回复 msg_id 过期（40034005）-> 自动去 msg_id 转主动消息兜底。
+    let expired_target = ChatTarget {
+        chat_id: "G_OPEN_1".to_owned(),
+        thread_id: None,
+        reply_anchor_message_id: Some("expired_anchor".to_owned()),
+    };
+    adapter
+        .send_text(&expired_target, "超时后的兜底回复", None)
+        .await
+        .unwrap();
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let last_two: Vec<_> = sends.iter().rev().take(2).collect();
+        assert!(
+            last_two[1].2.get("msg_id").is_some(),
+            "first attempt should be passive"
+        );
+        assert!(
+            last_two[0].2.get("msg_id").is_none(),
+            "fallback must drop msg_id"
+        );
+        assert_eq!(last_two[0].2["content"], json!("超时后的兜底回复"));
+    }
+
+    // 单聊输入中状态 (msg_type=6 input_notify) 与文本回复 (msg_type=0)。
+    adapter.send_typing(&dm_msg.target(), true).await;
+    adapter
+        .send_text(&dm_msg.target(), "单聊回复内容", None)
+        .await
+        .unwrap();
+    {
+        let users = http_state.user_sends.lock().unwrap();
+        assert!(
+            users
+                .iter()
+                .all(|(uid, auth, _)| uid == "U_OPEN_1" && auth == "QQBot tok-2")
+        );
+        assert!(
+            users.iter().any(|(_, _, b)| b["msg_type"] == json!(6)
+                && b["input_notify"]["input_type"] == json!(1))
+        );
+        assert!(users.iter().any(|(_, _, b)| b["msg_type"] == json!(0)
+            && b["msg_id"] == json!("MSG_C1")
+            && b["content"] == json!("单聊回复内容")));
+    }
+
+    assert!(
+        ws_mock.heartbeats.load(Ordering::SeqCst) >= 1,
+        "client must send heartbeats"
+    );
+
+    // 网关关闭码 4014（intent 无权限）应终止为不可重试错误并给出指引。
+    let _ = ws_mock
+        .commands
+        .send(WsMessage::Close(Some(tungstenite::protocol::CloseFrame {
+            code: 4014.into(),
+            reason: "intent no permission".into(),
+        })));
+    let run_res = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("run should exit on fatal 4014 close")
+        .unwrap();
+    let err = run_res.expect_err("4014 close must return Err");
+    assert!(!err.retryable);
+    assert!(err.message.contains("4014") && err.message.contains("q.qq.com"));
+
+    ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}
+
+#[tokio::test]
+async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_path).unwrap();
+
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
+    let mut ws_mock = start_qq_ws_mock(ws_listener);
+
+    let provider = Arc::new(blora_model_test::ScriptedProvider::new());
+    provider.push(Completion {
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call_qq_write_1".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: json!({"path": "qq_from_dm.txt", "contents": "qq-dm-approved"}).to_string(),
+        }],
+        finish_reason: "tool_calls".to_owned(),
+        ..Completion::default()
+    });
+    provider.push(Completion {
+        text: "QQ_DM_DONE_OK 私聊文件已写好。".to_owned(),
+        finish_reason: "stop".to_owned(),
+        ..Completion::default()
+    });
+    provider.push(Completion {
+        text: "QQ_GROUP_OK 群聊回复成功。".to_owned(),
+        finish_reason: "stop".to_owned(),
+        ..Completion::default()
+    });
+
+    let runtime = scripted_runtime(dir.path().join("state.sqlite"), provider);
+    let mut state = test_app_state(ws_path.clone(), runtime.clone());
+    state.daemon_mode = true;
+    state.control_token = Some("ctl-secret-1".to_owned());
+
+    let mut cfg = ChannelConfig::new("qq", "qq-main");
+    cfg.enabled = true;
+    cfg.app_id = Some("102011223".to_owned());
+    cfg.app_secret = Some("qq-e2e-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    cfg.permission_mode = "default".to_owned();
+    cfg.group_policy = "mention".to_owned();
+    cfg.workspace = Some(ws_path.to_string_lossy().to_string());
+    cfg.validate(true).unwrap();
+
+    let mgr = ChannelManager::new(
+        dir.path().join("channels"),
+        ws_path.clone(),
+        http_base.clone(),
+    );
+    mgr.store.save(&cfg).unwrap();
+    mgr.start_all(state.clone()).await;
+
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            mgr.status_info("qq-main")
+                .await
+                .map(|s| s.state == "online")
+                .unwrap_or(false)
+        })
+        .await,
+        "QQ channel did not become online"
+    );
+
+    // 1. 陌生用户 C2C 单聊 -> 发送 8 位配对码（被动回复携带 msg_id）。
+    ws_mock.push_dispatch(
+        10,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "DM_PAIR_1", "content": "你好，在吗", "message_type": 0,
+            "author": {"user_openid": "U_STRANGER", "username": "路人"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .user_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| b["content"].as_str().unwrap_or("").contains("配对码"))
+        })
+        .await,
+        "pairing prompt not sent to QQ user: {:?}",
+        http_state.user_sends.lock().unwrap()
+    );
+    let code = {
+        let users = http_state.user_sends.lock().unwrap();
+        let joined: String = users
+            .iter()
+            .map(|(_, _, b)| b["content"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        joined
+            .split(|c: char| !"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c))
+            .find(|w| w.len() == 8)
+            .map(str::to_owned)
+            .expect("extract 8-char pairing code from QQ DM reply")
+    };
+    assert!(
+        http_state
+            .user_sends
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(uid, _, b)| uid == "U_STRANGER" && b["msg_id"] == json!("DM_PAIR_1"))
+    );
+
+    assert!(matches!(
+        mgr.pairing
+            .approve_with_code("qq-main", &code, now_ms())
+            .unwrap(),
+        PairingApproveOutcome::Approved { .. }
+    ));
+
+    // 2. 已授权用户私聊驱动 Agent 写文件 -> 默认权限需审批（QQ 内收到 /approve 提示）。
+    ws_mock.push_dispatch(
+        11,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "DM_TASK_1", "content": "请帮我写入文件", "message_type": 0,
+            "author": {"user_openid": "U_STRANGER", "username": "路人"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || async {
+            http_state
+                .user_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| b["content"].as_str().unwrap_or("").contains("工具调用审批"))
+        })
+        .await,
+        "QQ approval prompt not sent: {:?}",
+        http_state.user_sends.lock().unwrap()
+    );
+    assert!(!ws_path.join("qq_from_dm.txt").exists());
+
+    let sid_str = mgr
+        .sessions
+        .get("im:qq-main:dm:U_STRANGER")
+        .expect("DM session mapped");
+    let sid = SessionId::parse(&sid_str).unwrap();
+    let proj = runtime.show_session(&sid).unwrap();
+    assert!(proj.session.as_ref().is_some_and(|s| s.mode == Mode::Agent));
+
+    // 3. 回到私聊回复 /approve -> 工具执行、写文件成功并把最终回复发回私聊。
+    //    先完成 DM 会话，再测群聊，避免共享 ScriptedProvider 的预置回复被另一会话消费。
+    ws_mock.push_dispatch(
+        12,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "DM_APPROVE_1", "content": "/approve", "message_type": 0,
+            "author": {"user_openid": "U_STRANGER", "username": "路人"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            http_state
+                .user_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("QQ_DM_DONE_OK")
+                })
+        })
+        .await,
+        "QQ final DM reply not received: {:?}",
+        http_state.user_sends.lock().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws_path.join("qq_from_dm.txt")).unwrap(),
+        "qq-dm-approved"
+    );
+
+    // 4. 群内其他成员 @机器人 对话（group_policy=mention）-> 回复发到 /v2/groups/{group_openid}/messages。
+    ws_mock.push_dispatch(13, "GROUP_AT_MESSAGE_CREATE", json!({
+        "id": "GRP_MSG_1", "group_openid": "G_TEAM_1", "content": " 群里问个问题 ",
+        "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
+    }));
+    assert!(
+        wait_until(Duration::from_secs(15), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| {
+                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("QQ_GROUP_OK")
+                })
+        })
+        .await,
+        "QQ group reply not sent: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    {
+        let groups = http_state.group_sends.lock().unwrap();
+        let reply = groups
+            .iter()
+            .find(|(g, _, b)| {
+                g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("QQ_GROUP_OK")
+            })
+            .unwrap();
+        assert_eq!(reply.1, "QQBot tok-1");
+        assert_eq!(reply.2["msg_type"], json!(0));
+        assert_eq!(reply.2["msg_id"], json!("GRP_MSG_1"));
+        assert!(reply.2["msg_seq"].as_u64().unwrap() >= 1);
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
+        .await
+        .expect("mgr.stop_all timed out");
+    ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}

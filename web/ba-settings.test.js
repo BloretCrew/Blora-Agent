@@ -464,3 +464,54 @@ test('form render marks allowAllUsers highlight class when highlightAllowAll set
   // group policy hint specific to BlueBubbles rendered
   assert.ok(html.includes('iMessage 群推荐 mention'));
 });
+
+test('QQ official platform card, form fields, sandbox switch and redacted secret handling', () => {
+  assert.ok(mod.PLATFORMS.qq);
+  assert.strictEqual(mod.PLATFORMS.qq.label, 'QQ 机器人（官方）');
+  const picker = mod.renderAddPickerHtml();
+  assert.ok(picker.includes('data-platform="qq"'));
+  assert.ok(picker.includes('QQ 机器人（官方）'));
+
+  const empty = mod.emptyForm('qq', 'qq-main');
+  assert.strictEqual(empty.qqSandbox, false);
+  empty.appId = '10200001';
+  let payload = mod.buildChannelPayload(empty);
+  assert.strictEqual(payload.platform, 'qq');
+  assert.strictEqual(payload.domain, 'qq');
+  assert.strictEqual(payload.appId, '10200001');
+  assert.strictEqual(payload.appSecret, null);
+  assert.strictEqual(payload.appSecretPreview, undefined);
+
+  empty.qqSandbox = true;
+  payload = mod.buildChannelPayload(empty);
+  assert.strictEqual(payload.domain, 'sandbox');
+
+  const loaded = mod.formFromStatus({
+    config: { id: 'qq-1', platform: 'qq', enabled: true, appId: '10200001', domain: 'sandbox', groupPolicy: 'mention' },
+    appSecretPreview: 'abcd…wxyz',
+    state: 'online',
+  });
+  assert.strictEqual(loaded.qqSandbox, true);
+  assert.strictEqual(loaded.appSecret, '');
+  assert.strictEqual(mod.buildChannelPayload(loaded).domain, 'sandbox');
+
+  const formHtml = mod.renderFormHtml({ form: loaded, formIsEdit: true, formPreviews: { qq: 'abcd…wxyz' }, busy: '', notice: null });
+  assert.ok(formHtml.includes('data-field="appId"'));
+  assert.ok(formHtml.includes('data-field="appSecret"'));
+  assert.ok(formHtml.includes('data-field="qqSandbox"'));
+  assert.ok(formHtml.includes('checked><span>使用 QQ 沙箱环境调试'));
+  assert.ok(!formHtml.includes('value="abcd…wxyz"'));
+  assert.ok(formHtml.includes('QQ 群只推送 @机器人的消息'));
+
+  const listHtml = mod.renderListHtml({
+    items: [{ config: loadedToCfg(loaded), appSecretPreview: 'abcd…wxyz', state: 'online' }],
+    loading: false, notice: null, pairing: { pending: [], approved: [] },
+  });
+  function loadedToCfg(f) {
+    return { id: f.id, platform: 'qq', enabled: f.enabled, appId: f.appId, domain: 'sandbox', groupPolicy: f.groupPolicy };
+  }
+  assert.ok(listHtml.includes('QQ 机器人（官方）'));
+  assert.ok(listHtml.includes('沙箱环境'));
+  assert.ok(listHtml.includes('App 10200001'));
+  assert.ok(!listHtml.includes('start-qr'));
+});

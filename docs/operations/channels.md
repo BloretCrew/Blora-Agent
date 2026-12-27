@@ -1,8 +1,8 @@
-# IM 渠道接入（微信、飞书、企业微信、iMessage）
+# IM 渠道接入（微信、飞书、企业微信、iMessage、QQ）
 
 Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/channels/`），把外部聊天消息接入与本地 TUI/Web 相同的 **Agent 模式**（`Mode::Agent`）运行时：渠道里的每条会话都会创建真实的 Blora Agent 会话，复用工具执行、权限策略、待审批确认与 `ask_user` 提问能力。
 
-当前第一批支持四个平台，后续平台（Telegram、Discord、Slack、钉钉、QQ Bot、WhatsApp Cloud 等）可在 `crates/blora-server/src/channels/platforms/mod.rs` 工厂中按同一 `ChannelAdapter` trait 扩展：
+当前支持五个官方/原生平台，后续平台（Telegram、Discord、Slack、钉钉、WhatsApp Cloud 等）可在 `crates/blora-server/src/channels/platforms/mod.rs` 工厂中按同一 `ChannelAdapter` trait 扩展：
 
 | 平台 | 渠道 `platform` 标识 | 连接方式 | 公网入站要求 | 主要能力 |
 | --- | --- | --- | --- | --- |
@@ -10,6 +10,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 飞书 / Lark | `feishu` | WebSocket 长连接（`pbbp2`） | 不需要 | 扫码一键建应用或手填 App 凭证、流式编辑回复、Markdown post、卡片按钮审批、话题回复 |
 | 企业微信 AI Bot | `wecom` | 官方 WebSocket（WSS）长连接 | 不需要 | `bot_id`/`secret` 订阅、Markdown 回复、被动回复优先 + 主动发送降级、限流保护 |
 | iMessage | `bluebubbles` | BlueBubbles Server REST + 自动注册 webhook | BlueBubbles 所在 Mac 需能访问回调地址（本机回环即可，跨机用局域网/Tailscale 地址） | 自动注册与退出注销 webhook、气泡拆段、配对审批、可选 typing/已读回执 |
+| QQ 机器人（官方开放平台） | `qq` | 官方 WebSocket 网关长连接（intent `1<<25`）+ 官方 OpenAPI REST | 不需要公网回调，但 QQ 后台需配置服务器公网出口 IP 白名单 | QQ 群聊 @机器人（`GROUP_AT_MESSAGE_CREATE`）、QQ 单聊私聊（`C2C_MESSAGE_CREATE`）、AppID/AppSecret 换取 `access_token` 并自动刷新、沙箱开关、单聊“输入中”状态 |
 
 ## 核心行为
 
@@ -50,6 +51,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 飞书 | `BLORA_FEISHU_APP_ID`、`BLORA_FEISHU_APP_SECRET`、`BLORA_FEISHU_DOMAIN`（`feishu`/`lark`） |
 | 企业微信 | `BLORA_WECOM_BOT_ID`、`BLORA_WECOM_SECRET` |
 | BlueBubbles | `BLORA_BLUEBUBBLES_SERVER_URL`、`BLORA_BLUEBUBBLES_PASSWORD` |
+| QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改） |
 
 ## 使用入口
 
@@ -72,6 +74,11 @@ blora channels add feishu --app-id cli_xxx --app-secret xxx --domain feishu
 
 # 企业微信 AI Bot
 blora channels add wecom --bot-id <botId> --secret <secret>
+
+# QQ 官方机器人（QQ 群聊 @机器人 + QQ 单聊私聊；群策略默认 disabled，这里开启 mention）
+blora channels add qq --app-id <AppID> --app-secret <AppSecret> --group-policy mention
+# QQ 沙箱环境联调（domain=sandbox）：
+# blora channels add qq --app-id <AppID> --app-secret <AppSecret> --domain sandbox --group-policy mention
 
 # iMessage（BlueBubbles Server 需运行在一台 Mac 上）
 blora channels add bluebubbles --server-url http://127.0.0.1:1234 --password <密码>
@@ -106,7 +113,7 @@ blora channels pairing revoke <渠道ID> <用户ID>
 - **操作风格**：以列表 + 明确的中文操作菜单 + 分步向导为主，不堆叠快捷键：
   - **渠道列表**：每行一个渠道，显示状态标记（在线 `●`、停止 `○`、异常 `!`、连接中用星动画）、名称/平台与状态摘要。`↑↓`（或 `j`/`k`、鼠标点击）选择，`Enter` 打开该渠道的「管理菜单」，底部只显示一行当前可用的按键提示。
   - **管理菜单（`Detail`）**：上方显示脱敏摘要（平台、名称、权限模式、私聊/群策略、工作区、密钥预览），下方是纵向菜单项：「启动渠道 / 停止渠道」「编辑配置」「重新扫码 / 扫码建应用」（按平台显示）「配对与授权管理」「删除渠道」「返回列表」。删除会进入二次确认菜单，默认选中「取消」。
-  - **新增渠道**：按 `a` 出现 4 个平台的简明选择页；微信直接进扫码二维码页，飞书先选「扫码一键创建（推荐）」或「手动填写凭证」，企微/iMessage 进入精简表单。
+  - **新增渠道**：按 `a`（或点底部「+ 新增渠道」）出现 5 个平台的简明选择页；微信直接进扫码二维码页，飞书先选「扫码一键创建（推荐）」或「手动填写凭证」，企微/iMessage/QQ 进入精简表单（QQ 表单常用区直接包含群聊策略，便于开启 `mention`）。
   - **精简编辑表单**：默认只显示名称、ID、工作区、权限模式、私聊策略和该平台核心凭证等少量常用字段；白名单、群策略等收在默认折叠的「高级设置」一行里（`←→` 或 `Enter` 展开）。`Enter` 编辑当前文本字段（再次 `Enter` 确认输入），`Ctrl+S` 保存并热应用。密钥留空即保持原值，绝不把掩码当新值提交。
   - **内嵌二维码**：Unicode 半块大二维码（自带白边）+ 统一星动画 `spinner(tick)` 与中文状态提示；过期自动刷新，成功后自动刷新列表并显示「渠道添加成功」。
   - **配对与授权**：分为「待批准」「已授权」两栏（`←→` 或 `b` 切换焦点分区），`Enter` 一键批准选中的待批用户（按用户 ID 批准，无需手抄配对码），`x` 撤销已授权用户，`Esc` 返回渠道列表。
@@ -124,7 +131,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
   - 斜杠命令 `/settings`（或 `/channels`、`/im`，直接进入 IM 渠道分类）。
 - **渠道列表页**：每个渠道一张卡片，实时显示状态胶囊（运行中 / 启动中·带星动画 / 重连中 / 异常原因 / 已停止）、脱敏账号与密钥预览、权限与私聊/群聊策略摘要，卡片上直接提供「编辑」「启动/停止」「重启」「重新扫码」「配对」「删除」按钮。
   - **状态无感自动刷新**：列表与配对页每 5 秒后台静默拉取一次状态；当渠道卡片集合未变化时**只就地更新状态胶囊与异常文案、不重绘按钮**，且鼠标正在页面上移动/点击或窗口在后台标签页时自动暂停，不打扰操作。
-- **添加渠道**：点击右上角「＋ 添加渠道」进入四平台卡片选择页（微信、飞书、企业微信、iMessage），扫码渠道一键进入二维码页，其余进入分区表单。
+- **添加渠道**：点击右上角「＋ 添加渠道」进入五平台卡片选择页（微信、飞书、企业微信、iMessage、QQ 官方机器人），扫码渠道一键进入二维码页，其余进入分区表单；QQ 表单提供 AppID、AppSecret（密码框留空保留原值）与「沙箱环境调试」勾选项。
 - **扫码二维码**：由后端用本地 `qrcode` crate 生成 **SVG** 返回（`qrSvg` 字段，附带原始 `qrUrl` 与复制链接按钮），280px 白底卡片内嵌展示，绝不经第三方二维码服务；二维码下方显示**有效期倒计时与剩余进度条**，状态每 2s 轮询更新，二维码刷新后倒计时同步重置，成功后自动刷新列表并返回。
 - **编辑表单**：按「基础信息 / 接入凭证 / 权限与访问策略」三张卡片分组；密钥输入框为密码类型（可点「显示」临时查看新输入内容），编辑时占位提示已有的脱敏预览，**留空提交 null 由后端保留原密钥**，不会把掩码当新密钥写回。`open` 策略未勾选「允许所有用户」时前端会拦截并高亮该勾选框、平滑滚动到对应位置；勾选后高亮自动消除。群策略下方按平台给出策略建议提示（如微信 iLink 以私聊为主、BlueBubbles 群 GUID 需含 `;+;` 完整填写）。
 - **配对审批**：支持在待批准卡片上一键「批准该用户」，或在顶部选择渠道输入 8 位配对码批准；已授权用户可随时「撤销授权」。点击某张渠道卡片的「配对」按钮会**自动按该渠道筛选配对记录**，顶部提示条可点「显示全部」一键清除筛选。
@@ -186,6 +193,37 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
 4. **群聊**：群 `chatGuid`（含 `;+;`）严格原样使用，绝不按参与者反查私聊以免发错群；群策略默认 `disabled`，开启 `groupPolicy: "mention"`（也可配 `groupAllowedIds` 限定具体群 GUID）后匹配文本中包含 `blora`（或自定义 `mentionPatterns`）的消息；`groupPolicy: "allowlist"` 则还要求发言人在 `allowedUsers` 或已批准配对名单中。
 5. **消息样式**：iMessage 不支持消息编辑，回复按空行自然段拆成多条气泡发送（单泡 ≤4000 字，不带 `(1/3)` 编号后缀），发送前轻量剥离 Markdown 标记但保留裸 URL 以便 iMessage 自动生成链接预览。
 
+### QQ 官方机器人（`qq`）
+
+采用 **QQ 开放平台官方机器人接口**（非第三方协议/QQ 号外挂，参考官方文档 <https://bot.q.qq.com/wiki/develop/api-v2/>），同一 `AppID` 即可同时覆盖 **QQ 群聊 @机器人** 与 **QQ 用户私聊机器人（C2C）**。
+
+1. **接入准备（q.qq.com 控制台）**：
+   - 在 [QQ 开放平台](https://q.qq.com/) 注册开发者并创建机器人，在「开发管理 / 开发设置」取得 **AppID** 和 **AppSecret（ClientSecret）**（旧版静态 Token 鉴权官方已弃用，Blora 使用官方 `access_token` 鉴权）。
+   - 为机器人开通 **QQ 群聊** 与 **单聊（C2C）** 对应能力/权限（QQ 侧部分能力需要平台审核或实名认证；未开通时连接网关会收到关闭码 `4013`/`4014`）。
+   - 在控制台「开发设置 → IP 白名单」填入 **运行 Blora daemon 机器的公网出口 IP**（纯出站 WSS + HTTPS，不需要公网域名或入站端口，但调用正式 OpenAPI 校验来源 IP）。
+   - **正式 vs 沙箱**：正式环境 OpenAPI 基础地址为 `https://api.bot.qq.com`（WSS 接入点由 `GET /gateway` 动态返回，默认 `wss://api.bot.qq.com/websocket/`）。开启「沙箱环境」（`domain: "sandbox"`）后改用官方沙箱接口与网关 `https://sandbox.api.sgroup.qq.com`；若机器人未提交上线审核已下架，正式网关可能返回 `4914`，需先在沙箱联调或完成上线审核。
+2. **凭证与连接**：
+   - 启动时用 `POST {base}/app/getAppAccessToken`（`{"appId", "clientSecret"}`）换取 `access_token` 并缓存（兼容 `expires_in` 为字符串或数字），REST 请求携带 `Authorization: QQBot <token>`。
+   - WebSocket 先收 `op=10` Hello，发送 `op=2` Identify（`token: "QQBot <access_token>"`，`intents: 33554432` 即 `1 << 25` `GROUP_AND_C2C_EVENT`）。**默认只订阅这一个 intent**，避免订阅未开通的频道/全量消息 intent 触发 `4014` 连群聊也收不到。支持心跳 `op=1`/`op=11`、`op=6` Resume 断线补发、`op=7` 网关要求重连，以及 `op=9` 会话失效自动重登。
+   - 收到 `40011027`（AccessToken 无效/过期）或 HTTP 401 时自动作废缓存重新换取 `access_token`，并**用完全相同的 `msg_id` 与 `msg_seq` 幂等重试一次**。
+3. **群聊与私聊权限策略**：
+   - **群聊**：只响应 `GROUP_AT_MESSAGE_CREATE`（用户在群里 @ 机器人），`mentioned_bot` 恒为 `true`；明确忽略 `GROUP_MESSAGE_CREATE`（全量群消息）避免误处理非 @ 消息。`groupPolicy` 默认 `disabled`，群聊使用请设为 **`mention`**（@ 即可对话，也可配 `groupAllowedIds` 限定 `group_openid`）。
+   - **QQ 单聊（C2C）**：响应 `C2C_MESSAGE_CREATE`，走标准 `dmPolicy`（默认 `pairing`，陌生人收到 8 位配对码，管理员用 `blora channels pairing approve` 或 Web/TUI 批准）。会话运行模式为 `Mode::Agent`。
+   - **ID 说明**：QQ 官方 OpenAPI 返回的是 OpenID 而不是 QQ 号——群 ID 是 `group_openid`（32 位左右的字符串），发言人在群内标识是 `member_openid`，私聊用户标识是 `user_openid`，白名单与群白名单均填对应 OpenID。群内会话按 `(group_openid, member_openid)` 隔离成员上下文。
+   - 消息去重按 `id` + `message_scene.ext` 中的 `msg_idx` 去重，并自动过滤机器人自己（`author.bot = true`）与「戳一戳」（`message_type = 104`）消息。
+4. **回复方式与官方限制**：
+   - **发消息地址**：群聊 `POST /v2/groups/{group_openid}/messages`，私聊 `POST /v2/users/{user_openid}/messages`；使用纯文本 `msg_type: 0`（不依赖 Markdown 模板审核权限），单条按段落切分（单段 ≤1600 字，避免触发 `40054007` 超长限制）。
+   - **被动回复优先**：携带用户消息 `msg_id` 并自动递增 `msg_seq`（官方限制：单聊每条消息 60 分钟内最多被动回复 4 次、群聊默认 5 次，本框架保留 1 次余量给后续交互）。当遇到 `msg_id` 过期/无效/被动回复次数耗尽（`40034005`、`304103`、`40034128`、`40034024` 等），或长任务跑完后 `msg_seq` 已用满，**自动去掉 `msg_id` 转为官方主动消息发送兜底**。
+   - **主动消息注意**：主动消息受 QQ 官方频控（如单关系维度 20 条/分钟、1000 条/天）与用户「允许接收主动消息」开关限制；若用户关闭推送返回 `40054013`（用户拒收）或群未开启主动发言开关返回 `40034105`，不会无限重试。部分场景禁发 URL（`40054010`）时会自动剔除裸链接重试一次。
+   - **不支持编辑/群聊流式**：QQ 群消息不支持流式参数与消息原地编辑，因此默认等 Agent 完整生成后再分段发送；私聊任务执行期间会节流发送官方「输入中」状态（`msg_type = 6` `input_notify`）。需要工具审批时回复 `/approve` 或 `/deny`。
+   - **富上下文入站**：用户发来的图片/文件附件 URL（自动补全 `https:` 前缀）与文件名、MIME 类型，以及语音消息的 `asr_refer_text` 转写文本、引用消息（`message_type=103`）正文都会整理进提示文本交给 Agent，Agent 可按需在工作区下载或分析。
+5. **常见报错排查**：
+   - `code=100016`（获取凭证失败）：AppID 或 AppSecret 填错，或复制时带了空格/换行。
+   - `code=100007` / `10004`：AppID 无效或机器人已被封禁/删除。
+   - WS 关闭码 `4013` / `4014`：机器人未开通群聊/单聊事件权限（Blora 会停止自动重连并在状态里给出中文指引）。
+   - WS 关闭码 `4914` / `4915`：机器人已下架仅沙箱可用（勾选沙箱环境）/ 已被封禁（去 q.qq.com 查看处罚）。
+   - 频道场景兼容：代码也能解析 `AT_MESSAGE_CREATE` / `DIRECT_MESSAGE_CREATE` 并回复到 `/channels/{channel_id}/messages`，但默认不订阅频道 intent；需要时可自行扩展 intents。
+
 ## 测试与验证
 
 所有渠道测试均离线运行，使用本地 mock HTTP / WebSocket 服务端与 `blora-model-test` 的 `ScriptedProvider`，不需要真实账号：
@@ -197,4 +235,4 @@ cargo test -p blora-cli --bin blora channels
 cargo test -p blora-tui --lib channels
 ```
 
-覆盖内容包括：0600 权限与脱敏、配对限流/锁定/撤销、工具审批闭环端到端（未授权配对 → 创建 `Mode::Agent` 会话 → `write_file` 审批挂起 → `/approve` 放行写文件 → `/status`、`/new`、停止注销 webhook）、HTTP Bearer 鉴权与 webhook HMAC/1MB 限长、微信 `context_token` 失效回退与扫码状态机、飞书 protobuf 帧与卡片同步 ACK/回复降级/扫码建应用、企微订阅握手与被动回复 `req_id` 关联。
+覆盖内容包括：QQ 官方 WSS Identify/心跳/重连意图、token 刷新幂等重试与 `msg_seq` 递增、过期主动兜底、QQ 配对→审批→Agent 写文件与群聊 @ 全链路 E2E、0600 权限与脱敏、配对限流/锁定/撤销、工具审批闭环端到端（未授权配对 → 创建 `Mode::Agent` 会话 → `write_file` 审批挂起 → `/approve` 放行写文件 → `/status`、`/new`、停止注销 webhook）、HTTP Bearer 鉴权与 webhook HMAC/1MB 限长、微信 `context_token` 失效回退与扫码状态机、飞书 protobuf 帧与卡片同步 ACK/回复降级/扫码建应用、企微订阅握手与被动回复 `req_id` 关联。

@@ -19,12 +19,14 @@ pub(crate) const PLATFORM_WEIXIN: &str = "weixin";
 pub(crate) const PLATFORM_FEISHU: &str = "feishu";
 pub(crate) const PLATFORM_WECOM: &str = "wecom";
 pub(crate) const PLATFORM_BLUEBUBBLES: &str = "bluebubbles";
+pub(crate) const PLATFORM_QQ: &str = "qq";
 
-pub(crate) const SUPPORTED_PLATFORMS: [&str; 4] = [
+pub(crate) const SUPPORTED_PLATFORMS: [&str; 5] = [
     PLATFORM_WEIXIN,
     PLATFORM_FEISHU,
     PLATFORM_WECOM,
     PLATFORM_BLUEBUBBLES,
+    PLATFORM_QQ,
 ];
 
 const LIST_POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -153,6 +155,7 @@ pub(crate) fn platform_label(platform: &str) -> &'static str {
         PLATFORM_FEISHU => "飞书 / Lark",
         PLATFORM_WECOM => "企业微信 AI Bot",
         PLATFORM_BLUEBUBBLES => "iMessage / BlueBubbles",
+        PLATFORM_QQ => "QQ 官方机器人",
         _ => "未知平台",
     }
 }
@@ -163,6 +166,7 @@ fn platform_short_name(platform: &str) -> &'static str {
         PLATFORM_FEISHU => "飞书",
         PLATFORM_WECOM => "企微",
         PLATFORM_BLUEBUBBLES => "iMessage",
+        PLATFORM_QQ => "QQ",
         _ => "渠道",
     }
 }
@@ -374,6 +378,35 @@ pub(crate) fn build_form_fields(
                 &secret_placeholder(previews.secret_preview.as_deref(), include_id),
             ));
         }
+        PLATFORM_QQ => {
+            fields.push(FormField::new(
+                "app_id",
+                "App ID",
+                cfg.app_id.clone().unwrap_or_default(),
+                false,
+                false,
+                false,
+                "QQ 开放平台 q.qq.com 机器人的 AppID",
+            ));
+            fields.push(FormField::new(
+                "app_secret",
+                "App Secret",
+                String::new(),
+                true,
+                false,
+                false,
+                &secret_placeholder(previews.app_secret_preview.as_deref(), include_id),
+            ));
+            fields.push(FormField::new(
+                "sandbox",
+                "沙箱环境",
+                (cfg.domain == "sandbox").to_string(),
+                false,
+                true,
+                false,
+                "true 使用 QQ 沙箱接口联调，正式群上线用 false（←→ 切换）",
+            ));
+        }
         PLATFORM_BLUEBUBBLES => {
             fields.push(FormField::new(
                 "server_url",
@@ -421,9 +454,13 @@ pub(crate) fn build_form_fields(
         "群聊策略",
         cfg.group_policy.clone(),
         false,
-        true,
+        cfg.platform != PLATFORM_QQ,
         false,
-        "←→ 切换群聊触发策略",
+        if cfg.platform == PLATFORM_QQ {
+            "QQ 群聊需 @机器人触发：推荐 mention 开启群聊，disabled 关闭"
+        } else {
+            "←→ 切换群聊触发策略"
+        },
     ));
     fields.push(FormField::new(
         "require_mention",
@@ -543,6 +580,13 @@ pub(crate) fn apply_form_fields(base: &ChannelConfig, fields: &[FormField]) -> C
     if let Some(value) = field_value(fields, "base_url") {
         cfg.base_url = opt_string(value);
     }
+    if field_value(fields, "sandbox").is_some() {
+        cfg.domain = if field_bool(fields, "sandbox", false) {
+            "sandbox".to_owned()
+        } else {
+            "qq".to_owned()
+        };
+    }
     if let Some(value) = field_value(fields, "account_id") {
         cfg.account_id = opt_string(value);
     }
@@ -588,7 +632,7 @@ fn field_choices(key: &str) -> &'static [&'static str] {
         "dm_policy" => &["pairing", "allowlist", "open", "disabled"],
         "group_policy" => &["disabled", "mention", "allowlist", "open", "pairing"],
         "domain" => &["feishu", "lark"],
-        "require_mention" | "allow_all_users" | "split_multiline" => &["true", "false"],
+        "require_mention" | "allow_all_users" | "split_multiline" | "sandbox" => &["true", "false"],
         _ => &[],
     }
 }
@@ -864,6 +908,7 @@ pub(crate) fn suggest_channel_id(items: &[ChannelStatusInfo], platform: &str) ->
         PLATFORM_FEISHU => "feishu-main",
         PLATFORM_WECOM => "wecom-main",
         PLATFORM_BLUEBUBBLES => "bluebubbles-main",
+        PLATFORM_QQ => "qq-main",
         _ => "channel-main",
     };
     if !items.iter().any(|item| item.config.id == base) {
@@ -1794,15 +1839,15 @@ fn execute_detail_action(
 }
 
 fn choose_platform(dialog: &mut ChannelsState, index: usize, client: Option<&DaemonClient>) {
-    match index {
-        0 => start_qr_login(dialog, QrKind::Weixin, None, None, client),
-        1 => {
+    match SUPPORTED_PLATFORMS.get(index).copied() {
+        Some(PLATFORM_WEIXIN) => start_qr_login(dialog, QrKind::Weixin, None, None, client),
+        Some(PLATFORM_FEISHU) => {
             dialog.screen = ChannelsScreen::AddFeishuMode;
             dialog.feishu_mode_cursor = 0;
             dialog.error = None;
         }
-        2 => open_new_edit_form(dialog, PLATFORM_WECOM, EditReturn::AddPlatform),
-        _ => open_new_edit_form(dialog, PLATFORM_BLUEBUBBLES, EditReturn::AddPlatform),
+        Some(platform) => open_new_edit_form(dialog, platform, EditReturn::AddPlatform),
+        None => {}
     }
 }
 
@@ -2900,5 +2945,65 @@ mod tests {
         // Top-level List Back closes settings.
         let out = handle_channels_pointer(&mut settings, Some(&back_hit), None, &mut status);
         assert_eq!(out, ChannelsInputOutcome::CloseSettings);
+    }
+
+    #[test]
+    fn qq_platform_add_flow_and_sandbox_choice() {
+        assert_eq!(SUPPORTED_PLATFORMS.len(), 5);
+        assert_eq!(SUPPORTED_PLATFORMS[4], PLATFORM_QQ);
+
+        let mut dialog = ChannelsState::new();
+        choose_platform(&mut dialog, 4, None);
+        assert_eq!(dialog.screen, ChannelsScreen::Edit);
+        assert_eq!(dialog.base_config_platform(), PLATFORM_QQ);
+        assert!(dialog.base_config.id.starts_with("qq-"));
+
+        let keys: Vec<&str> = dialog.fields.iter().map(|f| f.key.as_str()).collect();
+        assert!(keys.contains(&"app_id"));
+        assert!(keys.contains(&"app_secret"));
+        assert!(keys.contains(&"sandbox"));
+        let gp = dialog
+            .fields
+            .iter()
+            .find(|f| f.key == "group_policy")
+            .unwrap();
+        assert!(!gp.advanced, "QQ 群聊策略应在常用区直接可见");
+
+        // 索引 2 仍为企微，老入口回归不变
+        let mut wecom_dialog = ChannelsState::new();
+        choose_platform(&mut wecom_dialog, 2, None);
+        assert_eq!(wecom_dialog.base_config_platform(), PLATFORM_WECOM);
+
+        // sandbox 选项写回 domain
+        let mut cfg = ChannelConfig::new(PLATFORM_QQ, "qq-sb");
+        cfg.app_id = Some("1020".into());
+        cfg.app_secret = Some("sec".into());
+        let mut fields = build_form_fields(&cfg, &ChannelSecretPreviews::default(), true);
+        for f in &mut fields {
+            if f.key == "sandbox" {
+                f.value = "true".to_owned();
+            }
+            if f.key == "group_policy" {
+                f.value = "mention".to_owned();
+            }
+        }
+        let mut updated = apply_form_fields(&cfg, &fields);
+        assert_eq!(updated.domain, "sandbox");
+        assert!(updated.qq_is_sandbox());
+        assert_eq!(updated.group_policy, "mention");
+        // 密钥输入框留空时由保存流程调用 preserve_omitted_secrets 保留原密钥。
+        assert!(updated.validate(true).is_err());
+        updated.preserve_omitted_secrets(&cfg);
+        assert_eq!(updated.app_secret.as_deref(), Some("sec"));
+        assert!(updated.validate(true).is_ok());
+
+        for f in &mut fields {
+            if f.key == "sandbox" {
+                f.value = "false".to_owned();
+            }
+        }
+        let prod = apply_form_fields(&updated, &fields);
+        assert_eq!(prod.domain, "qq");
+        assert!(!prod.qq_is_sandbox());
     }
 }

@@ -17,11 +17,12 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{HitMap, catalog_window_offset, ellipsize, spinner};
 
-const ADD_PLATFORM_LABELS: [&str; 4] = [
+const ADD_PLATFORM_LABELS: [&str; 5] = [
     "个人微信（扫码登录即可使用）",
     "飞书 / Lark（扫码一键创建，或填写应用凭证）",
     "企业微信 AI Bot（填写 Bot ID 与 Secret）",
     "iMessage / BlueBubbles（连接 BlueBubbles 服务器）",
+    "QQ 官方机器人（群聊@与单聊，填 AppID 与 AppSecret）",
 ];
 
 const FEISHU_MODE_LABELS: [&str; 2] = ["扫码一键创建应用（推荐）", "手动填写 App ID 与 Secret"];
@@ -295,7 +296,7 @@ fn render_list(
         let text = if channels.loading {
             format!("{} 正在加载渠道…", spinner(tick))
         } else {
-            "尚未配置渠道，按 a 添加微信、飞书、企微或 iMessage".to_owned()
+            "尚未配置渠道，按 a（或点下方按钮）添加微信、飞书、企微、iMessage 或 QQ".to_owned()
         };
         frame.render_widget(
             Paragraph::new(ellipsize(&text, usize::from(rows_area.width))).style(theme.mute()),

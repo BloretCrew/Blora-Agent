@@ -71,6 +71,7 @@ fn slug_for_platform(platform: &str) -> String {
         "feishu" => "feishu".to_owned(),
         "wecom" => "wecom".to_owned(),
         "bluebubbles" => "imessage".to_owned(),
+        "qq" => "qq".to_owned(),
         _ => "channel".to_owned(),
     }
 }

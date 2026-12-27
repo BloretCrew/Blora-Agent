@@ -5,6 +5,7 @@
 
 pub(crate) mod bluebubbles;
 pub(crate) mod feishu;
+pub(crate) mod qq;
 pub(crate) mod wecom;
 pub(crate) mod weixin;
 
@@ -22,6 +23,7 @@ pub(crate) fn build_adapter(
         "feishu" => Ok(Arc::new(feishu::FeishuAdapter::new(cfg))),
         "wecom" => Ok(Arc::new(wecom::WeComAdapter::new(cfg))),
         "bluebubbles" => Ok(Arc::new(bluebubbles::BlueBubblesAdapter::new(cfg))),
+        "qq" => Ok(Arc::new(qq::QqAdapter::new(cfg))),
         other => Err(format!("尚未实现平台适配器: {other}")),
     }
 }

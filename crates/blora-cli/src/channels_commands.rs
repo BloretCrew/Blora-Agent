@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use blora_tui::daemon_client::DaemonClient;
 use blora_types::channels::{
     ApprovedUser, ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, ChannelStore,
-    PLATFORM_BLUEBUBBLES, PLATFORM_FEISHU, PLATFORM_WECOM, PLATFORM_WEIXIN, PairingApproveOutcome,
-    PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse, QrLoginStatusResponse,
+    PLATFORM_BLUEBUBBLES, PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN,
+    PairingApproveOutcome, PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse,
+    QrLoginStatusResponse,
 };
 use qrcode::QrCode;
 
@@ -312,6 +313,23 @@ fn build_add_config(
                 .clone()
                 .or_else(|| first_env(&["BLORA_WECOM_SECRET", "WECOM_SECRET"]));
         }
+        PLATFORM_QQ => {
+            cfg.app_id = args
+                .app_id
+                .clone()
+                .or_else(|| first_env(&["BLORA_QQ_APP_ID", "QQ_APP_ID"]));
+            cfg.app_secret = args
+                .app_secret
+                .clone()
+                .or_else(|| first_env(&["BLORA_QQ_APP_SECRET", "QQ_APP_SECRET"]));
+            if let Some(domain) = args.domain.clone().map(|d| d.trim().to_lowercase()) {
+                if domain == "sandbox" {
+                    cfg.domain = "sandbox".to_owned();
+                } else if domain != "qq" && domain != "production" {
+                    return Err("QQ --domain 只支持 sandbox（沙箱环境），不传则为正式环境".into());
+                }
+            }
+        }
         PLATFORM_BLUEBUBBLES => {
             cfg.server_url = args
                 .server_url
@@ -341,6 +359,9 @@ fn build_add_config(
             PLATFORM_BLUEBUBBLES => {
                 "示例：blora channels add bluebubbles --server-url http://<mac-host>:1234 --password <password> [--webhook-base-url http://<blora-host>:8788 --webhook-listen 0.0.0.0:8788]"
             }
+            PLATFORM_QQ => {
+                "示例：blora channels add qq --app-id <AppID> --app-secret <AppSecret> [--group-policy mention] [--domain sandbox]"
+            }
             _ => "示例：blora channels add <platform> --id <id>",
         };
         format!("{err}\n请补齐必填参数。{example}")
@@ -354,6 +375,13 @@ fn add_channel(
     client: Option<&DaemonClient>,
     args: &AddChannelArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if args.platform == PLATFORM_QQ && args.qr {
+        return Err(
+            "QQ 官方机器人不支持扫码登录，请使用 --app-id / --app-secret（在 q.qq.com 控制台获取）"
+                .into(),
+        );
+    }
+
     if args.platform == PLATFORM_WEIXIN {
         let Some(client) = client else {
             return Err(weixin_daemon_required("扫码登录").into());
@@ -382,6 +410,16 @@ fn add_channel(
     }
 
     let cfg = build_add_config(store, args)?;
+    if cfg.platform == PLATFORM_QQ {
+        if cfg.group_policy == "disabled" {
+            println!(
+                "提示：QQ 群聊策略当前为 disabled（不在群内响应）；如需群内 @ 对话，请加 --group-policy mention 或在 Web/TUI 设置里修改群聊策略。"
+            );
+        }
+        println!(
+            "提示：请确认已在 q.qq.com 控制台配置服务器出口 IP 白名单，并开通群聊 / 单聊权限。"
+        );
+    }
     if cfg.platform == PLATFORM_BLUEBUBBLES
         && cfg.webhook_base_url.is_none()
         && let Some(listen) = cfg.webhook_listen.as_deref()
@@ -789,6 +827,73 @@ fn print_approved_row(user: &ApprovedUser) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_add_config_validates_secret_and_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(tmp.path().join("channels"));
+        let build_from = |extra: &[&str]| {
+            let mut argv = vec![
+                "blora".to_owned(),
+                "channels".to_owned(),
+                "add".to_owned(),
+                "qq".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let cli = <crate::cli_schema::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            match cli.command {
+                Some(crate::cli_schema::Commands::Channels {
+                    command: ChannelsCommands::Add(args),
+                }) => build_add_config(&store, &args),
+                _ => panic!("expected channels add"),
+            }
+        };
+
+        let err = build_from(&[]).unwrap_err().to_string();
+        assert!(err.contains("AppID") && err.contains("blora channels add qq"));
+
+        let cfg = build_from(&[
+            "--app-id",
+            "10200009",
+            "--app-secret",
+            "qq-sec-123",
+            "--group-policy",
+            "mention",
+        ])
+        .unwrap();
+        assert_eq!(cfg.platform, "qq");
+        assert_eq!(cfg.group_policy, "mention");
+        assert_eq!(cfg.domain, "qq");
+        assert_eq!(cfg.qq_api_base(), "https://api.bot.qq.com");
+
+        let sandbox_cfg = build_from(&[
+            "--app-id",
+            "10200009",
+            "--app-secret",
+            "qq-sec-123",
+            "--domain",
+            "sandbox",
+        ])
+        .unwrap();
+        assert!(sandbox_cfg.qq_is_sandbox());
+        assert_eq!(
+            sandbox_cfg.qq_api_base(),
+            "https://sandbox.api.sgroup.qq.com"
+        );
+
+        assert!(
+            build_from(&[
+                "--app-id",
+                "10200009",
+                "--app-secret",
+                "qq-sec-123",
+                "--domain",
+                "lark",
+            ])
+            .is_err()
+        );
+    }
+
     use blora_types::channels::PairingIssue;
 
     #[test]

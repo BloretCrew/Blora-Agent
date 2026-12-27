@@ -41,6 +41,12 @@
       tone: '#34aadc',
       desc: '需要一台运行 BlueBubbles Server 的 Mac；自动注册回调，按气泡拆段回复。',
     },
+    qq: {
+      label: 'QQ 机器人（官方）',
+      badge: 'Q',
+      tone: '#12b7f5',
+      desc: 'QQ 开放平台官方机器人：支持 QQ 群聊 @机器人 与 QQ 单聊私聊，填 AppID/AppSecret 即可。',
+    },
   };
 
   const PERMISSION_MODES = [
@@ -174,6 +180,7 @@
       webhookBaseUrl: '',
       webhookListen: '',
       mentionPatternsText: '',
+      qqSandbox: false,
       // Secrets always start empty in the editor; empty means "keep existing".
       token: '',
       appSecret: '',
@@ -204,6 +211,7 @@
       splitMultiline: Boolean(cfg.splitMultiline),
       appId: cfg.appId || '',
       domain: cfg.domain === 'lark' ? 'lark' : 'feishu',
+      qqSandbox: cfg.domain === 'sandbox',
       botId: cfg.botId || '',
       serverUrl: cfg.serverUrl || '',
       webhookBaseUrl: cfg.webhookBaseUrl || '',
@@ -248,7 +256,7 @@
       splitMultiline: Boolean(form.splitMultiline),
       appId: nonEmptyOrNull(form.appId),
       appSecret: nonEmptyOrNull(form.appSecret),
-      domain: form.domain === 'lark' ? 'lark' : 'feishu',
+      domain: form.platform === 'qq' ? (form.qqSandbox ? 'sandbox' : 'qq') : (form.domain === 'lark' ? 'lark' : 'feishu'),
       botId: nonEmptyOrNull(form.botId),
       secret: nonEmptyOrNull(form.secret),
       serverUrl: nonEmptyOrNull(form.serverUrl),
@@ -279,6 +287,11 @@
       case 'bluebubbles':
         if (cfg.serverUrl) parts.push(cfg.serverUrl);
         if (item.passwordPreview) parts.push('密码 ' + item.passwordPreview);
+        break;
+      case 'qq':
+        parts.push(cfg.domain === 'sandbox' ? '沙箱环境' : '正式环境');
+        if (cfg.appId) parts.push('App ' + cfg.appId);
+        if (item.appSecretPreview) parts.push('Secret ' + item.appSecretPreview);
         break;
       default:
         break;
@@ -342,7 +355,7 @@
     } else if (!items.length) {
       content = '<div class="ba-settings-empty-card">'
         + '<div class="ba-settings-empty-card__title">还没有接入任何 IM 渠道</div>'
-        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot 和 iMessage。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
+        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot、iMessage 和 QQ 官方机器人。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
         + '<button type="button" class="blora-button" data-variant="primary" data-action="open-add">＋ 添加第一个渠道</button>'
         + '</div>';
     } else {
@@ -387,7 +400,7 @@
     }
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">IM 消息渠道</h3><p class="ba-settings-muted">把 Agent 模式连接到微信、飞书、企业微信与 iMessage；在聊天内回复 /approve 审批工具。</p></div>'
+      + '<div><h3 class="ba-settings-heading">IM 消息渠道</h3><p class="ba-settings-muted">把 Agent 模式连接到微信、飞书、企业微信、iMessage 与 QQ；在聊天内回复 /approve 审批工具。</p></div>'
       + '<div class="ba-settings-actions">'
       + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">' + (state.loading ? starHtml() + ' ' : '') + '刷新</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="open-add">＋ 添加渠道</button>'
@@ -423,6 +436,12 @@
         platform: 'bluebubbles',
         buttons: [
           '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pick-manual" data-platform="bluebubbles">连接 BlueBubbles</button>',
+        ],
+      },
+      {
+        platform: 'qq',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pick-manual" data-platform="qq">填写 AppID 添加</button>',
         ],
       },
     ];
@@ -480,6 +499,7 @@
     if (platform === 'weixin') return '个人微信 iLink Bot 主要面向 1v1 私聊，群聊建议保持默认 disabled。';
     if (platform === 'feishu') return '飞书群内默认需 @机器人；若使用「白名单」策略需将发言人加入白名单或先批准配对。';
     if (platform === 'bluebubbles') return 'iMessage 群推荐 mention（提及关键词，默认 blora）或 allowlist 策略。';
+    if (platform === 'qq') return 'QQ 群只推送 @机器人的消息（GROUP_AT_MESSAGE_CREATE）。推荐选 mention（@即可对话）；私聊请在上方「私聊访问策略」配置。';
     return '按需选择群聊开放范围；disabled 时机器人在群内不响应。';
   }
 
@@ -517,6 +537,14 @@
         credFields = '<div class="ba-settings-form-grid">'
           + fieldText('Bot ID', 'botId', f.botId, { placeholder: '企业微信 AI Bot 的 botId' })
           + renderSecretField('Secret', 'secret', f.secret, preview, '')
+          + '</div>';
+        break;
+      case 'qq':
+        credFields = '<p class="ba-settings-hint">在 QQ 开放平台（q.qq.com）创建机器人获取 AppID 与 AppSecret；官方后台「开发设置」需添加服务器出口 IP 白名单，并开通「QQ 群聊 / 单聊」能力。连接官方 WSS 网关（intent 1&lt;&lt;25），无需公网回调地址。</p>'
+          + '<div class="ba-settings-form-grid">'
+          + fieldText('App ID *', 'appId', f.appId, { placeholder: '1020xxxxxxxx（QQ 开放平台 AppID）' })
+          + renderSecretField('App Secret *', 'appSecret', f.appSecret, preview, 'AppSecret（ClientSecret），保存时留空保留原密钥')
+          + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="qqSandbox"' + (f.qqSandbox ? ' checked' : '') + '><span>使用 QQ 沙箱环境调试（正式群上线前请关闭）</span></label>'
           + '</div>';
         break;
       case 'bluebubbles':
@@ -568,7 +596,7 @@
       + '<details class="ba-settings-advanced"><summary>高级选项（群白名单、多行拆分等）</summary>'
       + '<div class="ba-settings-form-grid" style="margin-top:10px">'
       + fieldText('允许的群 ID（逗号分隔，留空不限群）', 'groupAllowedIdsText', f.groupAllowedIdsText, {
-        hint: f.platform === 'bluebubbles' ? 'iMessage 群 GUID 形如 iMessage;+;chat...，请完整填写（含 ;+;），切勿拆成手机号。' : '',
+        hint: f.platform === 'bluebubbles' ? 'iMessage 群 GUID 形如 iMessage;+;chat...，请完整填写（含 ;+;），切勿拆成手机号。' : (f.platform === 'qq' ? 'QQ 群白名单填写 group_openid（不加白名单时留空即可）。' : ''),
       })
       + (f.platform === 'weixin' ? '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="splitMultiline"' + (f.splitMultiline ? ' checked' : '') + '><span>多行文本按行拆成多条气泡</span></label>' : '')
       + '</div></details>'
@@ -1374,6 +1402,7 @@
       normalizeOpenArg,
       renderBody,
       renderNav,
+      renderAddPickerHtml,
       renderListHtml,
       renderFormHtml,
       renderQrHtml,

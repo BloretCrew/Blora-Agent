@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! QQ 官方开放平台机器人适配器（QQ 群聊 @机器人 + QQ 单聊 C2C，以及兼容频道事件解析）。
+//!
+//! 官方协议要点（参考 https://bot.q.qq.com/wiki/develop/api-v2/ ）：
+//! - 凭证：`POST {base}/app/getAppAccessToken` (`appId` + `clientSecret`) 换取 `access_token`，
+//!   请求头 `Authorization: QQBot {access_token}`；`expires_in` 可能是字符串或数字。
+//! - 网关：`GET {base}/gateway` 获取 WSS 地址（可用 `websocketUrl` 覆盖）；Hello(op=10) ->
+//!   Identify(op=2) / Resume(op=6)，心跳 `{"op":1,"d":last_seq}`。
+//! - 群聊+C2C 共用一个 intent：`GROUP_AND_C2C_EVENT = 1 << 25`（默认只订阅它，避免无权限 intent 触发 4014）。
+//! - 被动回复携带 `msg_id` 与递增的 `msg_seq`（60 分钟有效；单聊最多 4 次、群聊默认 5 次），
+//!   重试复用同一 `msg_id + msg_seq`；过期/次数耗尽或超长任务完成后回退为主动消息。
+
+use super::super::adapter::{
+    AdapterError, AdapterRunContext, BoxFuture, ChannelAdapter, ChannelEvent, ChannelState,
+    ChatTarget, ChatType, InboundMessage, SendReceipt, truncate,
+};
+use super::super::ws_util::{connect_ws, http_agent, send_text, set_read_timeout};
+use blora_types::channels::ChannelConfig;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tungstenite::Message;
+
+const TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
+const DEFAULT_C2C_MAX_SEQ: u32 = 4; // 单聊官方上限 4 次
+const DEFAULT_GROUP_MAX_SEQ: u32 = 4; // 群聊官方默认上限 5 次：留 1 次余量给后续交互
+const SEEN_CAP: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QqChatKind {
+    C2c,
+    Group,
+    Guild,
+}
+
+impl QqChatKind {
+    fn passive_seq_limit(self) -> u32 {
+        match self {
+            Self::C2c => DEFAULT_C2C_MAX_SEQ,
+            Self::Group | Self::Guild => DEFAULT_GROUP_MAX_SEQ,
+        }
+    }
+}
+
+pub(crate) struct ParsedQqMessage {
+    pub message: InboundMessage,
+    pub kind: QqChatKind,
+    pub dedup_key: String,
+}
+
+fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_msg_idx(d: &Value) -> String {
+    if let Some(ext) = d.pointer("/message_scene/ext").and_then(Value::as_array) {
+        for item in ext {
+            if let Some(s) = item.as_str()
+                && let Some(rest) = s.strip_prefix("msg_idx=")
+            {
+                return rest.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn strip_leading_mentions(text: &str) -> String {
+    let mut s = text.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("<@!")
+            && let Some(end) = rest.find('>')
+        {
+            s = rest[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s.to_owned()
+}
+
+/// Parse an official QQ gateway dispatch event into a unified inbound message.
+/// `GROUP_MESSAGE_CREATE`（全量群消息）有意不处理，避免未开启全量权限时误收群聊所有消息。
+pub(crate) fn parse_qq_message_event(
+    channel_id: &str,
+    event_type: &str,
+    d: &Value,
+) -> Option<ParsedQqMessage> {
+    let author = d.get("author").cloned().unwrap_or(Value::Null);
+    if author.get("bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    // message_type=104 是“戳一戳”，不触发 Agent 任务。
+    if d.get("message_type").and_then(Value::as_i64) == Some(104) {
+        return None;
+    }
+
+    let (chat_id, chat_type, user_id, kind) = match event_type {
+        "GROUP_AT_MESSAGE_CREATE" => {
+            let gid = nonempty_str(d, "group_openid")?;
+            let uid =
+                nonempty_str(&author, "member_openid").or_else(|| nonempty_str(&author, "id"))?;
+            (
+                gid.to_owned(),
+                ChatType::Group,
+                uid.to_owned(),
+                QqChatKind::Group,
+            )
+        }
+        "C2C_MESSAGE_CREATE" => {
+            let uid =
+                nonempty_str(&author, "user_openid").or_else(|| nonempty_str(&author, "id"))?;
+            (
+                uid.to_owned(),
+                ChatType::Dm,
+                uid.to_owned(),
+                QqChatKind::C2c,
+            )
+        }
+        "AT_MESSAGE_CREATE" => {
+            let cid = nonempty_str(d, "channel_id")?;
+            let uid = nonempty_str(&author, "id")?;
+            (
+                cid.to_owned(),
+                ChatType::Group,
+                uid.to_owned(),
+                QqChatKind::Guild,
+            )
+        }
+        "DIRECT_MESSAGE_CREATE" => {
+            let cid = nonempty_str(d, "channel_id")?;
+            let uid = nonempty_str(&author, "id")?;
+            (
+                cid.to_owned(),
+                ChatType::Dm,
+                uid.to_owned(),
+                QqChatKind::Guild,
+            )
+        }
+        _ => return None,
+    };
+
+    let user_name = nonempty_str(&author, "member_nickname")
+        .or_else(|| nonempty_str(&author, "username"))
+        .map(str::to_owned);
+
+    let mut text = strip_leading_mentions(nonempty_str(d, "content").unwrap_or(""));
+
+    if text.is_empty()
+        && let Some(prompt) = d.pointer("/ark_data/prompt").and_then(Value::as_str)
+    {
+        text = prompt.trim().to_owned();
+    }
+
+    // 引用消息（message_type=103）把引用正文补充给 Agent 作为上下文。
+    if let Some(elements) = d.get("msg_elements").and_then(Value::as_array)
+        && !elements.is_empty()
+    {
+        let quoted: Vec<String> = elements
+            .iter()
+            .filter_map(|e| e.get("content").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .map(|s| truncate(s, 600))
+            .collect();
+        if !quoted.is_empty() {
+            let quote_block = format!("[引用消息内容]\n{}\n", quoted.join("\n---\n"));
+            text = if text.is_empty() {
+                format!(
+                    "{quote_block}\n（以上是用户引用的消息内容，请据此回应或询问用户需要如何处理。）"
+                )
+            } else {
+                format!("{quote_block}\n用户补充说明：{text}")
+            };
+        }
+    }
+
+    if let Some(atts) = d.get("attachments").and_then(Value::as_array) {
+        for att in atts.iter().take(6) {
+            if let Some(asr) = nonempty_str(att, "asr_refer_text") {
+                text.push_str(&format!("\n[语音转写] {asr}"));
+            }
+            if let Some(raw_url) = nonempty_str(att, "url") {
+                let url = if let Some(rest) = raw_url.strip_prefix("//") {
+                    format!("https://{rest}")
+                } else {
+                    raw_url.to_owned()
+                };
+                let fname = nonempty_str(att, "filename").unwrap_or("attachment");
+                let ctype = nonempty_str(att, "content_type").unwrap_or("file");
+                text.push_str(&format!(
+                    "\n[附件 {fname} ({ctype})] {}",
+                    truncate(&url, 500)
+                ));
+            }
+        }
+    }
+
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+
+    let message_id = nonempty_str(d, "id")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("qq-{}", uuid::Uuid::new_v4().simple()));
+    let msg_idx = extract_msg_idx(d);
+    let dedup_key = format!("{message_id}:{msg_idx}");
+
+    Some(ParsedQqMessage {
+        message: InboundMessage {
+            channel_id: channel_id.to_owned(),
+            platform: "qq".to_owned(),
+            chat_id,
+            chat_type,
+            thread_id: None,
+            user_id,
+            user_name,
+            message_id: message_id.clone(),
+            text,
+            reply_to_message_id: Some(message_id),
+            mentioned_bot: true,
+        },
+        kind,
+        dedup_key,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP OpenAPI client (access_token cache + idempotent retry)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct QqApi {
+    base: String,
+    app_id: String,
+    app_secret: String,
+    is_custom_base: bool,
+    token_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    client: ureq::Agent,
+}
+
+fn parse_body_json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+impl QqApi {
+    pub fn new(base: &str, is_custom_base: bool, app_id: &str, app_secret: &str) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            app_id: app_id.to_owned(),
+            app_secret: app_secret.to_owned(),
+            is_custom_base,
+            token_cache: Arc::new(Mutex::new(None)),
+            client: http_agent(20),
+        }
+    }
+
+    fn raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self
+            .client
+            .request(method, &url)
+            .set("Content-Type", "application/json; charset=utf-8");
+        if let Some(tok) = token {
+            req = req.set("Authorization", &format!("QQBot {tok}"));
+        }
+        let resp = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match resp {
+            Ok(r) => {
+                let status = r.status();
+                let text = r.into_string().unwrap_or_default();
+                (status, parse_body_json(&text))
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                (code, parse_body_json(&text))
+            }
+            Err(ureq::Error::Transport(t)) => (
+                0,
+                json!({"message": format!("网络请求失败: {t}"), "err_code": -1}),
+            ),
+        }
+    }
+
+    pub fn access_token(&self, force: bool) -> Result<String, AdapterError> {
+        if !force {
+            let cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((token, refresh_at)) = cache.as_ref()
+                && Instant::now() < *refresh_at
+            {
+                return Ok(token.clone());
+            }
+        }
+        let (status, body) = self.raw_request(
+            "POST",
+            "/app/getAppAccessToken",
+            None,
+            Some(&json!({
+                "appId": self.app_id,
+                "clientSecret": self.app_secret,
+            })),
+        );
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+        let token = nonempty_str(&body, "access_token");
+        if status != 200 || code != 0 || token.is_none() {
+            let msg = nonempty_str(&body, "message").unwrap_or("未知错误");
+            let hint = match code {
+                100016 => "AppID 或 ClientSecret 不正确，请核对 q.qq.com 控制台凭证",
+                100007 => "AppID 无效或机器人状态异常（被封禁/已删除）",
+                10004 => "AppID 对应的机器人不存在",
+                100001 => "获取凭证过于频繁，请稍后重试",
+                _ => "",
+            };
+            let friendly = if hint.is_empty() {
+                format!("获取 QQ access_token 失败 (HTTP {status}, code={code}): {msg}")
+            } else {
+                format!("获取 QQ access_token 失败 (code={code}): {hint}（{msg}）")
+            };
+            let retryable = matches!(code, 100001) || status >= 500 || status == 0 || status == 429;
+            return Err(AdapterError {
+                message: friendly,
+                retryable,
+                session_expired: false,
+            });
+        }
+        let expires_secs = body
+            .get("expires_in")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(7200)
+            .clamp(300, 86_400);
+        let token = token.unwrap_or_default().to_owned();
+        let refresh_after = Duration::from_secs(
+            expires_secs
+                .saturating_sub(TOKEN_REFRESH_MARGIN_SECS)
+                .max(30),
+        );
+        *self.token_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((token.clone(), Instant::now() + refresh_after));
+        Ok(token)
+    }
+
+    fn invalidate_token(&self) {
+        *self.token_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn gateway_url(&self) -> Result<String, AdapterError> {
+        if let Ok(v) = self.authorized_call("GET", "/gateway", None)
+            && let Some(u) = nonempty_str(&v, "url")
+        {
+            return Ok(u.to_owned());
+        }
+        if self.is_custom_base {
+            return Err(AdapterError::retryable(
+                "从自定义 QQ baseUrl 获取 /gateway 失败（测试环境请在 websocketUrl 显式指定网关地址）"
+                    .to_owned(),
+            ));
+        }
+        Ok(if self.base.starts_with("https://sandbox.") {
+            "wss://sandbox.api.sgroup.qq.com/websocket/".to_owned()
+        } else {
+            "wss://api.bot.qq.com/websocket/".to_owned()
+        })
+    }
+
+    /// Call an OpenAPI endpoint with QQBot auth, refreshing token once on expiry and retrying
+    /// transient server errors with the *exact same body* (QQ dedups on msg_id + msg_seq).
+    pub fn authorized_call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, AdapterError> {
+        let mut force_token = false;
+        let mut server_retries = 0usize;
+        for _ in 0..6 {
+            let token = self.access_token(force_token)?;
+            force_token = false;
+            let (status, v) = self.raw_request(method, path, Some(&token), body);
+            let err_code = v.get("err_code").and_then(Value::as_i64);
+
+            if status == 401 || err_code == Some(40011027) {
+                self.invalidate_token();
+                force_token = true;
+                continue;
+            }
+
+            let server_err = err_code.is_some_and(|c| {
+                (50_000_000..=59_999_999).contains(&c) || matches!(c, 50001 | 50055001 | 50055002)
+            }) || matches!(status, 429 | 500 | 502 | 503 | 504);
+
+            if !(200..300).contains(&status) || err_code.is_some_and(|c| c != 0) {
+                if server_err && server_retries < 2 {
+                    server_retries += 1;
+                    std::thread::sleep(Duration::from_millis(if server_retries == 1 {
+                        600
+                    } else {
+                        1500
+                    }));
+                    continue;
+                }
+                let msg = nonempty_str(&v, "message").unwrap_or("请求失败");
+                let trace = nonempty_str(&v, "trace_id").unwrap_or("");
+                return Err(AdapterError {
+                    message: format!(
+                        "QQ 接口 {path} 返回错误 (HTTP {status}, err_code={}): {msg}{}",
+                        err_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        if trace.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [trace_id={trace}]")
+                        }
+                    ),
+                    retryable: server_err,
+                    session_expired: false,
+                });
+            }
+            return Ok(v);
+        }
+        Err(AdapterError::retryable(
+            "QQ access_token 刷新重试后仍鉴权失败，请检查 AppID / AppSecret".to_owned(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound target & passive reply tracking
+// ---------------------------------------------------------------------------
+
+struct PassiveSlot {
+    next_seq: u32,
+    touched: Instant,
+}
+
+#[derive(Default)]
+struct OutboundState {
+    kinds: HashMap<String, QqChatKind>,
+    slots: HashMap<String, PassiveSlot>,
+    last_typing: HashMap<String, Instant>,
+}
+
+#[derive(Default)]
+struct QqShared {
+    out: Mutex<OutboundState>,
+    seen_order: Mutex<VecDeque<String>>,
+    seen_set: Mutex<HashSet<String>>,
+    session: Mutex<Option<(String, i64)>>,
+}
+
+impl QqShared {
+    fn remember_seen(&self, key: &str) -> bool {
+        let mut set = self.seen_set.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(key.to_owned()) {
+            return false;
+        }
+        drop(set);
+        let mut order = self.seen_order.lock().unwrap_or_else(|e| e.into_inner());
+        order.push_back(key.to_owned());
+        if order.len() > SEEN_CAP
+            && let Some(oldest) = order.pop_front()
+        {
+            self.seen_set
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&oldest);
+        }
+        true
+    }
+
+    fn record_target(&self, chat_id: &str, kind: QqChatKind) {
+        self.out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kinds
+            .insert(chat_id.to_owned(), kind);
+    }
+
+    fn lookup_kind(&self, chat_id: &str) -> QqChatKind {
+        self.out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kinds
+            .get(chat_id)
+            .copied()
+            .unwrap_or(QqChatKind::C2c)
+    }
+
+    fn reserve_seq(&self, anchor: &str, limit: u32) -> Option<u32> {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if out.slots.len() > 4096 {
+            out.slots
+                .retain(|_, s| s.touched.elapsed() < Duration::from_secs(3600));
+        }
+        let slot = out.slots.entry(anchor.to_owned()).or_insert(PassiveSlot {
+            next_seq: 1,
+            touched: Instant::now(),
+        });
+        slot.touched = Instant::now();
+        if slot.next_seq > limit {
+            return None;
+        }
+        let seq = slot.next_seq;
+        slot.next_seq += 1;
+        Some(seq)
+    }
+}
+
+pub(crate) struct QqAdapter {
+    cfg: ChannelConfig,
+    api: QqApi,
+    ws_url_override: Option<String>,
+    shared: Arc<QqShared>,
+}
+
+impl QqAdapter {
+    pub fn new(cfg: &ChannelConfig) -> Self {
+        let app_id = cfg.app_id.clone().unwrap_or_default().trim().to_owned();
+        let app_secret = cfg.app_secret.clone().unwrap_or_default().trim().to_owned();
+        let is_custom_base = cfg
+            .base_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let api = QqApi::new(&cfg.qq_api_base(), is_custom_base, &app_id, &app_secret);
+        Self {
+            cfg: cfg.clone(),
+            api,
+            ws_url_override: cfg.websocket_url.clone().filter(|s| !s.trim().is_empty()),
+            shared: Arc::new(QqShared::default()),
+        }
+    }
+
+    fn chat_kind_and_url(&self, target: &ChatTarget) -> (QqChatKind, String) {
+        let kind = self.shared.lookup_kind(&target.chat_id);
+        let id = url_segment(&target.chat_id);
+        let path = match kind {
+            QqChatKind::C2c => format!("/v2/users/{id}/messages"),
+            QqChatKind::Group => format!("/v2/groups/{id}/messages"),
+            QqChatKind::Guild => format!("/channels/{id}/messages"),
+        };
+        (kind, path)
+    }
+}
+
+fn url_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_end_matches(char::is_whitespace);
+        let suffix = &word[trimmed.len()..];
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            out.push_str("[链接]");
+        } else {
+            out.push_str(trimmed);
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn classify_ws_close(
+    code: u16,
+    reason: &str,
+    session: &Mutex<Option<(String, i64)>>,
+) -> AdapterError {
+    match code {
+        4013 | 4014 => AdapterError::fatal(format!(
+            "QQ 事件订阅权限不足（关闭码 {code}: {reason}）。请到 QQ 开放平台（q.qq.com）控制台为机器人开通「QQ 群聊 / C2C 单聊」能力后重启渠道（本适配器只订阅 1<<25 群聊与单聊事件）。"
+        )),
+        4001 | 4002 | 4010 | 4012 => {
+            AdapterError::fatal(format!("QQ WebSocket 协议/参数错误（关闭码 {code}: {reason}）"))
+        }
+        4915 => AdapterError::fatal(
+            "QQ 机器人已被封禁（4915），请登录 q.qq.com 查看平台处罚状态。".to_owned(),
+        ),
+        4914 => AdapterError::fatal(
+            "QQ 机器人当前已下架、仅允许沙箱环境连接（4914）。调试可在设置里开启「沙箱环境」（domain=sandbox），或先在 q.qq.com 提交上线审核。"
+                .to_owned(),
+        ),
+        4006 | 4007 => {
+            *session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            AdapterError::retryable(format!("QQ 会话已失效（关闭码 {code}），将重新 Identify 登录"))
+        }
+        _ => AdapterError::retryable(format!(
+            "QQ WebSocket 连接关闭（关闭码 {code}: {reason}），将尝试断线重连"
+        )),
+    }
+}
+
+fn run_ws_session_blocking(
+    api: &QqApi,
+    ws_url_override: Option<&str>,
+    shared: &QqShared,
+    mut ctx: AdapterRunContext,
+) -> Result<(), AdapterError> {
+    let ws_url = match ws_url_override {
+        Some(u) => u.to_owned(),
+        None => api.gateway_url()?,
+    };
+    let access_token = api.access_token(false)?;
+    let conn = connect_ws(&ws_url, &[], 16 * 1024 * 1024).map_err(|e| AdapterError {
+        message: format!("连接 QQ WebSocket 失败: {e}"),
+        retryable: true,
+        session_expired: false,
+    })?;
+    let mut ws = conn.ws;
+    set_read_timeout(&conn.tcp, Duration::from_millis(100));
+
+    let mut last_seq: Option<i64> = None;
+    let mut hb_interval_ms: u64 = 45_000;
+    let mut got_hello = false;
+    let mut authed_sent = false;
+    let hello_deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_hb = Instant::now();
+    let mut last_ack = Instant::now();
+
+    loop {
+        let stop_now = {
+            let flag = ctx.stop.borrow_and_update();
+            *flag
+        } || ctx.stop.has_changed().is_err();
+        if stop_now {
+            let _ = ws.close(None);
+            return Ok(());
+        }
+
+        match ws.read() {
+            Ok(Message::Text(t)) => {
+                let v: Value = match serde_json::from_str(&t) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let op = v.get("op").and_then(Value::as_i64).unwrap_or(-1);
+                match op {
+                    10 => {
+                        got_hello = true;
+                        hb_interval_ms = v
+                            .pointer("/d/heartbeat_interval")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(45_000)
+                            .clamp(3_000, 300_000);
+                        set_read_timeout(&conn.tcp, Duration::from_millis(120));
+                        let sess = shared
+                            .session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let frame = match sess {
+                            Some((sid, seq)) => {
+                                last_seq = Some(seq);
+                                json!({
+                                    "op": 6,
+                                    "d": {
+                                        "token": format!("QQBot {access_token}"),
+                                        "session_id": sid,
+                                        "seq": seq,
+                                    }
+                                })
+                            }
+                            None => json!({
+                                "op": 2,
+                                "d": {
+                                    "token": format!("QQBot {access_token}"),
+                                    "intents": 1u64 << 25,
+                                    "shard": [0, 1],
+                                    "properties": {
+                                        "$os": "linux",
+                                        "$browser": "blora-agent",
+                                        "$device": "blora-agent"
+                                    }
+                                }
+                            }),
+                        };
+                        send_text(&mut ws, &frame.to_string()).map_err(|e| {
+                            AdapterError::retryable(format!("QQ 登录包发送失败: {e}"))
+                        })?;
+                        authed_sent = true;
+                        last_hb = Instant::now() - Duration::from_millis(hb_interval_ms);
+                        last_ack = Instant::now();
+                    }
+                    0 => {
+                        if let Some(s) = v.get("s").and_then(Value::as_i64) {
+                            last_seq = Some(s);
+                            let mut lock = shared.session.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((_, stored_seq)) = lock.as_mut() {
+                                *stored_seq = s;
+                            }
+                        }
+                        let t = v.get("t").and_then(Value::as_str).unwrap_or("");
+                        let d = v.get("d").cloned().unwrap_or(Value::Null);
+                        match t {
+                            "READY" => {
+                                if let Some(sid) = nonempty_str(&d, "session_id") {
+                                    let seq = last_seq.unwrap_or(0);
+                                    *shared.session.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some((sid.to_owned(), seq));
+                                }
+                                last_ack = Instant::now();
+                                ctx.set_status(ChannelState::Online, None);
+                            }
+                            "RESUMED" => {
+                                last_ack = Instant::now();
+                                ctx.set_status(ChannelState::Online, None);
+                            }
+                            "GROUP_AT_MESSAGE_CREATE"
+                            | "C2C_MESSAGE_CREATE"
+                            | "AT_MESSAGE_CREATE"
+                            | "DIRECT_MESSAGE_CREATE" => {
+                                if let Some(parsed) = parse_qq_message_event(&ctx.channel_id, t, &d)
+                                    && shared.remember_seen(&parsed.dedup_key)
+                                {
+                                    shared.record_target(&parsed.message.chat_id, parsed.kind);
+                                    let _ = ctx
+                                        .inbound
+                                        .blocking_send(ChannelEvent::Message(parsed.message));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    7 => {
+                        let _ = ws.close(None);
+                        return Err(AdapterError::retryable(
+                            "QQ 网关下发重连指令（op=7），准备恢复会话".to_owned(),
+                        ));
+                    }
+                    9 => {
+                        let can_resume = v.get("d").and_then(Value::as_bool).unwrap_or(false);
+                        if !can_resume {
+                            *shared.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                        let _ = ws.close(None);
+                        return Err(AdapterError::retryable(format!(
+                            "QQ 会话校验未通过（op=9, resume={can_resume}），正在重连"
+                        )));
+                    }
+                    11 => {
+                        last_ack = Instant::now();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Message::Ping(bytes)) => {
+                let _ = ws.send(Message::Pong(bytes));
+            }
+            Ok(Message::Close(frame)) => {
+                let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(0);
+                let reason = frame
+                    .as_ref()
+                    .map(|f| f.reason.to_string())
+                    .unwrap_or_default();
+                let _ = ws.close(None);
+                return Err(classify_ws_close(code, &reason, &shared.session));
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Poll timeout: fall through to handshake deadline and heartbeat timers.
+            }
+            Err(err) => {
+                return Err(AdapterError::retryable(format!(
+                    "QQ WebSocket 读取异常: {err}"
+                )));
+            }
+        }
+
+        if !got_hello && Instant::now() > hello_deadline {
+            return Err(AdapterError::retryable(
+                "QQ WebSocket 等待 Hello 超时".to_owned(),
+            ));
+        }
+
+        if authed_sent {
+            let hb_every =
+                Duration::from_millis((hb_interval_ms * 9) / 10).max(Duration::from_millis(1000));
+            if last_hb.elapsed() >= hb_every {
+                let hb = json!({ "op": 1, "d": last_seq });
+                if send_text(&mut ws, &hb.to_string()).is_err() {
+                    return Err(AdapterError::retryable("QQ 心跳发送失败".to_owned()));
+                }
+                last_hb = Instant::now();
+            }
+            let ack_timeout =
+                Duration::from_millis(hb_interval_ms * 2).max(Duration::from_secs(60));
+            if last_ack.elapsed() > ack_timeout {
+                return Err(AdapterError::retryable(
+                    "QQ 心跳长时间未收到 ACK，重连网关".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+impl ChannelAdapter for QqAdapter {
+    fn max_message_length(&self) -> usize {
+        1600
+    }
+
+    fn supports_editing(&self) -> bool {
+        false
+    }
+
+    fn split_paragraphs(&self) -> bool {
+        false
+    }
+
+    fn strip_markdown(&self) -> bool {
+        false
+    }
+
+    fn run<'a>(&'a self, ctx: AdapterRunContext) -> BoxFuture<'a, Result<(), AdapterError>> {
+        let cfg = self.cfg.clone();
+        let api = self.api.clone();
+        let ws_url_override = self.ws_url_override.clone();
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            if let Err(e) = cfg.validate(true) {
+                ctx.set_status(ChannelState::Error, Some(e.clone()));
+                return Err(AdapterError::fatal(e));
+            }
+            ctx.set_status(ChannelState::Starting, None);
+            tokio::task::spawn_blocking(move || {
+                run_ws_session_blocking(&api, ws_url_override.as_deref(), &shared, ctx)
+            })
+            .await
+            .map_err(|e| AdapterError::retryable(format!("QQ WS 工作线程异常: {e}")))?
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        text: &'a str,
+        reply_to: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        let (kind, path) = self.chat_kind_and_url(target);
+        let anchor = reply_to
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                target
+                    .reply_anchor_message_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
+        let text = text.to_owned();
+        let shared = Arc::clone(&self.shared);
+        // Reserve target kind in shared map is already done; spawn_blocking needs owned QqApi too.
+        let api = self.api.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                post_message_owned(&api, &shared, kind, &path, &text, anchor.as_deref())
+            })
+            .await
+            .map_err(|e| AdapterError::retryable(format!("QQ 发送任务异常: {e}")))?
+        })
+    }
+
+    fn send_typing<'a>(&'a self, target: &'a ChatTarget, typing: bool) -> BoxFuture<'a, ()> {
+        if !typing || self.shared.lookup_kind(&target.chat_id) != QqChatKind::C2c {
+            return Box::pin(async {});
+        }
+        let path = format!("/v2/users/{}/messages", url_segment(&target.chat_id));
+        let chat_id = target.chat_id.clone();
+        {
+            let mut out = self.shared.out.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = out.last_typing.get(&chat_id)
+                && last.elapsed() < Duration::from_secs(4)
+            {
+                return Box::pin(async {});
+            }
+            out.last_typing.insert(chat_id, Instant::now());
+        }
+        let api = self.api.clone();
+        Box::pin(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                api.authorized_call(
+                    "POST",
+                    &path,
+                    Some(&json!({
+                        "msg_type": 6,
+                        "input_notify": { "input_type": 1, "input_second": 8 }
+                    })),
+                )
+            })
+            .await;
+        })
+    }
+}
+
+fn post_message_owned(
+    api: &QqApi,
+    shared: &QqShared,
+    kind: QqChatKind,
+    path: &str,
+    text: &str,
+    anchor: Option<&str>,
+) -> Result<SendReceipt, AdapterError> {
+    let limit = kind.passive_seq_limit();
+    let reserved = anchor.and_then(|a| shared.reserve_seq(a, limit));
+    let mut body = match kind {
+        QqChatKind::Guild => json!({ "content": text }),
+        _ => json!({ "msg_type": 0, "content": text }),
+    };
+    if let (Some(a), Some(seq)) = (anchor.filter(|_| reserved.is_some()), reserved) {
+        body["msg_id"] = json!(a);
+        if kind != QqChatKind::Guild {
+            body["msg_seq"] = json!(seq);
+        }
+    }
+
+    match api.authorized_call("POST", path, Some(&body)) {
+        Ok(v) => Ok(SendReceipt {
+            message_id: nonempty_str(&v, "id").map(str::to_owned),
+        }),
+        Err(err) => {
+            let passive_expired = ["40034005", "304103", "40034128", "40034024", "40034027"]
+                .iter()
+                .any(|code| err.message.contains(&format!("err_code={code}")));
+            if passive_expired && body.get("msg_id").is_some() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("msg_id");
+                    obj.remove("msg_seq");
+                }
+                let v = api.authorized_call("POST", path, Some(&body))?;
+                return Ok(SendReceipt {
+                    message_id: nonempty_str(&v, "id").map(str::to_owned),
+                });
+            }
+            if err.message.contains("err_code=40054010") && text.contains("http") {
+                let cleaned = strip_urls(text);
+                if cleaned != text {
+                    let mut b2 = body.clone();
+                    b2["content"] = json!(cleaned);
+                    if let Some(a) = anchor.filter(|_| reserved.is_some())
+                        && let Some(seq) = shared.reserve_seq(a, limit)
+                    {
+                        b2["msg_seq"] = json!(seq);
+                    }
+                    let v = api.authorized_call("POST", path, Some(&b2))?;
+                    return Ok(SendReceipt {
+                        message_id: nonempty_str(&v, "id").map(str::to_owned),
+                    });
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_group_at_and_c2c_events_and_filters_noise() {
+        let g = json!({
+            "id": "MSG_G1",
+            "group_openid": "GROUP_OPENID_1",
+            "content": " 看看这张风景照 ",
+            "message_type": 0,
+            "timestamp": "2026-07-21T10:05:00+08:00",
+            "author": {
+                "id": "M1", "member_openid": "MEMBER_OPENID_1", "member_nickname": "小明", "username": "小明"
+            },
+            "attachments": [{
+                "content_type": "image/jpeg", "filename": "photo.jpg",
+                "url": "//multimedia.nt.qq.com.cn/download?appid=1&rkey=abc", "size": 100
+            }],
+            "message_scene": { "source": "default", "ext": ["msg_idx=IDX_1=="] }
+        });
+        let parsed = parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &g).unwrap();
+        assert_eq!(parsed.kind, QqChatKind::Group);
+        assert_eq!(parsed.message.chat_type, ChatType::Group);
+        assert_eq!(parsed.message.chat_id, "GROUP_OPENID_1");
+        assert_eq!(parsed.message.user_id, "MEMBER_OPENID_1");
+        assert_eq!(parsed.message.user_name.as_deref(), Some("小明"));
+        assert!(parsed.message.mentioned_bot);
+        assert!(parsed.message.text.contains("看看这张风景照"));
+        assert!(
+            parsed
+                .message
+                .text
+                .contains("https://multimedia.nt.qq.com.cn/download")
+        );
+        assert_eq!(parsed.dedup_key, "MSG_G1:IDX_1==");
+        assert_eq!(
+            parsed.message.target().reply_anchor_message_id.as_deref(),
+            Some("MSG_G1")
+        );
+
+        // 引用消息 + 纯引用无正文
+        let mut quote = g.clone();
+        quote["content"] = json!(" ");
+        quote["message_type"] = json!(103);
+        quote["msg_elements"] = json!([{"content": "今日学习计划已完成"}]);
+        let qp = parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &quote).unwrap();
+        assert!(qp.message.text.contains("今日学习计划已完成"));
+
+        let c = json!({
+            "id": "MSG_C1",
+            "content": "私聊你好",
+            "message_type": 0,
+            "author": { "id": "U1", "user_openid": "USER_OPENID_1", "username": "小红" }
+        });
+        let cp = parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &c).unwrap();
+        assert_eq!(cp.kind, QqChatKind::C2c);
+        assert_eq!(cp.message.chat_type, ChatType::Dm);
+        assert_eq!(cp.message.chat_id, "USER_OPENID_1");
+        assert_eq!(cp.message.user_id, "USER_OPENID_1");
+        assert_eq!(cp.message.text, "私聊你好");
+
+        // bot 自身消息、戳一戳、全量群消息事件都不处理
+        let mut bot = c.clone();
+        bot["author"]["bot"] = json!(true);
+        assert!(parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &bot).is_none());
+        let mut nudge = c.clone();
+        nudge["message_type"] = json!(104);
+        assert!(parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &nudge).is_none());
+        assert!(parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &g).is_none());
+        assert!(parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &json!({})).is_none());
+    }
+
+    #[test]
+    fn close_codes_and_url_strip_behave_per_official_rules() {
+        let session = Mutex::new(Some(("s1".to_owned(), 42i64)));
+        let e4014 = classify_ws_close(4014, "intent no permission", &session);
+        assert!(!e4014.retryable);
+        assert!(e4014.message.contains("4014") && e4014.message.contains("q.qq.com"));
+
+        let e4914 = classify_ws_close(4914, "only sandbox", &session);
+        assert!(!e4914.retryable && e4914.message.contains("沙箱"));
+
+        let e4915 = classify_ws_close(4915, "banned", &session);
+        assert!(!e4915.retryable && e4915.message.contains("封禁"));
+
+        let e4006 = classify_ws_close(4006, "invalid session", &session);
+        assert!(e4006.retryable);
+        assert!(session.lock().unwrap().is_none());
+
+        let e4009 = classify_ws_close(4009, "expired", &session);
+        assert!(e4009.retryable);
+
+        assert_eq!(
+            strip_urls("看这个 https://example.com/a?b=1 很不错"),
+            "看这个 [链接] 很不错"
+        );
+        assert_eq!(url_segment("group/openid+1"), "group%2Fopenid%2B1");
+    }
+
+    #[test]
+    fn seq_slots_enforce_limit_and_dedup_window() {
+        let shared = QqShared::default();
+        assert_eq!(shared.reserve_seq("m1", 4), Some(1));
+        assert_eq!(shared.reserve_seq("m1", 4), Some(2));
+        assert_eq!(shared.reserve_seq("m1", 4), Some(3));
+        assert_eq!(shared.reserve_seq("m1", 4), Some(4));
+        assert_eq!(shared.reserve_seq("m1", 4), None);
+        assert!(shared.remember_seen("k1"));
+        assert!(!shared.remember_seen("k1"));
+    }
+}

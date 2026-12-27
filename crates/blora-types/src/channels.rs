@@ -16,11 +16,13 @@ pub const PLATFORM_WEIXIN: &str = "weixin";
 pub const PLATFORM_FEISHU: &str = "feishu";
 pub const PLATFORM_WECOM: &str = "wecom";
 pub const PLATFORM_BLUEBUBBLES: &str = "bluebubbles";
-pub const SUPPORTED_PLATFORMS: [&str; 4] = [
+pub const PLATFORM_QQ: &str = "qq";
+pub const SUPPORTED_PLATFORMS: [&str; 5] = [
     PLATFORM_WEIXIN,
     PLATFORM_FEISHU,
     PLATFORM_WECOM,
     PLATFORM_BLUEBUBBLES,
+    PLATFORM_QQ,
 ];
 
 fn default_permission_mode() -> String {
@@ -127,6 +129,14 @@ pub fn valid_channel_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn safe_qq_base_url(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("https://")
+        || t.starts_with("http://127.0.0.1")
+        || t.starts_with("http://localhost")
+        || t.starts_with("http://[::1]")
+}
+
 fn non_empty(value: &Option<String>) -> Option<&str> {
     value
         .as_deref()
@@ -150,6 +160,11 @@ impl ChannelConfig {
         Self {
             id: id.to_owned(),
             platform: platform.to_owned(),
+            domain: if platform == PLATFORM_QQ {
+                "qq".to_owned()
+            } else {
+                default_feishu_domain()
+            },
             ..Self::default()
         }
     }
@@ -185,6 +200,11 @@ impl ChannelConfig {
             PLATFORM_BLUEBUBBLES => {
                 set("BLORA_BLUEBUBBLES_SERVER_URL", &mut self.server_url);
                 set("BLORA_BLUEBUBBLES_PASSWORD", &mut self.password);
+            }
+            PLATFORM_QQ => {
+                set("BLORA_QQ_APP_ID", &mut self.app_id);
+                set("BLORA_QQ_APP_SECRET", &mut self.app_secret);
+                set("BLORA_QQ_BASE_URL", &mut self.base_url);
             }
             _ => {}
         }
@@ -259,6 +279,22 @@ impl ChannelConfig {
                     })?;
                 }
             }
+            PLATFORM_QQ => {
+                if non_empty(&self.app_id).is_none() || non_empty(&self.app_secret).is_none() {
+                    return Err(
+                        "QQ 官方机器人缺少 appId 或 appSecret（请在 QQ 开放平台 q.qq.com 获取）"
+                            .to_owned(),
+                    );
+                }
+                if let Some(custom) = non_empty(&self.base_url)
+                    && !safe_qq_base_url(custom)
+                {
+                    return Err(
+                        "QQ baseUrl 自定义地址必须使用 https://（回环本机测试可用 http://127.0.0.1）"
+                            .to_owned(),
+                    );
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -318,6 +354,22 @@ impl ChannelConfig {
         } else {
             "https://open.feishu.cn".to_owned()
         }
+    }
+
+    /// QQ Open Platform REST base URL (`domain == "sandbox"` selects the sandbox environment).
+    pub fn qq_api_base(&self) -> String {
+        if let Some(custom) = non_empty(&self.base_url) {
+            return custom.trim_end_matches('/').to_owned();
+        }
+        if self.qq_is_sandbox() {
+            "https://sandbox.api.sgroup.qq.com".to_owned()
+        } else {
+            "https://api.bot.qq.com".to_owned()
+        }
+    }
+
+    pub fn qq_is_sandbox(&self) -> bool {
+        non_empty(&self.base_url).is_none() && self.domain.trim() == "sandbox"
     }
 }
 
@@ -1199,5 +1251,42 @@ mod tests {
         assert!(reloaded.is_approved("wx-2", "userA"));
         reloaded.revoke("wx-2", "userA").unwrap();
         assert!(!PairingStore::load(tmp.path()).is_approved("wx-2", "userA"));
+    }
+
+    #[test]
+    fn qq_validation_urls_and_secret_redaction() {
+        let mut cfg = ChannelConfig::new("qq", "qq-main");
+        assert_eq!(cfg.qq_api_base(), "https://api.bot.qq.com");
+        assert!(!cfg.qq_is_sandbox());
+        assert!(cfg.validate(true).is_err());
+
+        cfg.app_id = Some("102012345".to_owned());
+        cfg.app_secret = Some("qq-secret-abcdef123456".to_owned());
+        assert!(cfg.validate(true).is_ok());
+        assert_eq!(cfg.qq_api_base(), "https://api.bot.qq.com");
+
+        cfg.domain = "sandbox".to_owned();
+        assert!(cfg.qq_is_sandbox());
+        assert_eq!(cfg.qq_api_base(), "https://sandbox.api.sgroup.qq.com");
+
+        let (red, prev) = cfg.redacted();
+        assert!(red.app_secret.is_none());
+        assert!(prev.app_secret_preview.is_some());
+        assert!(
+            !serde_json::to_string(&red)
+                .unwrap()
+                .contains("abcdef123456")
+        );
+
+        let mut upd = cfg.clone();
+        upd.app_secret = None;
+        upd.preserve_omitted_secrets(&cfg);
+        assert_eq!(upd.app_secret.as_deref(), Some("qq-secret-abcdef123456"));
+
+        upd.base_url = Some("http://evil.example.com".to_owned());
+        assert!(upd.validate(true).is_err());
+        upd.base_url = Some("http://127.0.0.1:8080".to_owned());
+        assert!(upd.validate(true).is_ok());
+        assert_eq!(upd.qq_api_base(), "http://127.0.0.1:8080");
     }
 }
