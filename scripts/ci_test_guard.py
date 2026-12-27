@@ -124,6 +124,7 @@ def summarize(log_paths, stall_notes):
     failures_by_bin = []
     failed_names = []
     detail_by_name = {}
+    fallback_panic = ""
     for path in log_paths:
         if not os.path.exists(path):
             continue
@@ -144,6 +145,10 @@ def summarize(log_paths, stall_notes):
         for name in names_here:
             if name not in failed_names:
                 failed_names.append(name)
+        if not fallback_panic:
+            pi = text.rfind("panicked at")
+            if pi != -1:
+                fallback_panic = text[max(0, pi - 120):pi + 900]
         for name in failed_names:
             if name in detail_by_name:
                 continue
@@ -169,8 +174,9 @@ def summarize(log_paths, stall_notes):
     if failed_names:
         emit_error("failed test names", "\n".join(failed_names[:20]))
     for name in failed_names[:5]:
-        if name in detail_by_name:
-            emit_error(f"failure: {name}", detail_by_name[name])
+        body = detail_by_name.get(name) or fallback_panic
+        if body:
+            emit_error(f"failure: {name}", body)
     for note in stall_notes:
         emit_error("test watchdog stall", note)
 

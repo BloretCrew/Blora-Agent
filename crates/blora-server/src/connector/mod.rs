@@ -876,7 +876,7 @@ mod tests {
         assert!(config_path.exists());
 
         let mut became_online = false;
-        for _ in 0..40 {
+        for _ in 0..200 {
             if state.connector.snapshot().connected && saw_sessions.load(Ordering::SeqCst) {
                 became_online = true;
                 break;

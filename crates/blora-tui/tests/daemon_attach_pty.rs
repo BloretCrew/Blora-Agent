@@ -104,6 +104,7 @@ impl ScriptedModelServer {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let request = read_http_request(&mut stream).unwrap_or_default();
                         let body = request
@@ -321,6 +322,7 @@ impl Agents403Proxy {
                 let Ok((mut client, _)) = socket.accept() else {
                     continue;
                 };
+                client.set_nonblocking(false).unwrap();
                 let mut active = active_connections.lock().unwrap();
                 let Some(connections) = active.as_mut() else {
                     continue;
@@ -367,6 +369,7 @@ impl Agents403Proxy {
                         let Ok(mut upstream) = TcpStream::connect(upstream) else {
                             return;
                         };
+                        upstream.set_nonblocking(false).unwrap();
                         if upstream.write_all(request.as_bytes()).is_err() {
                             return;
                         }
@@ -460,6 +463,7 @@ impl DaemonTestProxy {
                 let Ok((mut client, _)) = socket.accept() else {
                     continue;
                 };
+                client.set_nonblocking(false).unwrap();
                 let mut active = active.lock().unwrap();
                 let Some(connections) = active.as_mut() else {
                     continue;
@@ -467,6 +471,7 @@ impl DaemonTestProxy {
                 let Ok(mut server) = TcpStream::connect(upstream) else {
                     continue;
                 };
+                server.set_nonblocking(false).unwrap();
                 connections.push(client.try_clone().unwrap());
                 let mut client_read = client.try_clone().unwrap();
                 let mut server_read = server.try_clone().unwrap();
