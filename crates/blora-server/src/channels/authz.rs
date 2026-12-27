@@ -21,12 +21,22 @@ pub enum AuthzDecision {
     Ignore,
 }
 
+/// Whether this user has been explicitly authorized for DM (`allowedUsers` or pairing approval).
+///
+/// Unlike [`is_dm_authorized`], this ignores the `allowAllUsers` open-DM switch, so it is safe to
+/// use inside group chats: enabling open DM must not hand group strangers tool-approval rights or
+/// make them count as "DM-authorized members" for the group `authorized` member scope.
+pub fn is_explicitly_authorized(
+    cfg: &ChannelConfig,
+    pairing: &PairingStore,
+    user_id: &str,
+) -> bool {
+    cfg.allowed_users.iter().any(|u| u == user_id) || pairing.is_approved(&cfg.id, user_id)
+}
+
 /// Whether this user is authorized at the DM/user level (used both for private chat and for `/approve`/`/deny`).
 pub fn is_dm_authorized(cfg: &ChannelConfig, pairing: &PairingStore, user_id: &str) -> bool {
-    if cfg.allow_all_users {
-        return true;
-    }
-    cfg.allowed_users.iter().any(|u| u == user_id) || pairing.is_approved(&cfg.id, user_id)
+    cfg.allow_all_users || is_explicitly_authorized(cfg, pairing, user_id)
 }
 
 fn short_id_label(user_id: &str) -> String {
@@ -44,7 +54,7 @@ pub fn group_status_text(
     groups: &GroupStore,
     msg: &InboundMessage,
 ) -> String {
-    let dm_ok = is_dm_authorized(cfg, pairing, &msg.user_id);
+    let dm_ok = is_explicitly_authorized(cfg, pairing, &msg.user_id);
     group_status_text_inner(cfg, groups, msg, Some(dm_ok))
 }
 
@@ -100,9 +110,9 @@ pub fn check_group_access(
         return AuthzDecision::Ignore;
     }
 
-    // Legacy explicit open switch only applies when group_policy == "open" AND allowAllUsers is true
-    // and no per-group approvals exist yet (or per-group list also governs).
-    let dm_ok = is_dm_authorized(cfg, pairing, &msg.user_id);
+    // Group members only count as "DM-authorized" when explicitly allowed (allowlist or pairing
+    // approval); the `allowAllUsers` open-DM switch never grants group privileges by itself.
+    let dm_ok = is_explicitly_authorized(cfg, pairing, &msg.user_id);
     let existing = groups.get(&cfg.id, &msg.chat_id);
 
     if let Some(entry) = &existing {
@@ -398,5 +408,52 @@ mod tests {
         // 6. Revoke group -> back to unauthorized, registered request from another DM user
         groups.revoke_group("c1", "G1").unwrap();
         assert!(!groups.is_group_approved("c1", "G1"));
+    }
+
+    #[test]
+    fn allow_all_users_does_not_grant_group_privileges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pairing = PairingStore::load(tmp.path());
+        let groups = GroupStore::load(tmp.path());
+        let mut cfg = ChannelConfig::new("qq", "c1");
+        cfg.group_policy = "mention".to_owned();
+        cfg.allow_all_users = true;
+
+        // Open DM switch still authorizes DM-level access...
+        assert!(is_dm_authorized(&cfg, &pairing, "stranger"));
+        // ...but does not make a group stranger an explicitly authorized member.
+        assert!(!is_explicitly_authorized(&cfg, &pairing, "stranger"));
+
+        // A stranger mentioning the bot in an unapproved group must NOT register a pending group.
+        let stranger = group_msg("G1", "stranger", "hi");
+        assert!(matches!(
+            check_group_access(&cfg, &pairing, &groups, &stranger, 1000, true),
+            AuthzDecision::Reply(t) if t.contains("私聊")
+        ));
+        assert!(
+            groups.snapshot(Some("c1")).pending.is_empty(),
+            "allowAllUsers must not let group strangers register pending groups"
+        );
+
+        // Even in an approved group, the default `authorized` scope keeps strangers out.
+        groups
+            .approve_group("c1", "qq", "G1", None, None, 2000)
+            .unwrap();
+        assert!(matches!(
+            check_group_access(&cfg, &pairing, &groups, &stranger, 3000, true),
+            AuthzDecision::Reply(t) if t.contains("仅私聊已授权成员可用")
+        ));
+        // Switching the group to `all` lets everyone chat, but explicit authorization is still
+        // required for privileged actions (checked by the dispatcher via is_explicitly_authorized).
+        groups.set_member_scope("c1", "G1", "all").unwrap();
+        assert_eq!(
+            check_group_access(&cfg, &pairing, &groups, &stranger, 4000, true),
+            AuthzDecision::Allowed
+        );
+        assert!(!is_explicitly_authorized(&cfg, &pairing, "stranger"));
+
+        // Explicitly allowlisting the user restores the authorized-member status.
+        cfg.allowed_users.push("stranger".to_owned());
+        assert!(is_explicitly_authorized(&cfg, &pairing, "stranger"));
     }
 }

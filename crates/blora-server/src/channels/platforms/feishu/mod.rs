@@ -263,6 +263,20 @@ pub(crate) fn parse_receive_event(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn build_approval_card(prompt: &ApprovalPrompt, channel_id: &str) -> Value {
+    let mut content = format!(
+        "**能力**：{}\n**内容**：\n{}",
+        prompt.capability,
+        truncate(&prompt.summary, 1500)
+    );
+    if let Some(note) = prompt
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        content.push_str("\n\n");
+        content.push_str(note);
+    }
     json!({
         "config": {"wide_screen_mode": true},
         "header": {
@@ -274,7 +288,7 @@ pub(crate) fn build_approval_card(prompt: &ApprovalPrompt, channel_id: &str) -> 
                 "tag": "div",
                 "text": {
                     "tag": "lark_md",
-                    "content": format!("**能力**：{}\n**内容**：\n{}", prompt.capability, truncate(&prompt.summary, 1500))
+                    "content": content
                 }
             },
             {

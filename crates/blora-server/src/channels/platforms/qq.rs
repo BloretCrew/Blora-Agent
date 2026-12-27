@@ -1212,6 +1212,27 @@ impl ChannelAdapter for QqAdapter {
         })
     }
 
+    fn send_group_notice<'a>(
+        &'a self,
+        group_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        // Group authorization notices are sent by the admin side (TUI/Web/CLI) and may arrive
+        // before any inbound message from that group, so always route to the group endpoint.
+        let group_id = group_id.to_owned();
+        let text = text.to_owned();
+        let shared = Arc::clone(&self.shared);
+        let api = self.api.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let path = format!("/v2/groups/{}/messages", url_segment(&group_id));
+                post_message_owned(&api, &shared, QqChatKind::Group, &path, &text, None)
+            })
+            .await
+            .map_err(|e| AdapterError::retryable(format!("QQ 群通知任务异常: {e}")))?
+        })
+    }
+
     fn fetch_user_name<'a>(
         &'a self,
         _chat_id: &'a str,

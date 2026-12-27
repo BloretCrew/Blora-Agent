@@ -163,6 +163,8 @@ pub struct ApprovalPrompt {
     pub approval_id: String,
     pub capability: String,
     pub summary: String,
+    /// Optional extra hint appended to the prompt (e.g. group-chat approval restrictions).
+    pub note: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -185,10 +187,7 @@ pub trait ChannelAdapter: Send + Sync {
         false
     }
 
-    fn run<'a>(
-        &'a self,
-        ctx: AdapterRunContext,
-    ) -> BoxFuture<'a, Result<(), AdapterError>>;
+    fn run<'a>(&'a self, ctx: AdapterRunContext) -> BoxFuture<'a, Result<(), AdapterError>>;
 
     fn send_text<'a>(
         &'a self,
@@ -230,15 +229,41 @@ pub trait ChannelAdapter: Send + Sync {
         prompt: &'a ApprovalPrompt,
     ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
         Box::pin(async move {
-            let text = format!(
+            let mut text = format!(
                 "🔐 工具调用审批（{id_short}）\n能力：{cap}\n内容：{summary}\n\n回复 /approve 批准，或 /deny 拒绝（多个待审批时可用 /approve {id_full}）。",
                 id_short = short_id(&prompt.approval_id),
                 id_full = prompt.approval_id,
                 cap = prompt.capability,
                 summary = truncate(&prompt.summary, 600),
             );
+            if let Some(note) = prompt
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                text.push_str("\n\n");
+                text.push_str(note);
+            }
             self.send_text(target, &text, None).await
         })
+    }
+
+    /// Best-effort platform notice sent to a group chat (e.g. authorization approved / scope
+    /// changed / revoked). Platforms that can route a group id without prior inbound state should
+    /// override this (e.g. QQ always targets the group messages endpoint).
+    fn send_group_notice<'a>(
+        &'a self,
+        group_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        let target = ChatTarget {
+            chat_id: group_id.to_owned(),
+            thread_id: None,
+            reply_anchor_message_id: None,
+        };
+        let text = text.to_owned();
+        Box::pin(async move { self.send_text(&target, &text, None).await })
     }
 
     /// Stop long-lived resources / unregister webhooks before shutdown.
@@ -311,5 +336,60 @@ mod tests {
         let parts = chunk_text(&s, 50);
         assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|p| p.chars().count() <= 50));
+    }
+
+    struct RecordingAdapter {
+        sent: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl ChannelAdapter for RecordingAdapter {
+        fn run<'a>(&'a self, _ctx: AdapterRunContext) -> BoxFuture<'a, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_text<'a>(
+            &'a self,
+            target: &'a ChatTarget,
+            text: &'a str,
+            _reply_to: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((target.chat_id.clone(), text.to_owned()));
+            Box::pin(async { Ok(SendReceipt::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_approval_prompt_appends_group_note_and_group_notice_routes_to_chat() {
+        let adapter = RecordingAdapter {
+            sent: std::sync::Mutex::new(Vec::new()),
+        };
+        let target = ChatTarget {
+            chat_id: "G1".into(),
+            thread_id: None,
+            reply_anchor_message_id: None,
+        };
+        let prompt = ApprovalPrompt {
+            approval_id: "approval_123456789".into(),
+            capability: "shell".into(),
+            summary: "rm -rf /tmp/x".into(),
+            note: Some("群聊提示：仅私聊已授权成员可审批。".into()),
+        };
+        adapter
+            .send_approval_prompt(&target, &prompt)
+            .await
+            .unwrap();
+        adapter
+            .send_group_notice("G1", "✅ 本群已获管理员授权")
+            .await
+            .unwrap();
+        let sent = adapter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].1.contains("/approve 批准"));
+        assert!(sent[0].1.contains("群聊提示：仅私聊已授权成员可审批。"));
+        assert_eq!(sent[1].0, "G1");
+        assert!(sent[1].1.contains("本群已获管理员授权"));
     }
 }

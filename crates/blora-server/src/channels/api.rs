@@ -453,15 +453,34 @@ async fn upsert_group(
         None,
         now_ms,
     ) {
-        Ok(view) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(view).unwrap_or(Value::Null)),
-        )
-            .into_response(),
+        Ok(view) => {
+            mgr.notify_group(
+                cid,
+                gid,
+                &format!(
+                    "✅ 本群已获管理员授权，现在可以 @ 我对话了。\n成员范围：{}",
+                    group_scope_text(&view.member_scope)
+                ),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(view).unwrap_or(Value::Null)),
+            )
+                .into_response()
+        }
         Err(err) => err_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("保存群授权失败: {err}"),
         ),
+    }
+}
+
+fn group_scope_text(member_scope: &str) -> &'static str {
+    if member_scope == GROUP_SCOPE_ALL {
+        "所有人可用（工具审批仍仅限私聊已授权成员）"
+    } else {
+        "仅私聊已授权成员可用"
     }
 }
 
@@ -487,11 +506,22 @@ async fn set_group_scope(
         .groups
         .set_member_scope(&body.channel_id, &body.group_id, &body.member_scope)
     {
-        Ok(Some(view)) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(view).unwrap_or(Value::Null)),
-        )
-            .into_response(),
+        Ok(Some(view)) => {
+            mgr.notify_group(
+                &body.channel_id,
+                &body.group_id,
+                &format!(
+                    "🔄 管理员已将本群成员范围切换为：{}",
+                    group_scope_text(&view.member_scope)
+                ),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(view).unwrap_or(Value::Null)),
+            )
+                .into_response()
+        }
         Ok(None) => err_json(StatusCode::NOT_FOUND, "该群尚未批准，请先批准群授权"),
         Err(err) => err_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -512,7 +542,17 @@ async fn revoke_group_auth(
     Json(body): Json<GroupRevokeBody>,
 ) -> axum::response::Response {
     match mgr.groups.revoke_group(&body.channel_id, &body.group_id) {
-        Ok(removed) => (StatusCode::OK, Json(json!({"revoked": removed}))).into_response(),
+        Ok(removed) => {
+            if removed {
+                mgr.notify_group(
+                    &body.channel_id,
+                    &body.group_id,
+                    "🔒 管理员已撤销本群授权，本群暂时无法使用 Blora Agent。",
+                )
+                .await;
+            }
+            (StatusCode::OK, Json(json!({"revoked": removed}))).into_response()
+        }
         Err(err) => err_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("撤销群授权失败: {err}"),

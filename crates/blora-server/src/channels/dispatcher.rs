@@ -8,7 +8,7 @@ use super::adapter::{
     ApprovalPrompt, ChannelAdapter, ChannelEvent, ChatTarget, ChatType, InboundMessage, chunk_text,
     short_id, truncate,
 };
-use super::authz::{AuthzDecision, is_dm_authorized};
+use super::authz::{AuthzDecision, is_dm_authorized, is_explicitly_authorized};
 use super::manager::ChannelManager;
 use super::platforms::bluebubbles::format_bubbles;
 use blora_runtime::{PermissionMode, RunOptions};
@@ -30,13 +30,21 @@ struct PendingDebounce {
 
 struct QueuedPrompt {
     prompt: String,
-    target: ChatTarget,
+    /// Original inbound message (kept so the speaker-scoped IM context can be refreshed and
+    /// permissions can be checked against the queued speaker when the prompt starts).
+    msg: InboundMessage,
 }
 
 struct ActiveRun {
     session_id: SessionId,
     channel_id: String,
     target: ChatTarget,
+    /// Member who started this run (used to restrict /stop and ask_user answers in shared
+    /// group thread sessions).
+    initiator_user_id: String,
+    /// Whether the initiator is privileged (explicitly authorized in groups; DM-authorized in DMs).
+    initiator_authorized: bool,
+    is_group: bool,
     run_id: Option<String>,
     cursor: u64,
     projection: SessionProjection,
@@ -280,7 +288,7 @@ async fn handle_message(
             channel_id = %msg.channel_id,
             chat_id = %msg.chat_id,
             user_id = %msg.user_id,
-            dm_authorized = is_dm_authorized(&cfg, &mgr.pairing, &msg.user_id),
+            dm_authorized = is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id),
             "处理群内 /group 查询"
         );
         let text = super::authz::group_status_text(&cfg, &mgr.pairing, &mgr.groups, &msg);
@@ -340,11 +348,31 @@ async fn handle_message(
     }
 
     // 4. Pending input request (ask_user): plain user reply answers it.
-    if let Some(active) = pipeline.active.get_mut(&session_key)
-        && let Some(req_id) = active.input_request_id.take()
-    {
-        let answer = resolve_option_answer(&trimmed, &active.input_options);
-        let sid = active.session_id.clone();
+    let pending_input = pipeline.active.get(&session_key).and_then(|active| {
+        active.input_request_id.clone().map(|req_id| {
+            (
+                req_id,
+                active.session_id.clone(),
+                active.input_options.clone(),
+                active.initiator_user_id.clone(),
+            )
+        })
+    });
+    if let Some((req_id, sid, options, initiator)) = pending_input {
+        if initiator != msg.user_id && !is_privileged(&cfg, mgr, &msg) {
+            send_plain(
+                mgr,
+                &msg.channel_id,
+                &msg.target(),
+                "🔒 该提问由其他成员发起，仅发起人或私聊已授权成员可以回答。",
+            )
+            .await;
+            return;
+        }
+        if let Some(active) = pipeline.active.get_mut(&session_key) {
+            active.input_request_id = None;
+        }
+        let answer = resolve_option_answer(&trimmed, &options);
         let req_for_call = req_id.clone();
         let res = tokio::task::spawn_blocking({
             let runtime = app_state.runtime.clone();
@@ -352,7 +380,9 @@ async fn handle_message(
         })
         .await;
         if matches!(res, Ok(Ok(()))) {
-            active.seen_inputs.insert(req_id);
+            if let Some(active) = pipeline.active.get_mut(&session_key) {
+                active.seen_inputs.insert(req_id);
+            }
             send_plain(
                 mgr,
                 &msg.channel_id,
@@ -390,7 +420,7 @@ async fn handle_message(
                 "这是IM群聊消息。name是发言者昵称，id是其openid；回复中如需主动@某人，在文本里写<@其openid>即可。"
                     .to_owned(),
             ),
-            dm_authorized: is_dm_authorized(&cfg, &mgr.pairing, &msg.user_id),
+            dm_authorized: is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id),
             is_owner: false,
         };
         blora_types::im_sender::encode_prompt(&meta, &trimmed)
@@ -560,16 +590,39 @@ async fn handle_tool_approval(
     }
 }
 
-fn help_text() -> &'static str {
-    "支持的命令：\n\
-     /new（或 /reset）开启新会话上下文\n\
-     /stop 中断当前正在执行的任务并清空排队消息\n\
-     /approve [ID] 批准待执行的工具调用（多个时带前几位 ID）\n\
-     /deny [ID] 拒绝待执行的工具调用\n\
-     /status 查看当前会话与运行状态\n\
-     /group 查看本群授权状态（群聊内可用）\n\
-     /help 显示本帮助\n\n\
-     普通文本消息会直接交给 Blora Agent（Agent 模式）执行；任务运行中发送的普通消息会自动排队依次执行。"
+/// Privileged actions inside a chat: in groups only explicitly authorized users (`allowedUsers`
+/// or pairing approval) count, so `allowAllUsers` cannot hand group strangers tool approvals or
+/// `/new` rights. In private chats every DM-authorized user is privileged.
+fn is_privileged(cfg: &ChannelConfig, mgr: &ChannelManager, msg: &InboundMessage) -> bool {
+    if msg.chat_type == ChatType::Group {
+        is_explicitly_authorized(cfg, &mgr.pairing, &msg.user_id)
+    } else {
+        is_dm_authorized(cfg, &mgr.pairing, &msg.user_id)
+    }
+}
+
+fn help_text(group: bool) -> &'static str {
+    if group {
+        "群聊内支持的命令：\n\
+         /group 查看本群授权状态\n\
+         /status 查看当前会话与运行状态\n\
+         /stop 停止你正在运行的任务并清空你的排队消息\n\
+         /approve [ID] 批准待执行的工具调用（仅私聊已授权成员）\n\
+         /deny [ID] 拒绝待执行的工具调用（仅私聊已授权成员）\n\
+         /new（或 /reset）开启新会话上下文（仅私聊已授权成员）\n\
+         /help 显示本帮助\n\n\
+         普通文本消息会直接交给 Blora Agent（Agent 模式）执行；任务运行中发送的普通消息会自动排队依次执行。"
+    } else {
+        "支持的命令：\n\
+         /new（或 /reset）开启新会话上下文\n\
+         /stop 中断当前正在执行的任务并清空排队消息\n\
+         /approve [ID] 批准待执行的工具调用（多个时带前几位 ID）\n\
+         /deny [ID] 拒绝待执行的工具调用\n\
+         /status 查看当前会话与运行状态\n\
+         /help 显示本帮助\n\n\
+         群聊内另有 /group 可查看本群授权状态。\n\
+         普通文本消息会直接交给 Blora Agent（Agent 模式）执行；任务运行中发送的普通消息会自动排队依次执行。"
+    }
 }
 
 async fn handle_command(
@@ -584,11 +637,21 @@ async fn handle_command(
 ) {
     match cmd {
         "group" => {
-            let text = super::authz::group_status_text(cfg, &mgr.pairing, &mgr.groups, msg);
-            send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
+            if msg.chat_type == ChatType::Group {
+                let text = super::authz::group_status_text(cfg, &mgr.pairing, &mgr.groups, msg);
+                send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
+            } else {
+                send_plain(
+                    mgr,
+                    &msg.channel_id,
+                    &msg.target(),
+                    "请在群聊内 @ 我并发送 /group 查看本群授权状态；私聊无需群授权。",
+                )
+                .await;
+            }
         }
         "approve" | "deny" => {
-            if !is_dm_authorized(cfg, &mgr.pairing, &msg.user_id) {
+            if !is_privileged(cfg, mgr, msg) {
                 send_plain(
                     mgr,
                     &msg.channel_id,
@@ -601,7 +664,7 @@ async fn handle_command(
             handle_tool_approval(app_state, mgr, session_key, msg, cmd, args).await;
         }
         "new" | "reset" => {
-            if !is_dm_authorized(cfg, &mgr.pairing, &msg.user_id) {
+            if !is_privileged(cfg, mgr, msg) {
                 send_plain(
                     mgr,
                     &msg.channel_id,
@@ -632,19 +695,48 @@ async fn handle_command(
             .await;
         }
         "stop" => {
+            let privileged = is_privileged(cfg, mgr, msg);
             let mut stopped = false;
             if let Some(active) = pipeline.active.get(session_key) {
-                stopped = cancel_session_token(app_state, &active.session_id);
+                if active.initiator_user_id == msg.user_id || privileged {
+                    stopped = cancel_session_token(app_state, &active.session_id);
+                } else {
+                    send_plain(
+                        mgr,
+                        &msg.channel_id,
+                        &msg.target(),
+                        "🔒 当前任务由其他成员发起，仅发起人或私聊已授权成员可以停止。",
+                    )
+                    .await;
+                    return;
+                }
             } else if let Some(sid) = session_id_for(mgr, session_key) {
                 stopped = cancel_session_token(app_state, &sid);
             }
-            let dropped = pipeline
-                .chat_queues
-                .remove(session_key)
-                .map(|q| q.len())
-                .unwrap_or(0);
+            // Privileged users clear the whole queue; other members only clear their own prompts.
+            let (dropped, remaining) = if let Some(q) = pipeline.chat_queues.get_mut(session_key) {
+                if privileged {
+                    let n = q.len();
+                    q.clear();
+                    (n, 0)
+                } else {
+                    let before = q.len();
+                    q.retain(|p| p.msg.user_id != msg.user_id);
+                    (before - q.len(), q.len())
+                }
+            } else {
+                (0, 0)
+            };
             let text = if stopped || dropped > 0 {
-                format!("🛑 已发送停止指令，并清空了 {dropped} 条排队消息。")
+                let mut t = format!("🛑 已发送停止指令，并清空了 {dropped} 条排队消息。");
+                if remaining > 0 {
+                    t.push_str(&format!(
+                        "（另有 {remaining} 条其他成员的排队消息未受影响）"
+                    ));
+                }
+                t
+            } else if remaining > 0 {
+                "当前没有你正在运行的任务（其他成员的排队消息未受影响）。".to_owned()
             } else {
                 "当前没有正在运行的任务。".to_owned()
             };
@@ -702,7 +794,13 @@ async fn handle_command(
             send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
         }
         "help" | "h" => {
-            send_plain(mgr, &msg.channel_id, &msg.target(), help_text()).await;
+            send_plain(
+                mgr,
+                &msg.channel_id,
+                &msg.target(),
+                help_text(msg.chat_type == ChatType::Group),
+            )
+            .await;
         }
         _ => {
             send_plain(
@@ -807,7 +905,7 @@ async fn ensure_session(
 ) -> Result<SessionId, String> {
     let title = channel_session_title(cfg, msg);
     let memory_scope = format!("im:{}:{}", msg.channel_id, msg.user_id);
-    let dm_authorized = is_dm_authorized(cfg, &mgr.pairing, &msg.user_id);
+    let dm_authorized = is_explicitly_authorized(cfg, &mgr.pairing, &msg.user_id);
     let im_ctx_json = serde_json::json!({
         "platform": msg.platform,
         "chat_type": if msg.chat_type == ChatType::Group { "group" } else { "dm" },
@@ -907,10 +1005,7 @@ async fn dispatch_prompt(
             .await;
             return;
         }
-        q.push_back(QueuedPrompt {
-            prompt,
-            target: msg.target(),
-        });
+        q.push_back(QueuedPrompt { prompt, msg });
         return;
     }
 
@@ -927,7 +1022,7 @@ async fn dispatch_prompt(
                 &sid,
                 &session_key,
                 prompt.clone(),
-                msg.target(),
+                &msg,
             )
             .await
             {
@@ -938,7 +1033,7 @@ async fn dispatch_prompt(
                         .or_default()
                         .push_back(QueuedPrompt {
                             prompt: prompt.clone(),
-                            target: msg.target(),
+                            msg: msg.clone(),
                         });
                     send_plain(
                         mgr,
@@ -972,8 +1067,12 @@ async fn start_run_for_session(
     session_id: &SessionId,
     session_key: &str,
     prompt: String,
-    target: ChatTarget,
+    msg: &InboundMessage,
 ) -> Result<(), String> {
+    let target = msg.target();
+    let is_group = msg.chat_type == ChatType::Group;
+    let initiator_user_id = msg.user_id.clone();
+    let initiator_authorized = is_privileged(cfg, mgr, msg);
     let runtime = app_state.runtime.clone();
     let sid = session_id.clone();
     let (start_seq, session_perm) = tokio::task::spawn_blocking(move || {
@@ -1031,6 +1130,9 @@ async fn start_run_for_session(
             session_id: session_id.clone(),
             channel_id: cfg.id.clone(),
             target,
+            initiator_user_id,
+            initiator_authorized,
+            is_group,
             run_id: accepted.1.0.run_id,
             cursor: start_seq,
             projection: initial_projection,
@@ -1049,7 +1151,6 @@ async fn start_run_for_session(
             started_at: Instant::now(),
         },
     );
-    let _ = mgr;
     Ok(())
 }
 
@@ -1175,10 +1276,22 @@ async fn tick_active(
                 }
                 let id_str = rec.id.to_string();
                 if active.notified_approvals.insert(id_str.clone()) {
+                    let note = if active.is_group {
+                        Some(if active.initiator_authorized {
+                            "群聊提示：工具审批仅限私聊已授权成员，请已授权成员回复 /approve 或 /deny。"
+                                .to_owned()
+                        } else {
+                            "群聊提示：发起人尚未完成私聊授权，需由群内私聊已授权成员回复 /approve 或 /deny；或请发起人先私聊机器人完成配对审批。"
+                                .to_owned()
+                        })
+                    } else {
+                        None
+                    };
                     let prompt = ApprovalPrompt {
                         approval_id: id_str,
                         capability: rec.capability.clone(),
                         summary: rec.summary.clone(),
+                        note,
                     };
                     let _ = adapter.send_approval_prompt(&active.target, &prompt).await;
                 }
@@ -1197,6 +1310,9 @@ async fn tick_active(
                     for (idx, opt) in pending.options.iter().enumerate() {
                         text.push_str(&format!("\n{}. {}", idx + 1, opt));
                     }
+                }
+                if active.is_group {
+                    text.push_str("\n\n（仅发起人或私聊已授权成员可回答）");
                 }
                 send_plain(mgr, &channel_id, &active.target, &text).await;
             }
@@ -1330,27 +1446,38 @@ async fn tick_active(
         if let Some(next) = next {
             let channel_id = channel_key_id(&key);
             let cfg = mgr.channel_config(&channel_id).await;
-            let sid = session_id_for(mgr, &key);
-            if let (Some(cfg), Some(sid)) = (cfg, sid) {
-                if let Err(err) = start_run_for_session(
-                    app_state,
-                    mgr,
-                    pipeline,
-                    &cfg,
-                    &sid,
-                    &key,
-                    next.prompt.clone(),
-                    next.target.clone(),
-                )
-                .await
-                {
-                    tracing::warn!(error = %err, "failed to pump queued prompt");
-                    if pipeline.active.contains_key(&key) {
-                        pipeline
-                            .chat_queues
-                            .entry(key)
-                            .or_default()
-                            .push_front(next);
+            if let Some(cfg) = cfg {
+                // Refresh the speaker-scoped IM context (identity + memory namespace) so a queued
+                // prompt from another member in a shared thread session does not inherit the
+                // previous speaker's context.
+                let sid = match ensure_session(app_state, mgr, &cfg, &key, &next.msg).await {
+                    Ok(sid) => Some(sid),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to refresh session for queued prompt");
+                        session_id_for(mgr, &key)
+                    }
+                };
+                if let Some(sid) = sid {
+                    if let Err(err) = start_run_for_session(
+                        app_state,
+                        mgr,
+                        pipeline,
+                        &cfg,
+                        &sid,
+                        &key,
+                        next.prompt.clone(),
+                        &next.msg,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %err, "failed to pump queued prompt");
+                        if !pipeline.active.contains_key(&key) {
+                            pipeline
+                                .chat_queues
+                                .entry(key)
+                                .or_default()
+                                .push_front(next);
+                        }
                     }
                 }
             }
@@ -1389,5 +1516,21 @@ mod tests {
         let opts = vec!["A".to_owned(), "B".to_owned()];
         assert_eq!(resolve_option_answer("2", &opts), "B");
         assert_eq!(resolve_option_answer("其他", &opts), "其他");
+    }
+
+    #[test]
+    fn help_text_tailors_group_commands_and_restrictions() {
+        let group_help = help_text(true);
+        assert!(group_help.contains("群聊内支持的命令"));
+        assert!(group_help.contains("/group 查看本群授权状态"));
+        assert!(group_help.contains("/approve [ID]"));
+        assert!(group_help.contains("仅私聊已授权成员"));
+        assert!(!group_help.contains("群聊内另有 /group"));
+
+        let dm_help = help_text(false);
+        assert!(dm_help.contains("支持的命令"));
+        assert!(dm_help.contains("/new（或 /reset）"));
+        assert!(dm_help.contains("群聊内另有 /group"));
+        assert!(!dm_help.contains("/group 查看本群授权状态"));
     }
 }

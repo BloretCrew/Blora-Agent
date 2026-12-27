@@ -703,10 +703,13 @@
       const reqLabel = item.requesterId
         ? escapeHtml(item.requesterName || item.requesterId)
         : '管理员手动添加';
+      const timeLine = isPending
+        ? '申请于 ' + escapeHtml(formatTime(item.createdAtMs))
+        : ('批准于 ' + escapeHtml(formatTime(item.approvedAtMs || item.createdAtMs)));
       return '<div class="ba-settings-pair-row" data-group-row="' + escapeHtml(item.channelId + '|' + item.groupId) + '">'
         + '<div><strong>群 <code>' + escapeHtml(item.groupId) + '</code></strong> '
         + '<span class="ba-settings-badge" data-tone="' + (isPending ? 'busy' : 'ok') + '">' + (isPending ? '待批准' : scopeLabel) + '</span>'
-        + '<div class="ba-settings-muted">渠道 <code>' + escapeHtml(item.channelId) + '</code> · 申请人：' + reqLabel + ' · ' + escapeHtml(formatTime(item.createdAtMs)) + '</div>'
+        + '<div class="ba-settings-muted">渠道 <code>' + escapeHtml(item.channelId) + '</code> · 申请人：' + reqLabel + ' · ' + timeLine + '</div>'
         + '<div class="ba-settings-muted">工具审批（/approve、/deny）始终仅限私聊已授权用户执行。</div></div>'
         + '<div class="ba-settings-actions">'
         + (isPending

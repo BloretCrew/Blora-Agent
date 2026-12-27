@@ -299,6 +299,21 @@ impl ChannelManager {
             .map(|r| r.adapter.clone())
     }
 
+    /// Best-effort notice to a group chat (e.g. authorization approved / scope changed / revoked).
+    pub async fn notify_group(&self, channel_id: &str, group_id: &str, text: &str) {
+        let Some(adapter) = self.get_adapter(channel_id).await else {
+            return;
+        };
+        if let Err(err) = adapter.send_group_notice(group_id, text).await {
+            tracing::info!(
+                channel = %channel_id,
+                group = %group_id,
+                error = %err.message,
+                "群聊通知未送达（渠道未连接或平台拒绝主动消息）"
+            );
+        }
+    }
+
     /// Evaluate inbound message access (DM pairing + group store authorization with 10-min notice throttle).
     pub fn authorize_message(
         &self,

@@ -2163,6 +2163,164 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         "non-DM-authorized member must be blocked from /new in group"
     );
 
+    // 4h. 群内 /help 展示群聊命令与权限说明（仅私聊已授权成员可审批/重置）
+    ws_mock.push_dispatch(17, "GROUP_AT_MESSAGE_CREATE", json!({
+        "id": "GRP_HELP_1", "group_openid": "G_TEAM_1", "content": " /help ",
+        "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
+    }));
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b.get("msg_id").and_then(Value::as_str) == Some("GRP_HELP_1")
+                        && b["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("群聊内支持的命令")
+                })
+        })
+        .await,
+        "group /help should return group-tailored help: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+
+    // 4i. 私聊里发送 /group 给出指引（不再把私聊 chat_id 当群查询）
+    ws_mock.push_dispatch(
+        18,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "DM_GROUP_QUERY_1", "content": "/group", "message_type": 0,
+            "author": {"user_openid": "U_STRANGER", "username": "路人"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .user_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b.get("msg_id").and_then(Value::as_str) == Some("DM_GROUP_QUERY_1")
+                        && b["content"].as_str().unwrap_or("").contains("请在群聊内")
+                })
+        })
+        .await,
+        "DM /group should return guidance: {:?}",
+        http_state.user_sends.lock().unwrap()
+    );
+
+    // 4j. 群授权变更通过管理 API 生效时，自动向群聊推送简短通知
+    let api_app = Router::new()
+        .merge(super::api::management_routes::<()>())
+        .layer(axum::Extension(mgr.clone()));
+    let scope_resp = api_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups/scope")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"channelId": "qq-main", "groupId": "G_TEAM_1", "memberScope": "authorized"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scope_resp.status(), StatusCode::OK);
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| {
+                    g == "G_TEAM_1"
+                        && b["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("切换为：仅私聊已授权成员可用")
+                })
+        })
+        .await,
+        "scope change notice not sent to group: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    let revoke_resp = api_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups/revoke")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"channelId": "qq-main", "groupId": "G_TEAM_1"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    assert!(!mgr.groups.is_group_approved("qq-main", "G_TEAM_1"));
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| {
+                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("撤销本群授权")
+                })
+        })
+        .await,
+        "revoke notice not sent to group: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    let approve_resp = api_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"channelId": "qq-main", "groupId": "G_TEAM_1", "memberScope": "all"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    assert_eq!(
+        mgr.groups.approved_scope("qq-main", "G_TEAM_1").as_deref(),
+        Some("all")
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| {
+                    let c = b["content"].as_str().unwrap_or("");
+                    g == "G_TEAM_1" && c.contains("已获管理员授权") && c.contains("所有人可用")
+                })
+        })
+        .await,
+        "approve notice not sent to group: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+
     tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
         .await
         .expect("mgr.stop_all timed out");
