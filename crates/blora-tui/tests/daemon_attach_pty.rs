@@ -1,4 +1,3 @@
-
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
@@ -1508,14 +1507,30 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
 }
 
 fn agent_403_pty() {
+    let (heartbeat_stop, heartbeat_rx) = mpsc::channel::<()>();
+    let heartbeat = std::thread::spawn(move || {
+        while heartbeat_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            eprintln!("[agent_403] heartbeat");
+        }
+    });
+    struct HeartbeatGuard(std::sync::mpsc::Sender<()>);
+    impl Drop for HeartbeatGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let _heartbeat_guard = HeartbeatGuard(heartbeat_stop);
+    eprintln!("[agent_403] begin");
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
+    eprintln!("[agent_403] tempdir ready");
     Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap())
         .set_tui_reduce_motion(true)
         .unwrap();
+    eprintln!("[agent_403] sqlite reduce_motion set");
     std::fs::create_dir(&workspace).unwrap();
     let hooks = root.path().join("hooks");
     std::fs::create_dir(&hooks).unwrap();
@@ -1533,7 +1548,9 @@ fn agent_403_pty() {
         .and_then(std::path::Path::parent)
         .unwrap()
         .join("blora");
+    eprintln!("[agent_403] hooks written, starting scripted model server");
     let server = ScriptedModelServer::start();
+    eprintln!("[agent_403] scripted model server started");
     let mut daemon_command = Command::new(&binary);
     server.configure(&mut daemon_command);
     let daemon = daemon_command
@@ -1548,6 +1565,7 @@ fn agent_403_pty() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    eprintln!("[agent_403] daemon process spawned");
     let mut daemon = DaemonChild(daemon);
     let stderr = daemon.0.stderr.take().unwrap();
     let stderr_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
