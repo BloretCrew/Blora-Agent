@@ -613,9 +613,12 @@
         const dt = Math.min(64, now - lastNow);
         lastNow = now;
         phase += dt / BA_LOADER_INTERVAL;
-        while (phase >= 1) {
-          phase -= 1;
-          idx = (idx + 1) % BA_LOADER_SHAPES.length;
+        if (phase >= 1) {
+          // Advance modulo the shape count and touch the DOM once per frame even
+          // when a backgrounded tab wakes up and several intervals elapsed.
+          const steps = Math.floor(phase);
+          phase -= steps;
+          idx = (idx + steps) % BA_LOADER_SHAPES.length;
           icon.innerHTML = BA_LOADER_SHAPES[idx];
         }
         const local = phase * BA_LOADER_INTERVAL;
@@ -5974,11 +5977,13 @@
         maxHeight: '288px',
         overflowY: 'auto',
         padding: '6px',
-        borderRadius: '12px',
-        border: '1px solid var(--blora-color-border, rgba(127,127,127,.25))',
-        background: 'var(--blora-color-bg-elevated, var(--popover, var(--blora-color-surface, #fff)))',
-        color: 'var(--blora-color-text, var(--foreground, #1c1c1e))',
-        boxShadow: '0 12px 32px rgba(0, 0, 0, 0.18)',
+        borderRadius: '20px',
+        border: '0',
+        background: 'var(--g-tint-menu, var(--blora-color-bg-elevated, var(--popover, var(--blora-color-surface, #fff))))',
+        color: 'var(--text, var(--blora-color-text, var(--foreground, #1c1c1e)))',
+        boxShadow: 'var(--g-depth, inset 0 1px 0 rgba(255,255,255,.16)), var(--shadow-float, 0 18px 44px -14px rgba(0, 0, 0, 0.3))',
+        backdropFilter: 'var(--g-fallback-menu, blur(20px))',
+        webkitBackdropFilter: 'var(--g-fallback-menu, blur(20px))',
       });
       menu.addEventListener('mousedown', event => event.preventDefault());
       menu.addEventListener('click', (event) => {
@@ -6035,8 +6040,8 @@
       const active = this._slashIndex || 0;
       menu.innerHTML = matches.map((spec, index) => {
         const selected = index === active;
-        return `<div role="option" data-slash-index="${index}" aria-selected="${selected}" style="padding:7px 10px;border-radius:8px;cursor:pointer;display:flex;align-items:baseline;justify-content:space-between;gap:12px;${selected ? 'background:color-mix(in srgb, var(--blora-color-primary, #5b5bd6) 15%, transparent);' : ''}">
-          <span style="white-space:nowrap"><strong style="font-family:ui-monospace,SFMono-Regular,monospace">/${escape(spec.name)}</strong>${spec.args ? ` <small style="opacity:.55">${escape(spec.args)}</small>` : ''}</span>
+        return `<div role="option" data-slash-index="${index}" aria-selected="${selected}" style="padding:8px 12px;border-radius:14px;cursor:pointer;display:flex;align-items:baseline;justify-content:space-between;gap:12px;${selected ? 'background:var(--accent);color:var(--on-accent,#fff);' : ''}">
+          <span style="white-space:nowrap"><strong style="font-family:ui-monospace,SFMono-Regular,monospace;color:inherit">/${escape(spec.name)}</strong>${spec.args ? ` <small style="opacity:.65;color:inherit">${escape(spec.args)}</small>` : ''}</span>
           <span style="font-size:12px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escape(t(spec.desc))}</span>
         </div>`;
       }).join('');

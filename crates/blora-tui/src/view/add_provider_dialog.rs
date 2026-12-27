@@ -1,6 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+/// Case-insensitive ASCII substring match without allocating lowercase strings
+/// per catalog entry on every keystroke or animation frame.
+fn catalog_matches(entry: &blora_catalog::CatalogEntry, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let needle = query_lower.as_bytes();
+    let contains = |haystack: &str| {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    };
+    contains(&entry.id) || contains(&entry.name) || entry.api.as_deref().is_some_and(contains)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrewAuthMode {
     Choose,
@@ -77,19 +93,7 @@ impl AddProviderDialog {
         let query = self.filter.trim().to_ascii_lowercase();
         self.catalog
             .iter()
-            .filter(|entry| {
-                if query.is_empty() {
-                    return true;
-                }
-                entry.id.to_ascii_lowercase().contains(&query)
-                    || entry.name.to_ascii_lowercase().contains(&query)
-                    || entry
-                        .api
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains(&query)
-            })
+            .filter(|entry| catalog_matches(entry, &query))
             .collect()
     }
 
@@ -98,15 +102,22 @@ impl AddProviderDialog {
         if self.is_custom() {
             None
         } else {
-            self.filtered_catalog()
-                .into_iter()
+            let query = self.filter.trim().to_ascii_lowercase();
+            self.catalog
+                .iter()
+                .filter(|entry| catalog_matches(entry, &query))
                 .nth(self.selected.saturating_sub(1))
         }
     }
 
     #[must_use]
     pub fn catalog_len(&self) -> usize {
-        self.filtered_catalog().len().saturating_add(1)
+        let query = self.filter.trim().to_ascii_lowercase();
+        self.catalog
+            .iter()
+            .filter(|entry| catalog_matches(entry, &query))
+            .count()
+            .saturating_add(1)
     }
 
     pub fn clamp_catalog_selected(&mut self) {

@@ -111,108 +111,47 @@ pub fn render_session_picker(
     };
     let needle = picker.query.trim().to_ascii_lowercase();
     let now = chrono::Utc::now();
-    let mut lines: Vec<(Option<usize>, Line<'static>)> = vec![(
-        None,
-        Line::styled(
-            ellipsize(&i18n::tr("session.matches", "会话"), width),
-            theme.mute(),
-        ),
-    )];
+    // Index sessions once instead of scanning the slice for every row.
+    let sessions_by_id: std::collections::HashMap<&str, &SessionSummary> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+    enum RowPart {
+        MatchesHeader,
+        StatusHeader,
+        Title(usize),
+        Preview(usize),
+        EmptyList,
+    }
+    // Pass 1 builds only cheap row indices so offscreen rows never allocate
+    // formatted strings or spans.
+    let mut entries: Vec<(Option<usize>, RowPart)> = vec![(None, RowPart::MatchesHeader)];
     let mut content_started = false;
     for (index, row) in picker.rows.iter().enumerate() {
         if row.content.is_some() && !content_started {
-            lines.push((
-                None,
-                Line::styled(
-                    ellipsize(&status, width),
-                    if picker.error.is_some() {
-                        theme.fg(theme.rust)
-                    } else {
-                        theme.mute()
-                    },
-                ),
-            ));
+            entries.push((None, RowPart::StatusHeader));
             content_started = true;
         }
-        let Some(session) = sessions.iter().find(|session| session.id == row.id) else {
+        if !sessions_by_id.contains_key(row.id.as_str()) {
             continue;
-        };
-        let preview_fallback = picker
-            .previews
-            .get(session.id.as_str())
-            .and_then(|(_, text)| crate::view::sidebar::fallback_title_from_text(text));
-        let title = session
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| !title.is_empty() && *title != "tui")
-            .map(str::to_owned)
-            .or(preview_fallback)
-            .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
-        let selected = index == picker.selected;
-        let project = Path::new(&session.workspace_path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| i18n::tr("session.project.none", "无项目"));
-        let metadata = format!(
-            "{project} · {}",
-            session_relative_time(session.updated_at, now)
-        );
-        let metadata = ellipsize(&metadata, width.saturating_sub(2) / 2);
-        let title_width = width.saturating_sub(2 + metadata.width() + 2);
-        let title = ellipsize(&sanitize_title(&title), title_width);
-        let gap = width.saturating_sub(2 + title.width() + metadata.width());
-        let mut spans = vec![Span::styled(
-            if selected { "❯ " } else { "  " },
-            theme.fg(theme.rose),
-        )];
-        spans.extend(highlight_spans(&title, Some(&needle), theme));
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(metadata, theme.mute()));
-        lines.push((Some(index), Line::from(spans)));
-        let preview = row
-            .content
-            .as_deref()
-            .or_else(|| {
-                picker
-                    .previews
-                    .get(row.id.as_str())
-                    .filter(|(sequence, _)| *sequence == session.last_sequence)
-                    .map(|(_, text)| text.as_str())
-            })
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| i18n::tr("session.preview.empty", "暂无消息预览"));
-        let preview = ellipsize(&sanitize_title(&preview), width.saturating_sub(2));
-        let mut spans = vec![Span::raw("  ")];
-        if row.content.is_some() {
-            spans.extend(highlight_spans(&preview, Some(&needle), theme));
-        } else {
-            spans.push(Span::styled(preview, theme.mute()));
         }
-        lines.push((Some(index), Line::from(spans)));
+        entries.push((Some(index), RowPart::Title(index)));
+        entries.push((Some(index), RowPart::Preview(index)));
     }
     if !content_started
         && (!picker.query.trim().is_empty() || picker.searching || picker.error.is_some())
     {
-        lines.push((None, Line::styled(ellipsize(&status, width), theme.mute())));
+        entries.push((None, RowPart::StatusHeader));
     }
     if picker.rows.is_empty() {
-        lines.push((
-            None,
-            Line::styled(
-                ellipsize(&i18n::tr("session.matches.empty", "没有匹配的会话"), width),
-                theme.mute(),
-            ),
-        ));
+        entries.push((None, RowPart::EmptyList));
     }
     let capacity = body.height as usize;
     let mut start = picker
         .scroll
         .get()
-        .min(lines.len().saturating_sub(capacity));
-    if let Some(first) = lines
+        .min(entries.len().saturating_sub(capacity));
+    if let Some(first) = entries
         .iter()
         .position(|(index, _)| *index == Some(picker.selected))
     {
@@ -225,7 +164,90 @@ pub fn render_session_picker(
         }
     }
     picker.scroll.set(start);
-    for (offset, (index, line)) in lines.into_iter().skip(start).take(capacity).enumerate() {
+    let make_line = |part: RowPart| -> Line<'static> {
+        match part {
+            RowPart::MatchesHeader => Line::styled(
+                ellipsize(&i18n::tr("session.matches", "会话"), width),
+                theme.mute(),
+            ),
+            RowPart::StatusHeader => Line::styled(
+                ellipsize(&status, width),
+                if picker.error.is_some() {
+                    theme.fg(theme.rust)
+                } else {
+                    theme.mute()
+                },
+            ),
+            RowPart::EmptyList => Line::styled(
+                ellipsize(&i18n::tr("session.matches.empty", "没有匹配的会话"), width),
+                theme.mute(),
+            ),
+            RowPart::Title(index) => {
+                let row = &picker.rows[index];
+                let session = sessions_by_id[row.id.as_str()];
+                let preview_fallback = picker
+                    .previews
+                    .get(session.id.as_str())
+                    .and_then(|(_, text)| crate::view::sidebar::fallback_title_from_text(text));
+                let title = session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty() && *title != "tui")
+                    .map(str::to_owned)
+                    .or(preview_fallback)
+                    .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
+                let selected = index == picker.selected;
+                let project = Path::new(&session.workspace_path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| i18n::tr("session.project.none", "无项目"));
+                let metadata = format!(
+                    "{project} · {}",
+                    session_relative_time(session.updated_at, now)
+                );
+                let metadata = ellipsize(&metadata, width.saturating_sub(2) / 2);
+                let title_width = width.saturating_sub(2 + metadata.width() + 2);
+                let title = ellipsize(&sanitize_title(&title), title_width);
+                let gap = width.saturating_sub(2 + title.width() + metadata.width());
+                let mut spans = vec![Span::styled(
+                    if selected { "❯ " } else { "  " },
+                    theme.fg(theme.rose),
+                )];
+                spans.extend(highlight_spans(&title, Some(&needle), theme));
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(metadata, theme.mute()));
+                Line::from(spans)
+            }
+            RowPart::Preview(index) => {
+                let row = &picker.rows[index];
+                let session = sessions_by_id[row.id.as_str()];
+                let preview = row
+                    .content
+                    .as_deref()
+                    .or_else(|| {
+                        picker
+                            .previews
+                            .get(row.id.as_str())
+                            .filter(|(sequence, _)| *sequence == session.last_sequence)
+                            .map(|(_, text)| text.as_str())
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| i18n::tr("session.preview.empty", "暂无消息预览"));
+                let preview = ellipsize(&sanitize_title(&preview), width.saturating_sub(2));
+                let mut spans = vec![Span::raw("  ")];
+                if row.content.is_some() {
+                    spans.extend(highlight_spans(&preview, Some(&needle), theme));
+                } else {
+                    spans.push(Span::styled(preview, theme.mute()));
+                }
+                Line::from(spans)
+            }
+        }
+    };
+    for (offset, (index, part)) in entries.into_iter().skip(start).take(capacity).enumerate() {
         let rect = Rect::new(body.x, body.y + offset as u16, body.width, 1);
         if let Some(index) = index {
             hits.session_picker_rows.push((rect, index));
@@ -236,7 +258,7 @@ pub fn render_session_picker(
                 );
             }
         }
-        frame.render_widget(Paragraph::new(line), rect);
+        frame.render_widget(Paragraph::new(make_line(part)), rect);
     }
     hits
 }

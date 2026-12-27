@@ -21,12 +21,21 @@
 }
 
 /* BloraPanel palettes.css: colour and wallpaper are independent settings. */
+/* Default product themes (data-blora-theme) also drive liquid hue/chroma; an explicit
+ * data-palette below still takes precedence when the user picks a palette. */
 :root, :root[data-palette="mineral"] { --hue: 200; --chroma: .06; }
 :root[data-palette="ice"] { --hue: 258; --chroma: .13; }
 :root[data-palette="sand"] { --hue: 68; --chroma: .075; }
 :root[data-palette="sage"] { --hue: 140; --chroma: .085; }
 :root[data-palette="iris"] { --hue: 292; --chroma: .1; }
 :root[data-palette="rose"] { --hue: 350; --chroma: .095; }
+/* Product theme fallback when no explicit data-palette attribute is set. */
+:root:not([data-palette])[data-blora-theme="coral"] { --hue: 18; --chroma: .085; }
+:root:not([data-palette])[data-blora-theme="indigo"] { --hue: 264; --chroma: .12; }
+:root:not([data-palette])[data-blora-theme="graphite"] { --hue: 214; --chroma: .022; }
+:root:not([data-palette])[data-blora-theme="mono"] { --hue: 220; --chroma: .004; }
+:root:not([data-palette])[data-blora-theme="circuit"] { --hue: 162; --chroma: .075; }
+:root:not([data-palette])[data-blora-theme="dusk"] { --hue: 292; --chroma: .095; }
 
 /* ---------- 1. 令牌：浅色（晶液 liquid.css :root 原值） ---------- */
 :root {
@@ -1561,7 +1570,7 @@ blora-dialog.lg-scope[id^="blora-dialog-"] > div:not([slot]) > strong:first-chil
   animation: none !important;
 }
 :root[data-reduce-motion="true"] .lg-page.page.active,
-:root[data-reduce-motion="true"] :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton),
+:root[data-reduce-motion="true"] :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton, .aml-skeleton::after, .blora-skeleton::after, [aria-busy="true"] .skeleton::after),
 :root[data-reduce-motion="true"] :is(.status-chip[data-status="pending"] i, .blora-badge[data-pulse], .blora-progress__bar::after, .progress i::after, .cr-pn-hero-gradient, .cr-pn-hero-blob) {
   animation: none !important;
 }
@@ -1954,7 +1963,8 @@ blora-navbar.public-navbar .blora-navbar::before {
 
 /* ---------- 8. 晶液动效补全（liquid.css .btn / .menu / .window-dialog / .app-window） ---------- */
 @keyframes liquid-pulse { 50% { opacity: .3; scale: .7; } }
-@keyframes liquid-sheen { from { background-position: 150% 0; } to { background-position: -50% 0; } }
+/* GPU-composited transform sweep instead of background-position repaints */
+@keyframes liquid-sheen { from { transform: translate3d(-110%, 0, 0); } to { transform: translate3d(110%, 0, 0); } }
 @keyframes liquid-blink { 50% { opacity: 0; } }
 @keyframes lg-sheet-in {
   from { opacity: 0; translate: 0 8px; }
@@ -2001,7 +2011,16 @@ blora-drawer.mobile-sidebar-drawer::part(panel) {
 :is(.lg-page, .lg-scope) input[type="checkbox"]:not(.blora-switch > input):active,
 :is(.lg-page, .lg-scope) .aml-check input:active { scale: .85; }
 :is(.lg-page, .lg-scope) :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton) {
-  background-size: 200% 100%;
+  position: relative;
+  overflow: hidden;
+  background-image: none;
+}
+:is(.lg-page, .lg-scope) :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 25%, oklch(1 0 0 / .38) 50%, transparent 75%);
   animation: liquid-sheen 1.5s linear infinite;
 }
 .lg-scope :is(.auth-card, .login-card, .setup-card, .pi-card, .oc-card, .purchase-card) {
@@ -2045,7 +2064,6 @@ blora-dialog.lg-scope::part(close):active,
   position: absolute;
   inset: 0;
   background: linear-gradient(100deg, transparent 30%, oklch(1 0 0 / .5) 50%, transparent 70%);
-  background-size: 200% 100%;
   animation: liquid-sheen 1.8s linear infinite;
 }
 .toast-close { transition: background .15s, scale .3s var(--spring); }

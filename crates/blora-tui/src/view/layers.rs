@@ -23,6 +23,16 @@ pub fn copy_region_offset(
 ) {
     let src_area = source.area;
     let dst_bounds = target.area;
+    let x_start = src_area.x.max(dst_bounds.x);
+    let x_end = src_area.right().min(dst_bounds.right());
+    if x_start >= x_end || src_area.width == 0 || dst_bounds.width == 0 {
+        return;
+    }
+    let src_stride = usize::from(src_area.width);
+    let dst_stride = usize::from(dst_bounds.width);
+    let src_col = usize::from(x_start - src_area.x);
+    let dst_col = usize::from(x_start - dst_bounds.x);
+    let len = usize::from(x_end - x_start);
     for y in src_area.y..src_area.bottom() {
         let Some(dst_y) = i32::from(y)
             .checked_add(i32::from(dy))
@@ -33,11 +43,9 @@ pub fn copy_region_offset(
         if dst_y < dst_bounds.y || dst_y >= dst_bounds.bottom() {
             continue;
         }
-        let x_start = src_area.x.max(dst_bounds.x);
-        let x_end = src_area.right().min(dst_bounds.right());
-        for x in x_start..x_end {
-            target[(x, dst_y)] = source[(x, y)].clone();
-        }
+        let sy = usize::from(y - src_area.y) * src_stride + src_col;
+        let ty = usize::from(dst_y - dst_bounds.y) * dst_stride + dst_col;
+        target.content[ty..ty + len].clone_from_slice(&source.content[sy..sy + len]);
     }
 }
 

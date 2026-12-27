@@ -370,6 +370,7 @@ pub(crate) fn render_mcp_dialog(
     dialog: &McpDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
     let Some(modal) = dialog_outer(area, 92, 24, dialog.fullscreen, dialog.minimized) else {
@@ -389,7 +390,7 @@ pub(crate) fn render_mcp_dialog(
         return hits;
     }
     if content.width < 64 || content.height < 10 {
-        render_compact(frame, content, dialog, pointer, theme, &mut hits);
+        render_compact(frame, content, dialog, pointer, theme, tick, &mut hits);
         return hits;
     }
 
@@ -431,9 +432,9 @@ pub(crate) fn render_mcp_dialog(
         body_rect.height,
     );
 
-    render_metrics(frame, metrics_rect, dialog, theme);
-    render_server_list(frame, left, dialog, pointer, theme, &mut hits);
-    render_server_detail(frame, right, dialog, theme);
+    render_metrics(frame, metrics_rect, dialog, theme, tick);
+    render_server_list(frame, left, dialog, pointer, theme, tick, &mut hits);
+    render_server_detail(frame, right, dialog, theme, tick);
     render_footer(frame, footer_rect, false, theme);
     hits
 }
@@ -444,6 +445,7 @@ fn render_compact(
     dialog: &McpDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
     hits: &mut HitMap,
 ) {
     if content.height == 0 {
@@ -451,7 +453,7 @@ fn render_compact(
     }
     let summary_rect = Rect::new(content.x, content.y, content.width, 1);
     let summary = if dialog.loading && dialog.servers.is_empty() {
-        "正在刷新 MCP 状态…".to_owned()
+        format!("{} 正在刷新 MCP 状态…", super::spinner(tick))
     } else if let Some(error) = dialog.fetch_error.as_ref() {
         format!("加载失败：{error}")
     } else if let Some(server) = dialog.selected_server() {
@@ -477,7 +479,7 @@ fn render_compact(
     }
 }
 
-fn render_metrics(frame: &mut Frame<'_>, rect: Rect, dialog: &McpDialog, theme: &Theme) {
+fn render_metrics(frame: &mut Frame<'_>, rect: Rect, dialog: &McpDialog, theme: &Theme, tick: u64) {
     if rect.height == 0 {
         return;
     }
@@ -491,7 +493,7 @@ fn render_metrics(frame: &mut Frame<'_>, rect: Rect, dialog: &McpDialog, theme: 
             metrics.sse_reconnects
         )
     } else if dialog.loading {
-        "指标 · 加载中…".to_owned()
+        format!("指标 · {} 加载中…", super::spinner(tick))
     } else {
         "指标 · 暂不可用".to_owned()
     };
@@ -526,6 +528,7 @@ fn render_server_list(
     dialog: &McpDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
     hits: &mut HitMap,
 ) {
     if rect.width == 0 || rect.height == 0 {
@@ -550,7 +553,7 @@ fn render_server_list(
     }
     if dialog.loading && dialog.servers.is_empty() {
         frame.render_widget(
-            Paragraph::new("正在读取 MCP 服务器…")
+            Paragraph::new(format!("{} 正在读取 MCP 服务器…", super::spinner(tick)))
                 .wrap(Wrap { trim: false })
                 .style(theme.mute()),
             list,
@@ -629,7 +632,13 @@ fn state_style(state: McpServerState, theme: &Theme) -> Style {
     }
 }
 
-fn render_server_detail(frame: &mut Frame<'_>, rect: Rect, dialog: &McpDialog, theme: &Theme) {
+fn render_server_detail(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    dialog: &McpDialog,
+    theme: &Theme,
+    tick: u64,
+) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -662,9 +671,9 @@ fn render_server_detail(frame: &mut Frame<'_>, rect: Rect, dialog: &McpDialog, t
     let Some(server) = dialog.selected_server() else {
         frame.render_widget(
             Paragraph::new(if dialog.loading {
-                "正在刷新 MCP 状态…"
+                format!("{} 正在刷新 MCP 状态…", super::spinner(tick))
             } else {
-                "选择左侧服务器查看详情。"
+                "选择左侧服务器查看详情。".to_owned()
             })
             .wrap(Wrap { trim: false })
             .style(theme.mute()),
@@ -799,7 +808,7 @@ mod tests {
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
-                hits = render_mcp_dialog(frame, area, dialog, None, &Theme::current());
+                hits = render_mcp_dialog(frame, area, dialog, None, &Theme::current(), 0);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();

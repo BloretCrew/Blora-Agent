@@ -78,8 +78,8 @@ mod slash_commands;
 mod slash_support;
 pub(crate) use slash_commands::split_slash;
 use slash_commands::{SlashContext, slash};
-mod connect_wizard;
 mod channels_wizard;
+mod connect_wizard;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
@@ -280,6 +280,7 @@ fn run_main(
     let mut git_status: Option<view::GitStatusInfo> = None;
     let mut notice: Option<String> = None;
     let mut tick = 0u64;
+    let spinner_epoch = std::time::Instant::now();
     let mut window_title = terminal_session::WindowTitle::default();
     let mut last_routing_session: Option<SessionId> = None;
     let mut last_workspace: Option<String> = None;
@@ -438,9 +439,9 @@ fn run_main(
                 status = message;
                 needs_redraw = true;
             }
-            let channels_active = settings_dialog.as_ref().is_some_and(|d| {
-                d.page == settings::CHANNELS_SETTINGS_PAGE
-            });
+            let channels_active = settings_dialog
+                .as_ref()
+                .is_some_and(|d| d.page == settings::CHANNELS_SETTINGS_PAGE);
             let channels_service = channels_wizard::service_channels_state(
                 settings_dialog.as_mut().map(|d| &mut d.channels),
                 client.as_ref(),
@@ -837,7 +838,10 @@ fn run_main(
                 &input,
                 slash_hits.len(),
             );
-            tick = tick.wrapping_add(1);
+            // Drive the star spinner from wall-clock time (~16.7 steps/s) so its
+            // cadence stays constant across 16ms animation frames and 50ms work
+            // polls instead of spinning faster whenever transitions run.
+            tick = (spinner_epoch.elapsed().as_millis() / 60) as u64;
             git_file_click.reset_when_dialog_closed(git_dialog.is_some());
             git_frame.tick(
                 scope,
@@ -892,12 +896,22 @@ fn run_main(
                     .iter()
                     .any(|item| item.status == "running")
             });
+            // Dialog-local loading states that render a star spinner also need
+            // steady redraws even when no other background job is running.
+            let dialog_spinner_work = mcp_dialog.as_ref().is_some_and(|dialog| dialog.loading)
+                || settings_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.daemon.loading)
+                || git_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.commit_loading || dialog.commit_working);
             let active_work = presentation.running
                 || subagent_running
                 || right_panel.chat.as_ref().is_some_and(|chat| chat.running)
                 || git_jobs.actions_pending()
                 || session_job.pending()
                 || provider_jobs.catalog_loading()
+                || dialog_spinner_work
                 || connect_dialog
                     .as_ref()
                     .is_some_and(|dialog| dialog.animating())
@@ -1037,7 +1051,7 @@ fn run_main(
                 foreground_running: foreground.running() || daemon_ui.running || subagent_running,
                 git_actions_pending: git_jobs.actions_pending(),
                 picker_job_pending: session_job.pending(),
-                provider_catalog_loading: provider_jobs.catalog_loading(),
+                provider_catalog_loading: provider_jobs.catalog_loading() || dialog_spinner_work,
                 picker_searching: session_picker
                     .as_ref()
                     .is_some_and(|picker| picker.searching),
@@ -1355,22 +1369,22 @@ fn run_main(
                             .is_some_and(|d| channels_wizard::handle_channels_paste(d, &text));
                         if !handled_channels {
                             route_paste(
-                            top_dialog,
-                            &text,
-                            PasteTargets {
-                                input: &mut input,
-                                history: &mut input_history,
-                                preview: &mut paste_preview,
-                                session_picker: session_picker.as_mut(),
-                                question: question_dialog.as_mut(),
-                                add_provider: add_provider_dialog.as_mut(),
-                                connect: connect_dialog.as_mut(),
-                                git: git_dialog.as_mut(),
-                                folder: folder_picker.as_mut(),
-                            },
-                            &session_coordinator,
-                            &sessions,
-                        );
+                                top_dialog,
+                                &text,
+                                PasteTargets {
+                                    input: &mut input,
+                                    history: &mut input_history,
+                                    preview: &mut paste_preview,
+                                    session_picker: session_picker.as_mut(),
+                                    question: question_dialog.as_mut(),
+                                    add_provider: add_provider_dialog.as_mut(),
+                                    connect: connect_dialog.as_mut(),
+                                    git: git_dialog.as_mut(),
+                                    folder: folder_picker.as_mut(),
+                                },
+                                &session_coordinator,
+                                &sessions,
+                            );
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {

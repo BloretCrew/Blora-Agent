@@ -156,7 +156,8 @@ const Dialog = (() => {
   function scheduleRemove(dialog) {
     if (!dialog || !dialog.isConnected) return;
     dialog.style.pointerEvents = 'none';
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = document.documentElement?.getAttribute('data-reduce-motion') === 'true'
+      || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (reduceMotion) {
       dialog.remove();
       return;
@@ -249,7 +250,6 @@ const Dialog = (() => {
 })();
 
 window.alert = (msg) => Dialog.alert(String(msg));
-window.confirm = (msg) => Dialog.confirm(t('确认'), String(msg));
 
 (function installLegacyDialogCompatibility() {
   function scan(root) {
@@ -258,11 +258,15 @@ window.confirm = (msg) => Dialog.confirm(t('确认'), String(msg));
   scan(document);
   document.addEventListener('DOMContentLoaded', () => scan(document), { once: true });
   if (window.MutationObserver) {
+    // Only inspect added legacy <blora-dialog> hosts. Do not scan every added
+    // subtree (streaming chat spans etc.) and do not override window.confirm:
+    // native confirm() must keep returning a synchronous boolean for sync callers.
     new MutationObserver((records) => {
       for (const record of records) {
         for (const node of record.addedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE && node.namespaceURI === 'http://www.w3.org/1999/xhtml') {
-            if (node.tagName === 'BLORA-DIALOG' || node.childElementCount > 0) scan(node);
+            if (node.tagName === 'BLORA-DIALOG') scan(node);
+            else if (node.querySelector?.('blora-dialog')) scan(node);
           }
         }
       }

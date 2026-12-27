@@ -4,6 +4,7 @@
 //! Liquid desktop furniture around the main window: topbar capsules, the
 //! window's traffic lights and the dock.
 
+use super::composer::hint_entries;
 use super::liquid::{self, Desktop};
 use super::*;
 
@@ -75,10 +76,7 @@ pub(super) fn render_topbar(
                 .bg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            " Blora ",
-            theme.on_glass().add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" Blora ", theme.on_glass().add_modifier(Modifier::BOLD)),
     ];
     let left = liquid::capsule(left_body, glass, wallpaper_at(frame, area.x), theme);
     let left_width = liquid::spans_width(&left);

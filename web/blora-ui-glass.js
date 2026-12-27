@@ -33,6 +33,9 @@
     serial: 0,
     defs: null,
     lenses: new Map(),      // element -> { filter, key, profile, box, el, url }
+    byBox: new Map(),       // box element -> Set of lens elements sharing it
+    observed: new Set(),    // ResizeObserver targets currently observed
+    pendingRoots: [],
     boxes: new Set(),       // segmented boxes tracked for resize
     scope: null,
     ro: null,
@@ -156,6 +159,9 @@
     const filter = global.CrewRouterLiquidOptics.createFilter(defs, id);
     entry = { filter, profile, box: box || el, el, key: '', url: 'url(#' + id + ')' };
     state.lenses.set(el, entry);
+    let group = state.byBox.get(entry.box);
+    if (!group) { group = new Set(); state.byBox.set(entry.box, group); }
+    group.add(el);
     applyLens(el);
     return entry;
   }
@@ -187,6 +193,11 @@
     const entry = state.lenses.get(el);
     if (!entry) return;
     state.lenses.delete(el);
+    const group = state.byBox.get(entry.box);
+    if (group) {
+      group.delete(el);
+      if (!group.size) state.byBox.delete(entry.box);
+    }
     if (entry.filter && entry.filter.remove) entry.filter.remove();
     if (el.style) el.style.removeProperty('--lens');
     if (entry.box && entry.box !== el && entry.box.style) entry.box.style.removeProperty('--lens');
@@ -344,25 +355,51 @@
     });
     scope.querySelectorAll(SEGMENT_SELECTOR).forEach((box) => { state.boxes.add(box); positionDrop(box); });
     if (state.ro) {
-      state.ro.disconnect();
+      // Incremental observation avoids disconnect()+re-observe of every glass
+      // node on each scan (re-observing re-fires every ResizeObserver entry).
+      const desired = new Set();
       for (const entry of state.lenses.values()) {
-        if (entry.box) state.ro.observe(entry.box);
-        if (entry.box !== entry.el) state.ro.observe(entry.el);
+        if (entry.box) desired.add(entry.box);
+        if (entry.box !== entry.el) desired.add(entry.el);
       }
-      for (const box of state.boxes) state.ro.observe(box);
+      for (const box of state.boxes) desired.add(box);
+      for (const target of Array.from(state.observed)) {
+        if (!desired.has(target) || !target.isConnected) {
+          state.ro.unobserve(target);
+          state.observed.delete(target);
+        }
+      }
+      for (const target of desired) {
+        if (!state.observed.has(target)) {
+          state.ro.observe(target);
+          state.observed.add(target);
+        }
+      }
     }
   }
 
   function scheduleScan(root) {
     if (typeof document === 'undefined') return;
-    state.pendingRoot = (root && root.querySelectorAll) ? root : state.pendingRoot || null;
+    const doc = document;
+    const nextRoot = (root && root.querySelectorAll) ? root : doc;
+    // Merge overlapping dirty subtrees without widening to `document` every time.
+    const covered = state.pendingRoots.some((item) =>
+      item === nextRoot || (item.contains && item.contains(nextRoot)));
+    if (!covered) {
+      state.pendingRoots = state.pendingRoots.filter((item) =>
+        !(nextRoot.contains && nextRoot.contains(item)));
+      state.pendingRoots.push(nextRoot);
+    }
     if (state.scheduled) return;
     state.scheduled = true;
     const run = () => {
       state.scheduled = false;
-      const target = state.pendingRoot && state.pendingRoot.isConnected ? state.pendingRoot : document;
-      state.pendingRoot = null;
-      try { scanAll(target); } catch (_) { /* CSS blur fallback remains */ }
+      if (typeof document === 'undefined') { state.pendingRoots = []; return; }
+      const targets = state.pendingRoots.filter((item) => item === doc || item.isConnected);
+      state.pendingRoots = [];
+      for (const target of targets) {
+        try { scanAll(target); } catch (_) { /* CSS blur fallback remains */ }
+      }
     };
     if (typeof global.requestAnimationFrame === 'function') global.requestAnimationFrame(run);
     else setTimeout(run, 16);
@@ -394,14 +431,50 @@
         for (const entry of entries) {
           const t = entry.target;
           if (t.classList && t.classList.contains('bui-segmented')) positionDrop(t);
-          for (const [el, lens] of state.lenses) {
-            if (lens.box === t || el === t) { lens.key = ''; applyLens(el); }
+          const related = new Set();
+          if (state.lenses.has(t)) related.add(t);
+          for (const el of state.byBox.get(t) || []) related.add(el);
+          for (const el of related) {
+            const lens = state.lenses.get(el);
+            if (lens) { lens.key = ''; applyLens(el); }
           }
         }
       });
     }
     if (typeof MutationObserver !== 'undefined') {
-      state.mo = new MutationObserver(() => scheduleScan(document));
+      // Streaming transcript nodes and text spans are not glass controls: only
+      // rescan subtrees that actually introduce glass/menu/segment/select roots,
+      // and prune disconnected lenses cheaply on removals.
+      const CANDIDATE_SELECTOR = [
+        PANEL_SELECTOR, MENU_SELECTOR, SEGMENT_SELECTOR, 'blora-select', '.bui-ui', '.lg-glass',
+      ].join(',');
+      state.mo = new MutationObserver((records) => {
+        let dirtyRoots = [];
+        let removed = false;
+        for (const record of records) {
+          if (record.removedNodes && record.removedNodes.length) removed = true;
+          for (const node of record.addedNodes || []) {
+            if (!node || node.nodeType !== 1 || typeof node.matches !== 'function') continue;
+            if (node.matches(CANDIDATE_SELECTOR) ||
+                (node.querySelector && node.querySelector(CANDIDATE_SELECTOR))) {
+              dirtyRoots.push(node);
+            }
+          }
+        }
+        if (removed) {
+          for (const el of Array.from(state.lenses.keys())) {
+            if (!el.isConnected) unmountLens(el);
+          }
+          for (const box of Array.from(state.boxes)) {
+            if (!box.isConnected) state.boxes.delete(box);
+          }
+        }
+        // Collapse nested candidate subtrees so one inner component is not
+        // scanned twice alongside its ancestor in the same mutation batch.
+        dirtyRoots = dirtyRoots.filter((root, index, all) =>
+          !all.some((other, otherIndex) => otherIndex !== index && other.contains(root)));
+        for (const root of dirtyRoots) scheduleScan(root);
+      });
       state.mo.observe(document.documentElement, { childList: true, subtree: true });
     }
     if (global.CrewRouterLiquidSwitch && typeof global.CrewRouterLiquidSwitch.mount === 'function') {

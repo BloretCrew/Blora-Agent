@@ -12,9 +12,9 @@
 .ba-settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-right: 14px;
-  border-right: 1px solid var(--blora-color-border, var(--border));
+  gap: 4px;
+  padding-right: 12px;
+  border-right: 0;
 }
 
 .ba-settings-nav__item {
@@ -22,25 +22,28 @@
   align-items: center;
   gap: 9px;
   width: 100%;
-  padding: 10px 12px;
-  border: 1px solid transparent;
-  border-radius: 12px;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 13px;
   background: transparent;
-  color: var(--blora-color-text, var(--foreground));
+  box-shadow: none;
+  color: var(--text, var(--blora-color-text, var(--foreground)));
   font: inherit;
   font-size: 13px;
   text-align: left;
   cursor: pointer;
-  transition: background 0.16s ease, border-color 0.16s ease;
+  transition: background-color 0.15s ease, box-shadow 0.2s ease, scale 0.25s var(--spring-soft, ease);
 }
 
 .ba-settings-nav__item:hover {
-  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 70%, transparent);
+  background: var(--hover, color-mix(in srgb, var(--blora-color-surface, var(--card)) 70%, transparent));
 }
 
 .ba-settings-nav__item[data-active="true"] {
-  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, var(--blora-color-surface, var(--card)));
-  border-color: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 32%, transparent);
+  background: var(--selection-glass, color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, var(--blora-color-surface, var(--card))));
+  box-shadow: var(--selection-glass-shadow);
+  color: var(--text, inherit);
   font-weight: 600;
 }
 
@@ -123,28 +126,36 @@
 .ba-settings-subtabs {
   display: flex;
   align-items: center;
-  gap: 6px;
-  border-bottom: 1px solid var(--blora-color-border, var(--border));
-  padding-bottom: 8px;
+  align-self: flex-start;
+  flex-wrap: wrap;
+  gap: 2px;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px;
+  background: var(--field);
 }
 
 .ba-settings-subtab {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 12px;
+  padding: 5px 12px;
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: var(--blora-color-text-muted, var(--muted-foreground));
+  color: var(--text-2, var(--blora-color-text-muted, var(--muted-foreground)));
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
+.ba-settings-subtab:hover { color: var(--text, inherit); }
+
 .ba-settings-subtab[data-active="true"] {
-  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, transparent);
-  color: var(--blora-color-primary, var(--primary));
+  background: var(--selection-glass);
+  box-shadow: var(--selection-glass-shadow);
+  color: var(--text, var(--blora-color-primary, var(--primary)));
   font-weight: 600;
 }
 
@@ -152,24 +163,22 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 9px 12px;
-  border-radius: 11px;
+  padding: 9px 13px;
+  border-radius: 13px;
   font-size: 12.5px;
   line-height: 1.45;
-  border: 1px solid var(--blora-color-border, var(--border));
-  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 75%, transparent);
+  border: 0;
+  background: var(--sheet-2, color-mix(in srgb, var(--blora-color-surface, var(--card)) 85%, transparent));
 }
 
 .ba-settings-notice[data-tone="success"] {
-  color: var(--blora-color-success, #278a52);
-  border-color: color-mix(in srgb, currentColor 35%, transparent);
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  color: var(--success, var(--blora-color-success, #278a52));
+  background: var(--success-soft, color-mix(in srgb, currentColor 10%, transparent));
 }
 
 .ba-settings-notice[data-tone="danger"] {
-  color: var(--blora-color-danger, #c33);
-  border-color: color-mix(in srgb, currentColor 35%, transparent);
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  color: var(--danger, var(--blora-color-danger, #c33));
+  background: var(--danger-soft, color-mix(in srgb, currentColor 10%, transparent));
 }
 
 .ba-settings-notice[data-tone="busy"] {
@@ -187,9 +196,10 @@
   flex-direction: column;
   gap: 12px;
   padding: 15px 16px;
-  border: 1px solid var(--blora-color-border, var(--border));
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+  border: 0;
+  border-radius: 18px;
+  background: var(--sheet-2, color-mix(in srgb, var(--blora-color-surface, var(--card)) 85%, transparent));
+  box-shadow: inset 0 0 0 .5px var(--line, transparent);
 }
 
 .ba-settings-card__top {
@@ -313,10 +323,14 @@
   flex-direction: column;
   gap: 9px;
   padding: 16px;
-  border: 1px solid var(--blora-color-border, var(--border));
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+  border: 0;
+  border-radius: 18px;
+  background: var(--sheet-2, color-mix(in srgb, var(--blora-color-surface, var(--card)) 85%, transparent));
+  box-shadow: inset 0 0 0 .5px var(--line, transparent);
+  transition: background-color 0.15s ease, transform 0.2s ease;
 }
+
+.ba-settings-add-card:hover { background: var(--field-hover, var(--sheet-2)); }
 
 .ba-settings-add-card h4 {
   margin: 0;
@@ -419,9 +433,8 @@
   padding: 10px 4px 6px;
   position: sticky;
   bottom: 0;
-  background: var(--blora-color-surface, var(--card));
-  border-top: 1px solid var(--blora-color-border, var(--border));
-  border-radius: 0 0 12px 12px;
+  background: transparent;
+  border-top: 0;
 }
 
 .ba-settings-qr-timer {
@@ -550,6 +563,70 @@
   box-sizing: border-box;
 }
 
+/* ---------- 晶液 inset grouped 收口 ---------- */
+.ba-settings-shell,
+.ba-settings-main,
+.ba-settings-body { background: transparent; }
+
+.blora-dialog.lg-scope > .modal-content,
+blora-dialog.lg-scope > .modal-content {
+  background: transparent;
+  border-radius: 26px;
+}
+
+.ba-settings-badge {
+  background: var(--field, color-mix(in srgb, currentColor 10%, transparent));
+  color: var(--text-2, var(--blora-color-text-muted, var(--muted-foreground)));
+}
+.ba-settings-badge[data-tone="ok"] { color: var(--success, var(--blora-color-success, #278a52)); background: var(--success-soft); }
+.ba-settings-badge[data-tone="danger"] { color: var(--danger, var(--blora-color-danger, #c33)); background: var(--danger-soft); }
+.ba-settings-badge[data-tone="busy"] { color: var(--accent-ink, var(--blora-color-primary, var(--primary))); background: var(--accent-soft); }
+
+.ba-settings-qr-layout {
+  border: 0;
+  border-radius: 18px;
+  background: var(--sheet-2);
+  box-shadow: inset 0 0 0 .5px var(--line, transparent);
+}
+
+.ba-settings-field input,
+.ba-settings-field select,
+.ba-settings-code-bar input {
+  border: 0;
+  border-radius: 11px;
+  min-height: 34px;
+  padding: 6px 11px;
+  background: var(--field);
+  color: var(--text, inherit);
+  box-shadow: inset 0 0 0 .5px var(--line-strong, transparent);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: background-color 0.15s ease, box-shadow 0.2s ease;
+}
+.ba-settings-field input:hover,
+.ba-settings-field select:hover,
+.ba-settings-code-bar input:hover { background: var(--field-hover, var(--field)); }
+.ba-settings-field input:focus,
+.ba-settings-field select:focus,
+.ba-settings-code-bar input:focus {
+  outline: none;
+  background: var(--g-field-glass-focus, var(--sheet));
+  box-shadow: inset 0 0 0 1px var(--focus), 0 0 0 4px color-mix(in oklch, var(--focus) 20%, transparent);
+}
+
+.ba-settings-pair-row { border-bottom-color: var(--line, var(--blora-color-border, var(--border))); }
+
+@media (max-width: 760px) {
+  .ba-settings-nav {
+    border-right: 0;
+    border-bottom: 0;
+    padding: 4px;
+    gap: 4px;
+    border-radius: 16px;
+    background: var(--field);
+  }
+  .ba-settings-nav__item { width: auto; }
+}
 @media (max-width: 760px) {
   .ba-settings-shell {
     grid-template-columns: 1fr;

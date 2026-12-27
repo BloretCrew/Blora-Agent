@@ -102,45 +102,27 @@ impl ContentAnimation {
         fill_wide_continuation_heads(&self.raw, width, &mut self.old_heads);
         let mut theme = None;
 
-        for index in 0..cells {
+        // Compare linearly first so unchanged cells never touch the transition
+        // HashMap; on a large screen with a handful of fades this turns an
+        // O(cells) hashed pass into a linear slice scan plus O(dirty + active).
+        let changed: Vec<usize> = (0..cells)
+            .filter(|&index| self.raw[index] != buffer.content[index])
+            .collect();
+        for &index in &changed {
             if self.target_heads[index].is_some() {
                 // A wide glyph's continuation cell is never independently
                 // interpolated; it follows the head and stays blank.
                 self.transitions.remove(&index);
-                if self.raw[index] != buffer.content[index] {
-                    self.raw[index].clone_from(&buffer.content[index]);
-                }
+                self.raw[index].clone_from(&buffer.content[index]);
                 continue;
             }
-
-            if self.raw[index] == buffer.content[index] {
-                if let Some(transition) = self.transitions.get(&index) {
-                    if now.saturating_duration_since(transition.started)
-                        < crate::dialogs::TRANSITION_DURATION
-                    {
-                        let theme = theme.get_or_insert_with(Theme::current);
-                        buffer.content[index] = sample_transition(transition, now, theme);
-                    } else {
-                        buffer.content[index] = transition.target.clone();
-                        self.transitions.remove(&index);
-                    }
-                }
-                continue;
-            }
-
             let target = buffer.content[index].clone();
             let old = std::mem::replace(&mut self.raw[index], target.clone());
-            if self.target_heads[index].is_some() {
-                buffer.content[index] = target;
-                self.transitions.remove(&index);
-                continue;
-            }
             if spinner_step(&old, &target) && self.old_heads[index].is_none() {
                 buffer.content[index] = target;
                 self.transitions.remove(&index);
                 continue;
             }
-
             if self.transitions.get(&index).is_some_and(|transition| {
                 now.saturating_duration_since(transition.started)
                     >= crate::dialogs::TRANSITION_DURATION
@@ -169,6 +151,34 @@ impl ContentAnimation {
             };
             buffer.content[index] = sample_transition(&transition, now, theme);
             self.transitions.insert(index, transition);
+        }
+
+        // Advance already-running transitions on cells whose raw target did not
+        // change this frame (binary search in the sorted `changed` list).
+        let active_keys: Vec<usize> = self.transitions.keys().copied().collect();
+        for index in active_keys {
+            if self.target_heads[index].is_some() {
+                self.transitions.remove(&index);
+                continue;
+            }
+            if changed.binary_search(&index).is_ok() {
+                continue;
+            }
+            if self.raw[index] != buffer.content[index] {
+                // Changed earlier in this frame and already given a transition.
+                continue;
+            }
+            if let Some(transition) = self.transitions.get(&index) {
+                if now.saturating_duration_since(transition.started)
+                    < crate::dialogs::TRANSITION_DURATION
+                {
+                    let theme = theme.get_or_insert_with(Theme::current);
+                    buffer.content[index] = sample_transition(transition, now, theme);
+                } else {
+                    buffer.content[index] = transition.target.clone();
+                    self.transitions.remove(&index);
+                }
+            }
         }
 
         // Mirror the head's background onto wide-glyph continuation cells so
@@ -293,7 +303,12 @@ fn fill_wide_continuation_heads(cells: &[Cell], width: usize, heads: &mut Vec<Op
         let row_end = (row_start + width).min(cells.len());
         let mut x = row_start;
         while x < row_end {
-            let w = UnicodeWidthStr::width(cells[x].symbol());
+            let symbol = cells[x].symbol();
+            let w = if symbol.is_ascii() {
+                1
+            } else {
+                UnicodeWidthStr::width(symbol)
+            };
             if w > 1 {
                 for slot in heads.iter_mut().take((x + w).min(row_end)).skip(x + 1) {
                     *slot = Some(x);
