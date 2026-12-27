@@ -1509,7 +1509,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
 fn agent_403_pty() {
     let (heartbeat_stop, heartbeat_rx) = mpsc::channel::<()>();
     let heartbeat = std::thread::spawn(move || {
-        while heartbeat_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+        while heartbeat_rx.recv_timeout(Duration::from_secs(15)).is_err() {
             eprintln!("[agent_403] heartbeat");
         }
     });
@@ -1617,14 +1617,17 @@ fn agent_403_pty() {
         .unwrap();
     let session_id = created["id"].as_str().unwrap().to_owned();
     eprintln!("[agent_403] session created: {session_id}");
+    eprintln!("[agent_403] connecting DaemonClient");
     let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
         endpoint.parse().unwrap(),
         Some(token.clone()),
     )
     .unwrap();
+    eprintln!("[agent_403] submitting run");
     client
         .submit_run(&session_id, "req_agent_403", "delegate a PTY test")
         .unwrap();
+    eprintln!("[agent_403] run submitted");
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = loop {
         if let Some(agent) = client
@@ -1642,6 +1645,7 @@ fn agent_403_pty() {
     eprintln!("[agent_403] subagent completed: {}", agent.agent_id);
     let mut proxied = record;
 
+    eprintln!("[agent_403] spawning first viewer pty");
     let pair = portable_pty::native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1695,6 +1699,7 @@ fn agent_403_pty() {
     proxied["endpoint"] = serde_json::json!(proxy.address.to_string());
     std::fs::write(&discovery, serde_json::to_vec(&proxied).unwrap()).unwrap();
     proxy.deny_details();
+    eprintln!("[agent_403] probing proxy health (expected 403 on details)");
     let probe = blora_tui::daemon_client::DaemonClient::connect_with_token(
         proxy.address,
         Some(token.clone()),
@@ -1706,11 +1711,15 @@ fn agent_403_pty() {
         ),
         "the 403 proxy must reject the session agent details request"
     );
+    eprintln!("[agent_403] probe done; killing first viewer");
     send_to_pty(&mut writer, b"\x03");
+    eprintln!("[agent_403] sent ctrl-c; calling kill");
     viewer.0.kill().unwrap();
+    eprintln!("[agent_403] kill ok; calling wait");
     viewer.0.wait().unwrap();
     eprintln!("[agent_403] first viewer closed, restarting with 403 proxy");
 
+    eprintln!("[agent_403] spawning second viewer pty");
     let pair = portable_pty::native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1820,7 +1829,9 @@ fn agent_403_pty() {
     }
 
     eprintln!("[agent_403] retry resume completed; stopping viewer and daemon");
+    eprintln!("[agent_403] calling second viewer kill");
     viewer.0.kill().unwrap();
+    eprintln!("[agent_403] second viewer kill ok; calling wait");
     viewer.0.wait().unwrap();
     eprintln!("[agent_403] viewer stopped; dropping proxy");
     drop(proxy);

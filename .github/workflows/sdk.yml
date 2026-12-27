@@ -57,7 +57,14 @@ jobs:
       - name: Build CLI
         run: cargo build -p blora-cli
       - name: Node SDK
-        run: BLORA_BIN="$PWD/target/debug/blora" sh scripts/check-sdk-node.sh
+        shell: bash
+        run: |
+          if ! BLORA_BIN="$PWD/target/debug/blora" sh scripts/check-sdk-node.sh > node-sdk.log 2>&1; then
+            cat node-sdk.log
+            python3 -c 't=open("node-sdk.log", errors="replace").read()[-3500:]; print("::error title=Node SDK failed::" + t.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))'
+            exit 1
+          fi
+          cat node-sdk.log
       - name: Chromium and browser package smoke
         run: |
           set -euo pipefail

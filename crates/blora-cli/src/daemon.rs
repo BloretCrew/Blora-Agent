@@ -803,6 +803,7 @@ foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
             ])
             .env("BLORA_TEST_HOME", &home)
             .env("BLORA_TEST_TOKEN", &token)
+            .env("PSModulePath", blora_types::powershell_51_module_path())
             .output()
             .unwrap();
         assert!(

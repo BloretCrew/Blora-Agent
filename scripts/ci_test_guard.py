@@ -175,6 +175,18 @@ def summarize(log_paths, stall_notes):
         emit_error("test watchdog stall", note)
 
 
+def progress_tail(path, prefix="[agent_403]", max_lines=12):
+    if not os.path.exists(path):
+        return ""
+    out = []
+    for ln in strip_ansi(open(path, "r", encoding="utf-8", errors="replace").read()).splitlines():
+        s = ln.strip()
+        if prefix in s and "heartbeat" not in s:
+            pos = s.find(prefix)
+            out.append(s[pos:])
+    return "\n".join(out[-max_lines:])
+
+
 def tail_log(path, max_lines=30):
     if not os.path.exists(path):
         return "<no log file>"
@@ -210,7 +222,8 @@ def main() -> int:
     if stall is not None:
         info = (
             f"Command {first_cmd!r} stalled ({stall}).\n"
-            f"Last log lines from {args.log}:\n{tail_log(args.log)}"
+            f"Last progress checkpoints:\n{progress_tail(args.log)}\n"
+            f"Last log lines from {args.log}:\n{tail_log(args.log, 12)}"
         )
         if serial_first:
             stall_notes.append(info + "\n\nSerial run: last `test <name> ...` line without trailing result is the hung test.")
