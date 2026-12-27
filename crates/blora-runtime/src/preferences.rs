@@ -175,15 +175,17 @@ fn normalize_new_session_model(provider: &str, model: &str) -> Result<(String, S
     if model.is_empty() {
         return Ok((String::new(), String::new()));
     }
+    // An explicit provider wins so model ids that contain a slash (e.g. CrewRouter's
+    // "anthropic/claude-sonnet-4") are not mis-split into a bogus provider.
+    if !provider.is_empty() {
+        return Ok((provider.to_owned(), model.to_owned()));
+    }
     let explicit = model
         .split_once("::")
         .or_else(|| model.split_once('/'))
         .filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty());
     if let Some((p, m)) = explicit {
         return Ok((p.trim().to_owned(), m.trim().to_owned()));
-    }
-    if !provider.is_empty() {
-        return Ok((provider.to_owned(), model.to_owned()));
     }
     Err(BloraError::Other(
         "默认模型请写成 provider/model 格式（例如 crewrouter/gpt-5）".to_owned(),
@@ -246,5 +248,17 @@ mod tests {
         let proj = runtime.show_session(&id).unwrap();
         assert_eq!(proj.provider.as_deref(), Some("crewrouter"));
         assert_eq!(proj.model.as_deref(), Some("gpt-5"));
+
+        // Explicit provider + model id containing a slash must round-trip intact.
+        runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                provider: "crewrouter".to_owned(),
+                model: "anthropic/claude-sonnet-4".to_owned(),
+                ..saved
+            })
+            .unwrap();
+        let slashed = runtime.new_session_defaults().unwrap();
+        assert_eq!(slashed.provider, "crewrouter");
+        assert_eq!(slashed.model, "anthropic/claude-sonnet-4");
     }
 }

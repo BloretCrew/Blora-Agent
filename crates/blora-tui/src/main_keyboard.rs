@@ -496,6 +496,29 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                 main_owner,
                 context.values.display_preferences,
             );
+            if let Some(settings) = context.modal_presence.settings_dialog.as_ref()
+                && settings.new_session.picking_model
+                && context.modal_presence.provider_dialog.is_none()
+            {
+                let provider = settings.new_session.provider.clone();
+                let model = settings.new_session.model.clone();
+                context
+                    .modal_presence
+                    .dialog_stack
+                    .activate(DialogId::Provider);
+                *context.modal_presence.provider_dialog =
+                    Some(provider_dialog::open_provider_dialog(
+                        &provider,
+                        &model,
+                        context.values.logged_in,
+                    ));
+                if let Some(dialog) = context.modal_presence.provider_dialog.as_mut() {
+                    context
+                        .values
+                        .provider_jobs
+                        .ensure_library(dialog, context.scope);
+                }
+            }
             if handled && settings_permission != previous_permission {
                 if main_owner {
                     *context.values.permission_mode = settings_permission;
@@ -703,14 +726,48 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
     let Some(dialog) = context.modal_presence.provider_dialog.as_mut() else {
         return;
     };
+    let pick_target = context
+        .modal_presence
+        .settings_dialog
+        .as_ref()
+        .is_some_and(|settings| settings.new_session.picking_model);
+    let display_preferences = context.values.display_preferences;
     use provider_dialog::KeyAction;
     match provider_dialog::key_action(dialog, code) {
         KeyAction::Stay => {}
-        KeyAction::Close => *context.modal_presence.provider_dialog = None,
+        KeyAction::Close => {
+            *context.modal_presence.provider_dialog = None;
+            if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
+                settings::cancel_new_session_model_pick(settings);
+            }
+        }
         KeyAction::CancelConfirmation => {
             *context.values.status = "已取消 CrewRouter 路由变更".to_owned()
         }
         KeyAction::Confirm => {
+            if pick_target {
+                let picked = if dialog.is_crewrouter() {
+                    dialog
+                        .confirmation
+                        .take()
+                        .map(|confirmation| ("crewrouter".to_owned(), confirmation.model_id))
+                } else {
+                    provider_dialog::selected_model(dialog)
+                };
+                if let Some((provider_id, model_id)) = picked {
+                    *context.modal_presence.provider_dialog = None;
+                    if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
+                        settings::apply_picked_new_session_model(
+                            settings,
+                            display_preferences,
+                            &provider_id,
+                            &model_id,
+                            context.values.status,
+                        );
+                    }
+                }
+                return;
+            }
             let workspace =
                 crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::confirm_pending_route(
@@ -737,6 +794,21 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 .load_models(dialog, team, provider, context.scope)
         }
         KeyAction::CommitModel | KeyAction::CommitCrewModel => {
+            if pick_target {
+                if let Some((provider_id, model_id)) = provider_dialog::selected_model(dialog) {
+                    *context.modal_presence.provider_dialog = None;
+                    if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
+                        settings::apply_picked_new_session_model(
+                            settings,
+                            display_preferences,
+                            &provider_id,
+                            &model_id,
+                            context.values.status,
+                        );
+                    }
+                }
+                return;
+            }
             let workspace =
                 crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::commit_provider_dialog(

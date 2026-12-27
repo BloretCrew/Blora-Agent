@@ -597,12 +597,92 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
                 dialog.daemon.shadow_evaluations = records;
             }
         }
+        if let Some(settings) = context.settings_dialog.as_ref()
+            && settings.new_session.picking_model
+            && context.provider_dialog.is_none()
+        {
+            let provider = settings.new_session.provider.clone();
+            let model = settings.new_session.model.clone();
+            context
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Provider);
+            *context.provider_dialog = Some(provider_dialog::open_provider_dialog(
+                &provider,
+                &model,
+                context.dialogue.logged_in,
+            ));
+            if let Some(dialog) = context.provider_dialog.as_mut() {
+                context.provider_jobs.ensure_library(dialog, context.scope);
+            }
+        }
         let now_focus = settings::focus_mode();
         if now_focus != was_focus {
             context.sidebar.collapsed = now_focus;
             context.right_panel.set_collapsed(now_focus);
         }
         return PointerOutcome::Consumed;
+    }
+    if let Some(hit) = context.hit.as_ref()
+        && context
+            .settings_dialog
+            .as_ref()
+            .is_some_and(|settings| settings.new_session.picking_model)
+        && let Some(dialog) = context.provider_dialog.as_mut()
+    {
+        match provider_dialog::pointer_action(dialog, hit, true) {
+            Some(provider_dialog::PointerAction::CommitModel)
+            | Some(provider_dialog::PointerAction::AwaitCrewConfirmation) => {
+                if let Some((provider_id, model_id)) = provider_dialog::selected_model(dialog) {
+                    *context.provider_dialog = None;
+                    if let Some(settings) = context.settings_dialog.as_mut() {
+                        settings::apply_picked_new_session_model(
+                            settings,
+                            context.display_preferences,
+                            &provider_id,
+                            &model_id,
+                            context.status,
+                        );
+                    }
+                }
+                return PointerOutcome::Consumed;
+            }
+            Some(provider_dialog::PointerAction::ConfirmCrew) => {
+                if let Some(confirmation) = dialog.confirmation.take() {
+                    *context.provider_dialog = None;
+                    if let Some(settings) = context.settings_dialog.as_mut() {
+                        settings::apply_picked_new_session_model(
+                            settings,
+                            context.display_preferences,
+                            "crewrouter",
+                            &confirmation.model_id,
+                            context.status,
+                        );
+                    }
+                }
+                return PointerOutcome::Consumed;
+            }
+            Some(provider_dialog::PointerAction::CancelCrew) => {
+                dialog.confirmation = None;
+                return PointerOutcome::Consumed;
+            }
+            Some(provider_dialog::PointerAction::LoadLibrary) => {
+                context.provider_jobs.ensure_library(dialog, context.scope);
+                return PointerOutcome::Consumed;
+            }
+            Some(provider_dialog::PointerAction::LoadModels { team, provider }) => {
+                context
+                    .provider_jobs
+                    .load_models(dialog, team, provider, context.scope);
+                return PointerOutcome::Consumed;
+            }
+            Some(provider_dialog::PointerAction::OpenCatalog)
+            | Some(provider_dialog::PointerAction::SetupCrew)
+            | Some(provider_dialog::PointerAction::Login)
+            | Some(provider_dialog::PointerAction::Stay)
+            | None => {
+                // Fall through to the regular provider pointer handler below.
+            }
+        }
     }
     if theme_dialog::dispatch_pointer(
         top_dialog,

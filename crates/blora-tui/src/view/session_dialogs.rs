@@ -666,11 +666,10 @@ fn render_new_session_group(
             Span::styled(value.clone(), theme.fg(theme.sage)),
         ];
         if selected {
-            let suffix = match (index, ns.model_draft.is_some()) {
-                (0, true) => "  Enter 保存 · Esc 取消",
-                (0, false) => "  Enter 输入",
-                (1 | 2, _) => "  ‹ ›",
-                (3, _) => "  Enter 重置",
+            let suffix = match index {
+                0 => "  Enter 选择模型",
+                1 | 2 => "  ‹ ›",
+                3 => "  Enter 重置",
                 _ => "",
             };
             spans.push(Span::styled(suffix, theme.mute()));
@@ -678,11 +677,7 @@ fn render_new_session_group(
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));
     }
-    let hint_text = if ns.model_draft.is_some() {
-        "输入 provider/model（如 crewrouter/gpt-5）· Enter 保存 · Esc 取消输入"
-    } else {
-        "↑↓ 选择 · ←→ 修改 · Enter 编辑/应用 · Tab 切换分类 · Esc 返回"
-    };
+    let hint_text = "↑↓ 选择 · Enter 打开模型选择 / 修改 / 重置 · ←→ 修改运行模式与权限 · Tab 切换分类 · Esc 返回";
     render_settings_hint(frame, hint, hint_text, theme);
 }
 

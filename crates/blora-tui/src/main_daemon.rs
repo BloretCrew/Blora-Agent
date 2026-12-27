@@ -2263,6 +2263,33 @@ pub(crate) struct DrainResult {
     pub projection_resync_required: bool,
 }
 
+/// Open the provider/model picker dialog above the settings page when the "new conversation
+/// default model" row asked for it.
+fn open_new_session_model_picker<'scope>(
+    settings_dialog: Option<&crate::view::SettingsDialog>,
+    provider_dialog: &mut Option<crate::view::ProviderDialog>,
+    dialog_stack: &mut crate::dialogs::DialogStack,
+    provider_jobs: &mut crate::provider_jobs::ProviderJobs,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    logged_in: bool,
+) {
+    let Some(settings) = settings_dialog else {
+        return;
+    };
+    if !settings.new_session.picking_model || provider_dialog.is_some() {
+        return;
+    }
+    let provider = settings.new_session.provider.clone();
+    let model = settings.new_session.model.clone();
+    dialog_stack.activate(crate::dialogs::DialogId::Provider);
+    *provider_dialog = Some(crate::provider_dialog::open_provider_dialog(
+        &provider, &model, logged_in,
+    ));
+    if let Some(dialog) = provider_dialog.as_mut() {
+        provider_jobs.ensure_library(dialog, scope);
+    }
+}
+
 pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub top_dialog: Option<crate::dialogs::DialogId>,
     pub dialog_stack: &'a mut crate::dialogs::DialogStack,
@@ -3481,11 +3508,19 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Provider)
                 && let Some(dialog) = dialogs.provider_dialog.as_mut()
             {
+                let pick_target = dialogs
+                    .settings_dialog
+                    .as_ref()
+                    .is_some_and(|settings| settings.new_session.picking_model);
+                let display_preferences = dialogs.display_preferences;
                 if let Some(code) = key_for_dialog {
                     match crate::provider_dialog::key_action(dialog, code) {
                         crate::provider_dialog::KeyAction::Stay => {}
                         crate::provider_dialog::KeyAction::Close => {
                             *dialogs.provider_dialog = None;
+                            if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                crate::settings::cancel_new_session_model_pick(settings);
+                            }
                         }
                         crate::provider_dialog::KeyAction::CancelConfirmation => {
                             *status = "已取消 CrewRouter 路由变更".to_owned();
@@ -3502,6 +3537,23 @@ impl Ui {
                             );
                         }
                         crate::provider_dialog::KeyAction::CommitModel => {
+                            if pick_target {
+                                if let Some((provider_id, model_id)) =
+                                    crate::provider_dialog::selected_model(dialog)
+                                {
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                        crate::settings::apply_picked_new_session_model(
+                                            settings,
+                                            display_preferences,
+                                            &provider_id,
+                                            &model_id,
+                                            status,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                             if let Some(option) = dialog.current() {
                                 let provider_id = option.id.clone();
                                 let model_id = dialog
@@ -3534,6 +3586,19 @@ impl Ui {
                                 *status = "没有可用的匹配模型".to_owned();
                                 return;
                             };
+                            if pick_target {
+                                *dialogs.provider_dialog = None;
+                                if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                    crate::settings::apply_picked_new_session_model(
+                                        settings,
+                                        display_preferences,
+                                        "crewrouter",
+                                        &model_id,
+                                        status,
+                                    );
+                                }
+                                return;
+                            }
                             match crate::provider_dialog::prepare_crew_confirmation(model_id) {
                                 Ok(confirmation) => {
                                     let key_name = confirmation.key_name.clone();
@@ -3569,6 +3634,28 @@ impl Ui {
                             *dialogs.onboarding = Some(crate::onboarding::Onboarding::new(true));
                         }
                         crate::provider_dialog::KeyAction::Confirm => {
+                            if pick_target {
+                                let picked = if dialog.is_crewrouter() {
+                                    dialog.confirmation.take().map(|confirmation| {
+                                        ("crewrouter".to_owned(), confirmation.model_id)
+                                    })
+                                } else {
+                                    crate::provider_dialog::selected_model(dialog)
+                                };
+                                if let Some((provider_id, model_id)) = picked {
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                        crate::settings::apply_picked_new_session_model(
+                                            settings,
+                                            display_preferences,
+                                            &provider_id,
+                                            &model_id,
+                                            status,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                             if dialog.is_crewrouter() {
                                 if let Some(confirmation) = dialog.confirmation.take() {
                                     let model_id = confirmation.model_id;
@@ -3651,7 +3738,24 @@ impl Ui {
                             );
                         }
                         Some(crate::provider_dialog::PointerAction::AwaitCrewConfirmation) => {
-                            *status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
+                            if pick_target {
+                                if let Some((provider_id, model_id)) =
+                                    crate::provider_dialog::selected_model(dialog)
+                                {
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                        crate::settings::apply_picked_new_session_model(
+                                            settings,
+                                            display_preferences,
+                                            &provider_id,
+                                            &model_id,
+                                            status,
+                                        );
+                                    }
+                                }
+                            } else {
+                                *status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
+                            }
                         }
                         Some(crate::provider_dialog::PointerAction::ConfirmCrew) => {
                             let Some(confirmation) = dialog.confirmation.take() else {
@@ -3659,6 +3763,18 @@ impl Ui {
                             };
                             let model_id = confirmation.model_id;
                             *dialogs.provider_dialog = None;
+                            if pick_target {
+                                if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                    crate::settings::apply_picked_new_session_model(
+                                        settings,
+                                        display_preferences,
+                                        "crewrouter",
+                                        &model_id,
+                                        status,
+                                    );
+                                }
+                                return;
+                            }
                             let workspace_key =
                                 crate::slash_support::workspace_preference_key(workspace);
                             if right.dialog_owner_is_main(dialogs.top_dialog) {
@@ -3678,6 +3794,23 @@ impl Ui {
                             *status = "已取消 CrewRouter 路由变更".to_owned();
                         }
                         Some(crate::provider_dialog::PointerAction::CommitModel) => {
+                            if pick_target {
+                                if let Some((provider_id, model_id)) =
+                                    crate::provider_dialog::selected_model(dialog)
+                                {
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(settings) = dialogs.settings_dialog.as_mut() {
+                                        crate::settings::apply_picked_new_session_model(
+                                            settings,
+                                            display_preferences,
+                                            &provider_id,
+                                            &model_id,
+                                            status,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                             if let Some(option) = dialog.current() {
                                 let provider_id = option.id.clone();
                                 let model_id = dialog
@@ -3808,6 +3941,14 @@ impl Ui {
                         status,
                         &mut daemon_action,
                     );
+                    open_new_session_model_picker(
+                        dialogs.settings_dialog.as_ref(),
+                        dialogs.provider_dialog,
+                        dialogs.dialog_stack,
+                        dialogs.provider_jobs,
+                        dialogs.scope,
+                        dialogs.logged_in,
+                    );
                     let previous_effective = if main_owner {
                         previous_permission
                     } else {
@@ -3861,6 +4002,14 @@ impl Ui {
                         &mut daemon_action,
                     )
                 {
+                    open_new_session_model_picker(
+                        dialogs.settings_dialog.as_ref(),
+                        dialogs.provider_dialog,
+                        dialogs.dialog_stack,
+                        dialogs.provider_jobs,
+                        dialogs.scope,
+                        dialogs.logged_in,
+                    );
                     let previous_effective = if main_owner {
                         previous_permission
                     } else {

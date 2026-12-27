@@ -758,6 +758,27 @@ pub(super) fn provider_options(
         .collect()
 }
 
+/// Current highlighted selection as `(provider_id, model_id)` when the dialog points at a
+/// concrete model (CrewRouter drill-down or a saved provider's model pane).
+pub(super) fn selected_model(dialog: &view::ProviderDialog) -> Option<(String, String)> {
+    let option = dialog.current()?;
+    if option.id == blora_catalog::ADD_PROVIDER_ID {
+        return None;
+    }
+    if option.id == "crewrouter" {
+        let model = dialog
+            .filtered_crew_models()
+            .nth(dialog.crew_model_selected)
+            .filter(|model| model.provider_enabled && !model.is_hidden)?;
+        return Some(("crewrouter".to_owned(), model.model_id.clone()));
+    }
+    if dialog.pane != view::ProviderPane::Models {
+        return None;
+    }
+    let model = dialog.current_models().get(dialog.model_selected)?;
+    Some((option.id.clone(), model.id.clone()))
+}
+
 pub(super) fn models_for_provider(id: &str) -> Vec<view::ModelOption> {
     let catalog_id = id.trim();
     let from_catalog = blora_catalog::cached_catalog()
@@ -1017,7 +1038,7 @@ pub(super) fn commit_provider_dialog(
 mod escape_tests {
     use super::{
         CrewEnterAction, KeyAction, PointerAction, ProviderEscapeAction, crew_enter_action,
-        escape_action, key_action, pointer_action, refresh_preserving_navigation,
+        escape_action, key_action, pointer_action, refresh_preserving_navigation, selected_model,
     };
     use crate::view::{CrewNav, ProviderDialog, ProviderOption, ProviderPane};
 
@@ -1060,6 +1081,54 @@ mod escape_tests {
             "starred_models": [], "total_models": 1
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn selected_model_reports_crewrouter_and_saved_provider_choices_for_default_pick() {
+        // CrewRouter drill-down: the highlighted crew model is reported.
+        let mut crew = dialog();
+        crew.crew_filter.clear();
+        crew.crew_library = Some(library());
+        crew.pane = ProviderPane::Models;
+        crew.crew_model_selected = 1;
+        assert_eq!(
+            selected_model(&crew),
+            Some(("crewrouter".to_owned(), "model-two".to_owned()))
+        );
+
+        // Saved provider: only the model pane yields a pick (provider list alone does not).
+        let mut saved = dialog();
+        saved.options = vec![ProviderOption {
+            id: "openai".to_owned(),
+            display: "OpenAI".to_owned(),
+            hint: String::new(),
+            available: true,
+            models: vec![crate::view::ModelOption {
+                id: "gpt-4o".to_owned(),
+                display: "GPT-4o".to_owned(),
+                hint: String::new(),
+                selectable: true,
+                team_id: None,
+                provider_id: None,
+                price_hint: String::new(),
+                performance_hint: String::new(),
+                description: String::new(),
+                starred: false,
+                model: None,
+            }],
+        }];
+        saved.pane = ProviderPane::Providers;
+        assert_eq!(selected_model(&saved), None);
+        saved.pane = ProviderPane::Models;
+        assert_eq!(
+            selected_model(&saved),
+            Some(("openai".to_owned(), "gpt-4o".to_owned()))
+        );
+
+        // The "+ add provider" row never yields a pickable model.
+        let mut add = saved.clone();
+        add.options[0].id = blora_catalog::ADD_PROVIDER_ID.to_owned();
+        assert_eq!(selected_model(&add), None);
     }
 
     #[test]

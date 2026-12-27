@@ -283,18 +283,13 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
         &self,
         defaults: &blora_storage::NewSessionDefaults,
     ) -> Result<blora_storage::NewSessionDefaults, String> {
-        // Model input from the TUI editor is a single string such as `crewrouter/gpt-5`.
-        let model_text = if defaults.model.trim().is_empty() {
-            String::new()
-        } else if defaults.provider.trim().is_empty() {
-            defaults.model.trim().to_owned()
-        } else {
-            format!("{}/{}", defaults.provider.trim(), defaults.model.trim())
-        };
+        // Send provider and model separately so model ids containing `/` (CrewRouter style)
+        // are preserved intact by the daemon.
         self.update_new_session_defaults(
             defaults.mode.trim(),
             defaults.permission_mode.trim(),
-            &model_text,
+            defaults.provider.trim(),
+            defaults.model.trim(),
         )
         .map(|p| blora_storage::NewSessionDefaults {
             mode: p.new_session_mode,

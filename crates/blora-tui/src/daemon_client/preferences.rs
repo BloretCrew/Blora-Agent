@@ -69,6 +69,7 @@ impl DaemonClient {
         &self,
         mode: &str,
         permission_mode: &str,
+        provider: &str,
         model: &str,
     ) -> Result<TuiPreferences, DaemonClientError> {
         self.post_json(
@@ -76,6 +77,7 @@ impl DaemonClient {
             &serde_json::json!({
                 "new_session_mode": mode,
                 "new_session_permission_mode": permission_mode,
+                "new_session_provider": provider,
                 "new_session_model": model,
             }),
         )
