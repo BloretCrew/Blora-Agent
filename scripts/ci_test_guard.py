@@ -25,8 +25,9 @@ def strip_ansi(text: str) -> str:
 
 
 def emit_error(title: str, body: str) -> None:
-    body = strip_ansi(body)[:8000]
-    esc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    body = strip_ansi(body)[:1400]
+    body = "".join(c for c in body if c == "\n" or (c.isprintable() and c not in "\r\t"))
+    esc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:1800]
     safe_title = title.replace("%", "%25").replace("\n", " ")
     print(f"::error title={safe_title}::{esc}", flush=True)
 
@@ -121,21 +122,12 @@ def add_test_args(cmd, serial):
 
 def summarize(log_paths, stall_notes):
     failures_by_bin = []
-    reason_counts = Counter()
-    detail_blocks = []
+    failed_names = []
+    detail_by_name = {}
     for path in log_paths:
         if not os.path.exists(path):
             continue
         text = strip_ansi(open(path, "r", encoding="utf-8", errors="replace").read())
-        for marker in ("\nfailures:\n\n", "\nfailures:\n"):
-            idx = text.find(marker)
-            if idx != -1:
-                chunk = text[idx + len(marker):]
-                cut = chunk.find("\nfailures:\n")
-                if cut != -1:
-                    chunk = chunk[:cut]
-                detail_blocks.append(chunk[:3500])
-                break
         target = ""
         for line in text.splitlines():
             s = line.strip()
@@ -143,34 +135,31 @@ def summarize(log_paths, stall_notes):
                 target = s
             if s.startswith("test result: FAILED"):
                 failures_by_bin.append(f"{target} => {s}")
-        for block in text.split("---- "):
-            m = re.match(r"\S+::\S+|\S+ stdout ----", block)
-            lines = block.splitlines()
-            if not lines or "stdout ----" not in lines[0]:
+        for name in re.findall(r"^test (\S+) \.\.\. FAILED\b", text, re.M):
+            if name not in failed_names:
+                failed_names.append(name)
+        for name in failed_names:
+            if name in detail_by_name:
                 continue
-            test_name = lines[0].split()[0]
-            for i, ln in enumerate(lines):
-                if "panicked at " in ln:
-                    loc = ln.split("panicked at ", 1)[1].strip()
-                    body = [x.strip() for x in lines[i + 1 : i + 5] if x.strip()]
-                    if not body:
-                        continue
-                    msg = body[0]
-                    extra = ""
-                    if len(body) >= 3 and body[1].startswith("left:") and body[2].startswith("right:"):
-                        extra = f" [{body[1]}; {body[2]}]"
-                    elif len(body) >= 2 and body[1].startswith("left:"):
-                        extra = f" [{body[1]}]"
-                    key = f"{loc}: {msg}{extra} ({test_name})"
-                    reason_counts[key] += 1
-                    break
+            marker = f"---- {name} stdout ----"
+            idx = text.find(marker)
+            if idx != -1:
+                chunk = text[idx + len(marker):]
+                end_idx = chunk.find("\n---- ")
+                if end_idx != -1:
+                    chunk = chunk[:end_idx]
+                cut = chunk.find("\nfailures:\n")
+                if cut != -1:
+                    chunk = chunk[:cut]
+                lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+                detail_by_name[name] = "\n".join(lines[:10])[:900]
     if failures_by_bin:
-        emit_error("failed test binaries", "\n".join(failures_by_bin[:20]))
-    if reason_counts:
-        top = [f"{cnt:4d}  {key}" for key, cnt in reason_counts.most_common(15)]
-        emit_error("top failure reasons", "\n".join(top))
-    if detail_blocks:
-        emit_error("test failure details", "\n---\n".join(detail_blocks[:3]))
+        emit_error("failed test binaries", "\n".join(failures_by_bin[:15]))
+    if failed_names:
+        emit_error("failed test names", "\n".join(failed_names[:20]))
+    for name in failed_names[:5]:
+        if name in detail_by_name:
+            emit_error(f"failure: {name}", detail_by_name[name])
     for note in stall_notes:
         emit_error("test watchdog stall", note)
 

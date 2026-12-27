@@ -101,7 +101,7 @@ jobs:
           systemd-analyze verify contrib/systemd/blora-daemon.service
           systemd-analyze security --offline=yes --no-pager --threshold=40 contrib/systemd/blora-daemon.service
       - name: Verify Windows daemon owner-only ACL
-        if: runner.os == 'Windows'
+        if: ${{ always() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -136,7 +136,7 @@ jobs:
           } catch {
             $line = $_.InvocationInfo.ScriptLineNumber
             $msg = ($_.Exception.Message -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A')
-            if ($msg.Length -gt 4000) { $msg = $msg.Substring($msg.Length - 4000) }
+            if ($msg.Length -gt 1400) { $msg = $msg.Substring(0, 1400) }
             Write-Output "::error title=Windows owner-only ACL step failed::line $line : $msg"
             exit 1
           }
