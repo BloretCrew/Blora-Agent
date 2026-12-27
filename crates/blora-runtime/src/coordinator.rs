@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use blora_context::{
-    CompileOptions, EnvSnapshot, compile_messages_with_options, compile_messages_with_tools,
-    estimate_messages,
+    CompileOptions, EnvSnapshot, compile_messages_with_options, estimate_messages,
 };
 use blora_events::{
     AssistantDelta, AssistantMessageCompleted, AssistantReasoning, ContextSnapshotCreated,

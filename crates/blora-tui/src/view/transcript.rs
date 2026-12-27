@@ -2914,6 +2914,8 @@ mod tests {
                 platform: "qq".to_owned(),
                 chat_type: "group".to_owned(),
                 guide: Some("写<@openid>提及".to_owned()),
+                dm_authorized: false,
+                is_owner: false,
             };
             proj.transcript.push(blora_session::TranscriptItem::User {
                 text: blora_types::im_sender::encode_prompt(&meta, body),

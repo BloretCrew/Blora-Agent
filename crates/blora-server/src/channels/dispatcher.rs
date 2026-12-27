@@ -390,6 +390,8 @@ async fn handle_message(
                 "这是IM群聊消息。name是发言者昵称，id是其openid；回复中如需主动@某人，在文本里写<@其openid>即可。"
                     .to_owned(),
             ),
+            dm_authorized: is_dm_authorized(&cfg, &mgr.pairing, &msg.user_id),
+            is_owner: false,
         };
         blora_types::im_sender::encode_prompt(&meta, &trimmed)
     } else {
@@ -804,6 +806,18 @@ async fn ensure_session(
     msg: &InboundMessage,
 ) -> Result<SessionId, String> {
     let title = channel_session_title(cfg, msg);
+    let memory_scope = format!("im:{}:{}", msg.channel_id, msg.user_id);
+    let dm_authorized = is_dm_authorized(cfg, &mgr.pairing, &msg.user_id);
+    let im_ctx_json = serde_json::json!({
+        "platform": msg.platform,
+        "chat_type": if msg.chat_type == ChatType::Group { "group" } else { "dm" },
+        "user_id": msg.user_id,
+        "user_name": if has_known_name(msg) { sender_label(msg) } else { String::new() },
+        "dm_authorized": dm_authorized,
+        "is_owner": false,
+    })
+    .to_string();
+
     if let Some(existing) = mgr.sessions.get(session_key)
         && let Ok(sid) = SessionId::parse(&existing)
     {
@@ -813,17 +827,23 @@ async fn ensure_session(
             let runtime = app_state.runtime.clone();
             let sid_c = sid.clone();
             let title_c = title.clone();
+            let scope_c = memory_scope.clone();
+            let ctx_c = im_ctx_json.clone();
             move || {
                 runtime.show_session(&sid_c).map(|p| {
+                    let exists = p.session.is_some();
                     let existing_title = p
                         .session
                         .as_ref()
                         .and_then(|s| s.title.as_deref())
                         .unwrap_or("");
-                    if p.session.is_some() && known_name && existing_title != title_c {
+                    if exists && known_name && existing_title != title_c {
                         let _ = runtime.set_session_title(&sid_c, &title_c, false);
                     }
-                    p.session.is_some()
+                    if exists {
+                        let _ = runtime.set_session_im_context(&sid_c, &scope_c, &ctx_c);
+                    }
+                    exists
                 })
             }
         })
@@ -842,12 +862,14 @@ async fn ensure_session(
     let created = tokio::task::spawn_blocking({
         let runtime = app_state.runtime.clone();
         move || {
-            runtime.create_session(CreateSession {
+            let id = runtime.create_session(CreateSession {
                 title: Some(title),
                 workspace_path,
                 mode: Mode::Agent,
                 parent_session_id: None,
-            })
+            })?;
+            runtime.set_session_im_context(&id, &memory_scope, &im_ctx_json)?;
+            Ok::<SessionId, blora_types::BloraError>(id)
         }
     })
     .await

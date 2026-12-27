@@ -539,7 +539,7 @@ impl Runtime {
                     crate::plugins::execute(backend, plugins, name, &arguments)
                 }
                 "remember" | "recall" | "forget" => {
-                    self.memory_tool(&call.name, workspace, &arguments)
+                    self.memory_tool(session_id, &call.name, workspace, &arguments)
                 }
                 "ask_user" => {
                     let questions = crate::input::normalize_questions(&arguments)?;
