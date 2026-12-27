@@ -682,6 +682,11 @@ fn run_ws_session_blocking(
         Some(u) => u.to_owned(),
         None => api.gateway_url()?,
     };
+    tracing::info!(
+        channel_id = %ctx.channel_id,
+        ws_url = %ws_url,
+        "QQ 正在连接 WebSocket 网关"
+    );
     let access_token = api.access_token(false)?;
     let conn = connect_ws(&ws_url, &[], 16 * 1024 * 1024).map_err(|e| AdapterError {
         message: format!("连接 QQ WebSocket 失败: {e}"),
@@ -781,10 +786,20 @@ fn run_ws_session_blocking(
                                         Some((sid.to_owned(), seq));
                                 }
                                 last_ack = Instant::now();
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    session_id = nonempty_str(&d, "session_id").unwrap_or(""),
+                                    last_seq = last_seq,
+                                    "QQ 网关 READY（登录成功）"
+                                );
                                 ctx.set_status(ChannelState::Online, None);
                             }
                             "RESUMED" => {
                                 last_ack = Instant::now();
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    "QQ 网关 RESUMED（会话恢复成功）"
+                                );
                                 ctx.set_status(ChannelState::Online, None);
                             }
                             "GROUP_AT_MESSAGE_CREATE"
@@ -827,7 +842,15 @@ fn run_ws_session_blocking(
                                     "QQ 收到群/好友关系或开关事件"
                                 );
                             }
-                            _ => {}
+                            _ => {
+                                if !t.is_empty() {
+                                    tracing::info!(
+                                        channel_id = %ctx.channel_id,
+                                        event = t,
+                                        "QQ 收到其它网关事件（未进入消息处理分支）"
+                                    );
+                                }
+                            }
                         }
                     }
                     7 => {
@@ -861,6 +884,12 @@ fn run_ws_session_blocking(
                     .as_ref()
                     .map(|f| f.reason.to_string())
                     .unwrap_or_default();
+                tracing::warn!(
+                    channel_id = %ctx.channel_id,
+                    code,
+                    reason = %reason,
+                    "QQ WebSocket 收到关闭帧"
+                );
                 let _ = ws.close(None);
                 return Err(classify_ws_close(code, &reason, &shared.session));
             }
