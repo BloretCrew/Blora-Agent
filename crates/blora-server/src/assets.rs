@@ -332,6 +332,18 @@ mod tests {
     }
 
     #[test]
+    fn embedded_web_exposes_connect_command_center() {
+        assert!(super::INDEX_HTML.contains("data-open-connect"));
+        assert!(super::INDEX_HTML.contains("/blora-local-adapter.js"));
+        assert!(super::BLORA_AGENT_JS.contains("if (command === 'connect')"));
+        assert!(super::BLORA_AGENT_JS.contains("async openConnectCenter("));
+        assert!(super::BLORA_AGENT_JS.contains("'/api/connector/pair'"));
+        assert!(super::BLORA_AGENT_JS.contains("'/api/connector/status'"));
+        assert!(super::BLORA_AGENT_JS.contains("'/api/crewrouter/oauth/device'"));
+        assert!(super::BLORA_AGENT_CSS.contains(".ba-connect-center"));
+    }
+
+    #[test]
     fn static_assets_support_etag_and_304_not_modified() {
         let body = "console.log('ok');";
         let etag = asset_etag(body);

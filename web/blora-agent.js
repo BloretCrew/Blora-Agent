@@ -660,6 +660,10 @@
           this.toggleContextPanel(true);
           return;
         }
+        if (button.hasAttribute('data-open-connect')) {
+          this.openConnectCenter();
+          return;
+        }
         if (button.dataset.pick) {
           const picker = document.createElement("input");
           picker.type = "file";
@@ -2743,6 +2747,629 @@
       });
       await Promise.all([reload(), refreshSudo()]);
       if (!closed && add.getAttribute('aria-expanded') === 'false' && !this.connectors.some(c => c.status === 'active')) showForm(true);
+    },
+
+    async openConnectCenter(initialAction = '') {
+      if (typeof Dialog === 'undefined') return;
+      if (this._connectCenterOpening) return;
+      if (this._connectCenterModal) return;
+      this._connectCenterOpening = true;
+      try { await window.customElements?.whenDefined?.('blora-dialog'); } catch (_) {}
+      this._connectCenterOpening = false;
+      const escape = Dom.escapeHtml;
+      const page = this;
+      const modal = Dialog.showModal({
+        title: t('连接 CrewRouter'),
+        width: 680,
+        content: `<div class="ba-connect-center" data-connect-root>
+          <div class="ba-connect-notice" data-connect-notice role="status" aria-live="polite" hidden></div>
+          <section class="ba-connect-card">
+            <div class="ba-connect-card__head"><strong>${t('模型接入')}</strong></div>
+            <div class="ba-connect-status" data-connect-model-status role="status"></div>
+            <p class="ba-connect-hint">${t('配置本机调用模型使用的 CrewRouter 服务；用 CrewRouter 登录可同时启用模型调用与远程连接。')}</p>
+            <div class="ba-connect-actions" data-connect-model-actions></div>
+            <div class="ba-connect-panel" data-connect-model-panel hidden></div>
+          </section>
+          <section class="ba-connect-card">
+            <div class="ba-connect-card__head"><strong>${t('远程连接')}</strong></div>
+            <div class="ba-connect-status" data-connect-remote-status role="status"></div>
+            <div class="ba-connect-detail" data-connect-remote-detail></div>
+            <p class="ba-connect-hint">${t('将本机 Blora 作为连接器接入 CrewRouter，之后即可在其他设备的网页端选择本机运行。')}</p>
+            <div class="ba-connect-actions" data-connect-remote-actions></div>
+            <div class="ba-connect-panel" data-connect-remote-panel hidden></div>
+          </section>
+        </div>`,
+        footer: `<button type="button" class="blora-button" data-variant="outline" data-connect-close>${t('关闭')}</button>`,
+      });
+      const element = modal.element;
+      this._connectCenterModal = modal;
+
+      let closed = false;
+      let cleaned = false;
+      let modelLoaded = false;
+      let model = { connected: false, base_url: null, has_api_key: false };
+      let remote = null;
+      let starTick = 0;
+      let activeModelPanel = '';
+      let activeRemotePanel = false;
+      let oauthRunId = 0;
+      let oauthSession = null;
+      let modelActionSignature = '';
+      let remoteActionSignature = '';
+      let remoteDetailSignature = '';
+      const followUpTimers = new Set();
+
+      const q = selector => element.querySelector(selector);
+      const later = (fn, ms) => {
+        const timer = setTimeout(() => {
+          followUpTimers.delete(timer);
+          if (!closed) fn();
+        }, ms);
+        followUpTimers.add(timer);
+        return timer;
+      };
+
+      const request = async (path, options = {}) => {
+        const headers = await this.csrfHeaders({
+          ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(options.headers || {}),
+        });
+        const response = await fetch(path, { credentials: 'same-origin', ...options, headers });
+        const text = await response.text();
+        let data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch (_) { data = null; }
+        }
+        if (!response.ok) {
+          const rawMessage = (data && typeof data === 'object' && (data.message || data.error)) || text.trim();
+          const message = (response.status === 403 || rawMessage === 'forbidden')
+            ? t('当前 daemon 已开启访问令牌鉴权，Web 连接接口拒绝访问')
+            : (rawMessage || `HTTP ${response.status}`);
+          const error = new Error(message);
+          error.status = response.status;
+          throw error;
+        }
+        return data;
+      };
+
+      const showNotice = (text, tone = 'normal') => {
+        const notice = q('[data-connect-notice]');
+        if (!notice) return;
+        notice.hidden = false;
+        notice.dataset.tone = tone;
+        notice.textContent = text;
+      };
+
+      const setPanelError = (selector, message) => {
+        const box = q(selector);
+        if (!box) return;
+        box.hidden = !message;
+        box.textContent = message || '';
+      };
+
+      const withBusy = async (button, busyText, task) => {
+        const previousDisabled = button?.disabled;
+        const previousHtml = button?.innerHTML;
+        if (button) {
+          button.disabled = true;
+          button.innerHTML = `<span data-connect-star>${bloraStar(starTick)}</span> ${escape(busyText)}`;
+        }
+        try {
+          return await task();
+        } finally {
+          if (button && !closed) {
+            button.disabled = !!previousDisabled;
+            button.innerHTML = previousHtml || '';
+          }
+        }
+      };
+
+      const modelActions = () => {
+        if (!model.connected) {
+          return [
+            { act: 'model-login', label: t('用 CrewRouter 登录'), variant: 'primary' },
+            { act: 'model-key', label: t('使用 API Key 配置模型'), variant: 'outline' },
+          ];
+        }
+        return [
+          { act: 'model-browse', label: t('浏览模型库'), variant: 'outline' },
+          { act: 'model-key', label: t('更换 API Key / 重新配置'), variant: 'outline' },
+          { act: 'model-login', label: t('重新用 CrewRouter 登录'), variant: 'outline' },
+          { act: 'model-disconnect', label: t('断开模型接入'), variant: 'danger' },
+        ];
+      };
+
+      const remoteActions = () => {
+        if (!remote?.paired) {
+          return [
+            { act: 'remote-pair', label: t('配对 CrewRouter'), variant: 'primary' },
+            { act: 'remote-refresh', label: t('刷新状态'), variant: 'outline' },
+          ];
+        }
+        return [
+          { act: 'remote-reconnect', label: remote.connected ? t('重新连接') : t('立即重连'), variant: 'primary' },
+          { act: 'remote-pair', label: t('重新配对 CrewRouter'), variant: 'outline' },
+          { act: 'remote-refresh', label: t('刷新状态'), variant: 'outline' },
+          { act: 'remote-unpair', label: t('注销本地凭据'), variant: 'danger' },
+        ];
+      };
+
+      const renderModel = (force = false) => {
+        const statusHost = q('[data-connect-model-status]');
+        const actionsHost = q('[data-connect-model-actions]');
+        if (!statusHost || !actionsHost) return;
+        const signature = JSON.stringify([modelLoaded, model.connected, model.has_api_key]);
+        if (!force && signature === modelActionSignature) return;
+        modelActionSignature = signature;
+        if (!modelLoaded) {
+          statusHost.innerHTML = `<span data-connect-star>${bloraStar(starTick)}</span> ${escape(t('正在读取模型配置…'))}`;
+        } else if (model.connected) {
+          const modeText = model.has_api_key ? 'API Key' : t('OAuth 登录');
+          statusHost.innerHTML = `<span class="ba-connect-badge" data-tone="normal">${t('已连接')}</span><span class="ba-connect-status__detail">${escape(model.base_url || '')} · ${escape(modeText)}</span>`;
+        } else {
+          statusHost.innerHTML = `<span class="ba-connect-badge" data-tone="muted">${t('未连接')}</span><span class="ba-connect-status__detail">${escape(t('尚未接入 CrewRouter 模型服务'))}</span>`;
+        }
+        actionsHost.innerHTML = modelActions().map(item =>
+          `<button type="button" class="blora-button" data-variant="${item.variant}" data-size="sm" data-act="${item.act}">${escape(item.label)}</button>`
+        ).join('');
+      };
+
+      const remoteBadge = () => {
+        if (!remote) return { tone: 'busy', label: t('正在读取连接器状态…'), busy: true };
+        const state = String(remote.state || (remote.paired ? 'offline' : 'unpaired'));
+        if (remote.paired && (remote.connected || state === 'online')) return { tone: 'normal', label: t('在线'), busy: false };
+        if (state === 'connecting') return { tone: 'busy', label: t('连接中'), busy: true };
+        if (state === 'reconnecting') {
+          const attempt = Number(remote.reconnectAttempt || 0);
+          return { tone: 'busy', label: attempt > 0 ? `${t('重连中')}（${t('第')} ${attempt} ${t('次尝试')}）` : t('重连中'), busy: true };
+        }
+        if (state === 'revoked') return { tone: 'danger', label: t('凭据已失效'), busy: false };
+        if (state === 'error') return { tone: 'danger', label: t('连接异常'), busy: false };
+        if (state === 'paused') return { tone: 'muted', label: t('已暂停'), busy: false };
+        if (remote.paired) return { tone: 'danger', label: t('离线'), busy: false };
+        return { tone: 'muted', label: t('未配对'), busy: false };
+      };
+
+      const formatWhen = (value) => {
+        if (!value) return '';
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+      };
+
+      const renderRemote = (force = false) => {
+        const statusHost = q('[data-connect-remote-status]');
+        const detailHost = q('[data-connect-remote-detail]');
+        const actionsHost = q('[data-connect-remote-actions]');
+        if (!statusHost || !detailHost || !actionsHost) return;
+        const actionSignature = JSON.stringify([!!remote?.paired, !!remote?.connected]);
+        const detailSignature = remote ? JSON.stringify(remote) : 'none';
+        if (force || detailSignature !== remoteDetailSignature) {
+          remoteDetailSignature = detailSignature;
+          const badge = remoteBadge();
+          statusHost.innerHTML = `<span class="ba-connect-badge" data-tone="${badge.tone}">${badge.busy ? `<span data-connect-star>${bloraStar(starTick)}</span> ` : ''}${escape(badge.label)}</span>`
+            + (remote?.server || remote?.wsUrl ? `<span class="ba-connect-status__detail">${escape(remote.server || remote.wsUrl)}</span>` : '');
+          if (!remote || (!remote.paired && !remote.lastError)) {
+            detailHost.innerHTML = '';
+          } else {
+            const rows = [];
+            const add = (label, value, danger = false) => {
+              if (value === undefined || value === null || value === '') return;
+              rows.push(`<span>${escape(label)}</span><span${danger ? ' class="ba-connect-error"' : ''}>${escape(String(value))}</span>`);
+            };
+            add(t('设备名称'), remote.name);
+            add('Connector ID', remote.connectorId);
+            add('Token', remote.tokenPreview);
+            add(t('最近心跳'), formatWhen(remote.lastHeartbeatAt));
+            add(t('配置文件'), remote.configPath);
+            add(t('最近错误'), remote.lastError, true);
+            detailHost.innerHTML = `<div class="ba-connect-detail__grid">${rows.join('')}</div>`;
+          }
+        }
+        if (force || actionSignature !== remoteActionSignature) {
+          remoteActionSignature = actionSignature;
+          actionsHost.innerHTML = remoteActions().map(item =>
+            `<button type="button" class="blora-button" data-variant="${item.variant}" data-size="sm" data-act="${item.act}">${escape(item.label)}</button>`
+          ).join('');
+        }
+      };
+
+      const loadModel = async () => {
+        model = await request('/api/crewrouter/connection');
+        modelLoaded = true;
+        renderModel();
+      };
+
+      const loadRemote = async () => {
+        remote = await request('/api/connector/status');
+        renderRemote();
+      };
+
+      const defaultServer = () => model.base_url || remote?.server || 'https://crewrouter.com';
+
+      const closeModelPanel = () => {
+        oauthRunId++;
+        if (oauthSession?.timer) clearTimeout(oauthSession.timer);
+        oauthSession = null;
+        activeModelPanel = '';
+        const panel = q('[data-connect-model-panel]');
+        if (panel) { panel.hidden = true; panel.innerHTML = ''; }
+      };
+
+      const closeRemotePanel = () => {
+        activeRemotePanel = false;
+        const panel = q('[data-connect-remote-panel]');
+        if (panel) { panel.hidden = true; panel.innerHTML = ''; }
+      };
+
+      const scheduleOAuthPoll = (session, delay) => {
+        session.timer = setTimeout(() => pollOAuth(session), delay);
+      };
+
+      const finishOAuth = async (session, statusText, tone = 'normal') => {
+        if (session.timer) clearTimeout(session.timer);
+        if (oauthSession === session) oauthSession = null;
+        const statusEl = q('[data-oauth-status]');
+        if (statusEl && session.run === oauthRunId && !closed) {
+          statusEl.textContent = statusText;
+          statusEl.dataset.tone = tone === 'danger' ? 'danger' : tone;
+        }
+      };
+
+      async function pollOAuth(session) {
+        if (closed || oauthSession !== session || session.run !== oauthRunId) return;
+        if (Date.now() >= session.deadline) {
+          oauthSession = null;
+          const statusEl = q('[data-oauth-status]');
+          if (statusEl) statusEl.textContent = t('设备码已过期，请重新点击「开始登录」');
+          return;
+        }
+        try {
+          const result = await request('/api/crewrouter/oauth/poll', {
+            method: 'POST',
+            body: JSON.stringify({ base_url: session.baseUrl, device: session.device }),
+          });
+          if (closed || oauthSession !== session || session.run !== oauthRunId) return;
+          session.failures = 0;
+          if (result?.status === 'authorized') {
+            if (session.timer) clearTimeout(session.timer);
+            oauthSession = null;
+            const lines = [t('CrewRouter 登录成功，模型接入已启用')];
+            let noticeTone = 'success';
+            if (result.connector) lines.push(`${t('远程连接器')}：${result.connector}`);
+            if (result.connector_error) {
+              lines.push(`${t('模型已连接，但远程连接器自动注册未完成')}\n${result.connector_error}\n${t('可在下方「远程连接」中手动配对。')}`);
+              noticeTone = 'warning';
+            }
+            closeModelPanel();
+            await Promise.allSettled([loadModel(), loadRemote(), page.loadModels()]);
+            page.loadConnectors(true);
+            showNotice(lines.join('\n'), noticeTone);
+            return;
+          }
+          if (result?.status === 'slow_down') session.intervalMs += 5000;
+          scheduleOAuthPoll(session, session.intervalMs);
+        } catch (error) {
+          if (closed || oauthSession !== session || session.run !== oauthRunId) return;
+          const status = Number(error?.status || 0);
+          session.failures = (session.failures || 0) + 1;
+          if ((status >= 400 && status < 500 && status !== 429) || session.failures >= 5) {
+            await finishOAuth(session, `${t('授权轮询失败')}：${error.message}`, 'danger');
+            return;
+          }
+          scheduleOAuthPoll(session, Math.min(session.intervalMs * 2, 20000));
+        }
+      }
+
+      const openModelPanel = (kind) => {
+        closeRemotePanel();
+        closeModelPanel();
+        activeModelPanel = kind;
+        const panel = q('[data-connect-model-panel]');
+        if (!panel) return;
+        const server = defaultServer();
+        if (kind === 'oauth') {
+          panel.innerHTML = `<form class="ba-connect-form" data-oauth-form>
+            <p class="ba-connect-hint">${t('设备码授权一次完成模型登录；若授权包含 connector:manage 权限，还会自动注册并上线本机远程连接器。')}</p>
+            <div class="form-group">
+              <label for="baConnectOauthServer">${t('服务端地址')}</label>
+              <input id="baConnectOauthServer" class="blora-input input" type="url" data-oauth-server required autocomplete="off" value="${escape(server)}" placeholder="https://crewrouter.com">
+            </div>
+            <div class="ba-connect-actions">
+              <button type="submit" class="blora-button" data-variant="primary" data-size="sm" data-oauth-submit>${t('开始登录')}</button>
+              <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-panel-cancel>${t('收起')}</button>
+            </div>
+            <div class="ba-oauth-box" data-oauth-box hidden></div>
+            <div class="ba-connect-panel-error" data-oauth-error role="alert" hidden></div>
+          </form>`;
+          panel.hidden = false;
+          const form = panel.querySelector('[data-oauth-form]');
+          const box = panel.querySelector('[data-oauth-box]');
+          form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            setPanelError('[data-oauth-error]', '');
+            const baseUrl = form.querySelector('[data-oauth-server]')?.value.trim().replace(/\/+$/, '') || '';
+            if (!/^https?:\/\//i.test(baseUrl)) {
+              setPanelError('[data-oauth-error]', t('请输入以 http:// 或 https:// 开头的服务端地址'));
+              return;
+            }
+            const submit = form.querySelector('[data-oauth-submit]');
+            try {
+              await withBusy(submit, t('正在申请设备码…'), async () => {
+                oauthRunId++;
+                const run = oauthRunId;
+                if (oauthSession?.timer) clearTimeout(oauthSession.timer);
+                oauthSession = null;
+                const device = await request('/api/crewrouter/oauth/device', {
+                  method: 'POST',
+                  body: JSON.stringify({ base_url: baseUrl }),
+                });
+                if (closed || run !== oauthRunId) return;
+                const verifyUrl = device.verification_uri_complete || device.verification_uri;
+                box.hidden = false;
+                box.innerHTML = `
+                  <p class="ba-connect-hint">${t('在浏览器打开授权页并确认下面的验证码；验证通过后此窗口会自动完成接入。')}</p>
+                  <div class="ba-connect-code-row">
+                    <code class="ba-connect-user-code">${escape(device.user_code || '')}</code>
+                    <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-oauth-copy>${t('复制验证码')}</button>
+                    <button type="button" class="blora-button" data-variant="secondary" data-size="sm" data-oauth-open>${t('打开授权页')}</button>
+                  </div>
+                  <p class="ba-connect-link"><a href="${escape(verifyUrl || '')}" target="_blank" rel="noopener noreferrer">${escape(verifyUrl || '')}</a></p>
+                  <div class="ba-connect-live" data-oauth-status><span data-connect-star>${bloraStar(starTick)}</span> <span data-oauth-waiting>${t('等待浏览器授权完成…')}</span></div>
+                  <div class="ba-connect-actions"><button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-oauth-stop>${t('取消等待')}</button></div>`;
+                const session = {
+                  run,
+                  baseUrl,
+                  device,
+                  timer: null,
+                  deadline: Date.now() + Math.max(60, Number(device.expires_in) || 600) * 1000,
+                  intervalMs: Math.max(2, Number(device.interval) || 5) * 1000,
+                  failures: 0,
+                };
+                oauthSession = session;
+                scheduleOAuthPoll(session, session.intervalMs);
+                box.querySelector('[data-oauth-copy]')?.addEventListener('click', async () => {
+                  try {
+                    await navigator.clipboard.writeText(device.user_code || '');
+                    window.app?.showToast?.(t('验证码已复制'), 'success');
+                  } catch (_) {
+                    showNotice(`${t('验证码')}：${device.user_code || ''}`, 'normal');
+                  }
+                });
+                box.querySelector('[data-oauth-open]')?.addEventListener('click', () => {
+                  if (verifyUrl) window.open(verifyUrl, '_blank', 'noopener,noreferrer');
+                });
+                box.querySelector('[data-oauth-stop]')?.addEventListener('click', () => {
+                  if (oauthSession === session) {
+                    if (session.timer) clearTimeout(session.timer);
+                    oauthSession = null;
+                  }
+                  const statusEl = box.querySelector('[data-oauth-status]');
+                  if (statusEl) statusEl.textContent = t('已停止等待本次授权，可重新点击「开始登录」');
+                });
+              });
+            } catch (error) {
+              setPanelError('[data-oauth-error]', error.message || String(error));
+            }
+          });
+        } else {
+          panel.innerHTML = `<form class="ba-connect-form" data-apikey-form>
+            <div class="form-group">
+              <label for="baConnectApiServer">${t('服务端地址')}</label>
+              <input id="baConnectApiServer" class="blora-input input" type="url" data-apikey-server required autocomplete="off" value="${escape(server)}" placeholder="https://crewrouter.com">
+            </div>
+            <div class="form-group">
+              <label for="baConnectApiKey">${t('API Key')}</label>
+              <input id="baConnectApiKey" class="blora-input input" type="password" data-apikey-value required autocomplete="off" placeholder="${escape(t('输入 CrewRouter API Key'))}">
+            </div>
+            <p class="ba-connect-hint">${t('保存前会验证实例连通性、模型列表及本人 Key 权限（需要 keys.read 与 keys.secret）；凭据仅写入本机配置。')}</p>
+            <div class="ba-connect-actions">
+              <button type="submit" class="blora-button" data-variant="primary" data-size="sm" data-apikey-submit>${t('保存并验证')}</button>
+              <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-panel-cancel>${t('收起')}</button>
+            </div>
+            <div class="ba-connect-panel-error" data-apikey-error role="alert" hidden></div>
+          </form>`;
+          panel.hidden = false;
+          const form = panel.querySelector('[data-apikey-form]');
+          form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            setPanelError('[data-apikey-error]', '');
+            const baseUrl = form.querySelector('[data-apikey-server]')?.value.trim().replace(/\/+$/, '') || '';
+            const apiKey = form.querySelector('[data-apikey-value]')?.value.trim() || '';
+            if (!apiKey) {
+              setPanelError('[data-apikey-error]', t('请输入 API Key'));
+              return;
+            }
+            try {
+              await withBusy(form.querySelector('[data-apikey-submit]'), t('正在验证…'), async () => {
+                await request('/api/crewrouter/connection', {
+                  method: 'POST',
+                  body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+                });
+                closeModelPanel();
+                await Promise.allSettled([loadModel(), this.loadModels()]);
+                showNotice(t('模型接入配置已保存并验证通过'), 'success');
+              });
+            } catch (error) {
+              setPanelError('[data-apikey-error]', error.message || String(error));
+            }
+          });
+        }
+        panel.querySelector('[data-panel-cancel]')?.addEventListener('click', closeModelPanel);
+        panel.querySelector('input')?.focus();
+      };
+
+      const openPairPanel = () => {
+        closeModelPanel();
+        activeRemotePanel = true;
+        const panel = q('[data-connect-remote-panel]');
+        if (!panel) return;
+        const server = remote?.server || defaultServer();
+        panel.innerHTML = `<form class="ba-connect-form" data-pair-form>
+          <p class="ba-connect-hint">${t('配对码在 CrewRouter 网页端的「本地连接器 → 添加设备」中生成，10 分钟内有效。')}</p>
+          <div class="form-group">
+            <label for="baConnectPairServer">${t('服务端地址')}</label>
+            <input id="baConnectPairServer" class="blora-input input" type="url" data-pair-server required autocomplete="off" value="${escape(server)}" placeholder="https://crewrouter.com">
+          </div>
+          <div class="form-group">
+            <label for="baConnectPairCode">${t('配对码')}</label>
+            <input id="baConnectPairCode" class="blora-input input" type="text" data-pair-code required autocomplete="off" placeholder="${escape(t('粘贴一次性配对码'))}">
+          </div>
+          <div class="form-group">
+            <label for="baConnectPairName">${t('设备名称')}</label>
+            <input id="baConnectPairName" class="blora-input input" type="text" maxlength="100" data-pair-name autocomplete="off" placeholder="${escape(t('留空默认使用主机名'))}" value="${escape(remote?.name || '')}">
+          </div>
+          <div class="ba-connect-actions">
+            <button type="submit" class="blora-button" data-variant="primary" data-size="sm" data-pair-submit>${t('完成配对并上线')}</button>
+            <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-panel-cancel>${t('收起')}</button>
+          </div>
+          <div class="ba-connect-panel-error" data-pair-error role="alert" hidden></div>
+        </form>`;
+        panel.hidden = false;
+        const form = panel.querySelector('[data-pair-form]');
+        form.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          setPanelError('[data-pair-error]', '');
+          const pairServer = form.querySelector('[data-pair-server]')?.value.trim().replace(/\/+$/, '') || '';
+          const code = form.querySelector('[data-pair-code]')?.value.trim() || '';
+          const name = form.querySelector('[data-pair-name]')?.value.trim() || '';
+          if (!/^https?:\/\//i.test(pairServer)) {
+            setPanelError('[data-pair-error]', t('请输入以 http:// 或 https:// 开头的服务端地址'));
+            return;
+          }
+          if (!code) {
+            setPanelError('[data-pair-error]', t('配对码不能为空'));
+            return;
+          }
+          try {
+            await withBusy(form.querySelector('[data-pair-submit]'), t('正在配对…'), async () => {
+              remote = await request('/api/connector/pair', {
+                method: 'POST',
+                body: JSON.stringify({ server: pairServer, code, ...(name ? { name } : {}) }),
+              });
+              renderRemote(true);
+              closeRemotePanel();
+              showNotice(t('配对成功，后台连接器正在上线…'), 'success');
+              this.loadConnectors(true);
+              later(() => loadRemote().catch(() => {}), 2000);
+              later(() => loadRemote().catch(() => {}), 5000);
+            });
+          } catch (error) {
+            setPanelError('[data-pair-error]', error.message || String(error));
+          }
+        });
+        panel.querySelector('[data-panel-cancel]')?.addEventListener('click', closeRemotePanel);
+        form.querySelector('[data-pair-code]')?.focus();
+      };
+
+      const handleAction = async (act, trigger) => {
+        try {
+          if (act === 'model-login') { openModelPanel('oauth'); return; }
+          if (act === 'model-key') { openModelPanel('apikey'); return; }
+          if (act === 'remote-pair') { openPairPanel(); return; }
+          if (act === 'model-browse') {
+            await this.loadModels();
+            element.close('open-models');
+            await this.openModelLibrary();
+            return;
+          }
+          if (act === 'model-disconnect') {
+            const ok = await Dialog.confirm(
+              t('断开模型接入'),
+              t('将删除本机保存的 CrewRouter 模型凭据，远程连接器凭据不受影响。确认断开？'),
+              { danger: true, confirmText: t('断开') },
+            );
+            if (!ok || closed) return;
+            await withBusy(trigger, t('正在断开…'), async () => {
+              await request('/api/crewrouter/connection', { method: 'DELETE' });
+              closeModelPanel();
+              await Promise.allSettled([loadModel(), this.loadModels()]);
+              renderModel(true);
+              showNotice(t('已断开模型接入'), 'success');
+            });
+            return;
+          }
+          if (act === 'remote-refresh') {
+            await withBusy(trigger, t('正在刷新…'), loadRemote);
+            return;
+          }
+          if (act === 'remote-reconnect') {
+            await withBusy(trigger, t('正在发起重连…'), async () => {
+              remote = await request('/api/connector/reconnect', { method: 'POST' });
+              renderRemote(true);
+              later(() => loadRemote().catch(() => {}), 2000);
+              later(() => loadRemote().catch(() => {}), 5000);
+            });
+            return;
+          }
+          if (act === 'remote-unpair') {
+            const ok = await Dialog.confirm(
+              t('注销本地凭据'),
+              t('将断开远程连接并删除本机保存的连接器凭据，再次远程使用需要重新配对。'),
+              { danger: true, confirmText: t('注销') },
+            );
+            if (!ok || closed) return;
+            await withBusy(trigger, t('正在注销…'), async () => {
+              await request('/api/connector/pair', { method: 'DELETE' });
+              closeRemotePanel();
+              await loadRemote();
+              this.loadConnectors(true);
+              showNotice(t('已注销本地连接器凭据'), 'success');
+            });
+          }
+        } catch (error) {
+          showNotice(error.message || String(error), 'danger');
+        }
+      };
+
+      element.addEventListener('click', (event) => {
+        const button = event.target.closest?.('[data-act]');
+        if (!button || button.disabled) return;
+        handleAction(button.dataset.act, button);
+      });
+      element.querySelector('[data-connect-close]')?.addEventListener('click', () => element.close('close'));
+
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        closed = true;
+        oauthRunId++;
+        if (oauthSession?.timer) clearTimeout(oauthSession.timer);
+        oauthSession = null;
+        clearInterval(starTimer);
+        clearInterval(statusTimer);
+        for (const timer of followUpTimers) clearTimeout(timer);
+        followUpTimers.clear();
+        if (this._connectCenterModal === modal) this._connectCenterModal = null;
+      };
+      element.addEventListener('blora-close', (event) => {
+        if (event.target === element) cleanup();
+      });
+
+      const starTimer = setInterval(() => {
+        starTick++;
+        const stars = element.querySelectorAll('[data-connect-star]');
+        for (const node of stars) node.textContent = bloraStar(starTick);
+        const remainingHost = element.querySelector('[data-oauth-remaining]');
+        if (remainingHost && oauthSession) {
+          const seconds = Math.max(0, Math.ceil((oauthSession.deadline - Date.now()) / 1000));
+          remainingHost.textContent = `${seconds}s`;
+        }
+      }, BA_LOADER_INTERVAL);
+      const statusTimer = setInterval(() => {
+        if (closed || document.hidden || oauthSession) return;
+        loadRemote().catch(() => {});
+      }, 5000);
+
+      renderModel(true);
+      renderRemote(true);
+      await Promise.allSettled([loadModel(), loadRemote()]);
+
+      if (!closed) {
+        const action = String(initialAction || '').trim().toLowerCase();
+        if (action === 'login' || action === 'oauth') openModelPanel('oauth');
+        else if (action === 'key' || action === 'apikey') openModelPanel('apikey');
+        else if (action === 'pair' || action === 'remote') openPairPanel();
+      }
     },
 
     async loadHistory() {
@@ -5071,8 +5698,12 @@
         this.messages.push({ role: 'system', content });
         this.renderThread();
       };
-      const help = t('可用命令：\n/cancel 或 /stop 停止当前运行\n/new 或 /clear 新会话\n/model <名称或 ID> 切换模型\n/permission <auto|acceptEdits|default|plan|bypassPermissions> 设置运行权限\n/status 查看当前状态\n其他 ba 命令（/fork、/archive 等）暂不支持 CR 本机会话，请在本机 TUI 使用。');
+      const help = t('可用命令：\n/help 查看命令帮助\n/cancel 或 /stop 停止当前运行\n/new 或 /clear 新会话\n/model <名称或 ID> 切换模型\n/permission <auto|acceptEdits|default|plan|bypassPermissions> 设置运行权限\n/status 查看当前状态\n/connect [login|key|pair] 连接 CrewRouter（模型登录、API Key 接入与远程连接器配对）');
       if (command === 'help' || command === '?') return reply(help);
+      if (command === 'connect') {
+        await this.openConnectCenter(arg.toLowerCase());
+        return;
+      }
       if (command === 'status') {
         const connector = this.connectorById(this.connectorId);
         return reply([

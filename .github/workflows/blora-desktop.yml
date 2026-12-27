@@ -67,6 +67,7 @@ jobs:
           node scripts/test-blora-web-stage2.js
           node scripts/test-blora-desktop-stage3.js
           node scripts/test-blora-web-stage4.js
+          node scripts/test-blora-web-connect.js
 
   test:
     name: Desktop (${{ matrix.os }})

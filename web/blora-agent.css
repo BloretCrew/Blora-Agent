@@ -3206,3 +3206,223 @@ body:has(#bloraAgentPage.active) .mobile-bottom-tabbar {
   #bloraAgentPage :is(.chat-row,.chat-identity,#baNew,#baSend,#baStop,#chat-tools,#baDetails,#baThread > *) { transition: none !important; }
   @starting-style { #bloraAgentPage :is(#chat-tools:popover-open,#baDetails:popover-open,#baThread > *) { opacity: 0; transform: none; } }
 }
+
+.ba-connect-center {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 70dvh;
+  overflow-y: auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
+}
+
+.ba-connect-center [hidden],
+.ba-connect-center .ba-connect-panel [hidden] {
+  display: none !important;
+}
+
+.ba-connect-notice {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 10%, transparent);
+  color: var(--blora-color-text, var(--foreground));
+}
+
+.ba-connect-notice[data-tone="success"] {
+  background: color-mix(in srgb, var(--blora-color-success, #278a52) 13%, transparent);
+}
+
+.ba-connect-notice[data-tone="warning"] {
+  background: color-mix(in srgb, #d98a1c 15%, transparent);
+}
+
+.ba-connect-notice[data-tone="danger"] {
+  background: color-mix(in srgb, var(--blora-color-danger, #c33) 12%, transparent);
+  color: var(--blora-color-danger, #c33);
+}
+
+.ba-connect-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--blora-color-border, var(--border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+}
+
+.ba-connect-card__head strong {
+  font-size: 14px;
+}
+
+.ba-connect-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 22px;
+  font-size: 13px;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-connect-status__detail {
+  overflow-wrap: anywhere;
+}
+
+.ba-connect-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-connect-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ba-connect-badge[data-tone="normal"] { color: var(--blora-color-success, #278a52); }
+.ba-connect-badge[data-tone="danger"] { color: var(--blora-color-danger, #c33); }
+.ba-connect-badge[data-tone="busy"] { color: var(--blora-color-primary, var(--primary)); }
+
+.ba-connect-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-connect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ba-connect-detail:empty {
+  display: none;
+}
+
+.ba-connect-detail__grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ba-connect-detail__grid > span:nth-child(odd) {
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+  white-space: nowrap;
+}
+
+.ba-connect-detail__grid > span:nth-child(even) {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.ba-connect-error {
+  color: var(--blora-color-danger, #c33);
+}
+
+.ba-connect-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 7%, transparent);
+  animation: cr-fade-in 160ms ease-out;
+}
+
+.ba-connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ba-connect-form .form-group {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ba-connect-form .form-group label {
+  font-size: 12px;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-connect-form .blora-input,
+.ba-connect-form input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ba-connect-panel-error {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--blora-color-danger, #c33);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ba-oauth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.ba-connect-code-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ba-connect-user-code {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, transparent);
+  user-select: all;
+}
+
+.ba-connect-link {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ba-connect-live {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--blora-color-primary, var(--primary));
+}
+
+.ba-connect-live[data-tone="danger"] {
+  color: var(--blora-color-danger, #c33);
+}
+
+@media (max-width: 640px) {
+  .ba-connect-detail__grid { grid-template-columns: 1fr; gap: 1px; }
+  .ba-connect-detail__grid > span:nth-child(odd) { margin-top: 4px; }
+}
