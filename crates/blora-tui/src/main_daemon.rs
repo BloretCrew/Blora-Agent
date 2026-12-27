@@ -2267,7 +2267,6 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub scope: &'scope std::thread::Scope<'scope, 'env>,
     pub theme_dialog: &'a mut Option<crate::view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
-    pub channels_dialog: &'a mut Option<crate::channels_wizard::ChannelsDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
     pub confirmed_permission: &'a mut blora_policy::PermissionMode,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
@@ -3311,9 +3310,6 @@ impl Ui {
                             );
                         }
                     }
-                    Some(crate::dialogs::DialogId::Channels) => {
-                        window_control!(dialogs.channels_dialog);
-                    }
                     Some(crate::dialogs::DialogId::Permission) => {
                         window_control!(dialogs.permission_dialog);
                     }
@@ -3705,6 +3701,12 @@ impl Ui {
             }
             // Settings is a page, not a modal: sidebar session navigation and
             // the `[`/`]` session shortcuts must reach the normal handlers.
+            let on_channels_settings_page = dialogs
+                .settings_dialog
+                .as_ref()
+                .is_some_and(|d| {
+                    d.page == crate::settings::CHANNELS_SETTINGS_PAGE && !d.minimized
+                });
             let settings_page_bypass =
                 matches!(
                     hit_for_dialog,
@@ -3720,11 +3722,50 @@ impl Ui {
                             | Hit::Mode
                             | Hit::Harness
                     )
-                ) || matches!(key_for_dialog, Some(KeyCode::Char('[' | ']')));
+                )
+                || (!on_channels_settings_page
+                    && matches!(key_for_dialog, Some(KeyCode::Char('[' | ']'))));
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
                 && !settings_page_bypass
             {
+                if on_channels_settings_page
+                    && let Some(dialog) = dialogs.settings_dialog.as_mut()
+                {
+                    let outcome = if let Some(text) = paste_for_dialog {
+                        if crate::channels_wizard::handle_channels_paste(dialog, text) {
+                            crate::channels_wizard::ChannelsInputOutcome::Consumed
+                        } else {
+                            crate::channels_wizard::ChannelsInputOutcome::PassThrough
+                        }
+                    } else if let Some(key) = key_event_for_dialog {
+                        crate::channels_wizard::handle_channels_key(
+                            dialog,
+                            key,
+                            Some(&daemon.client),
+                            status,
+                        )
+                    } else if hit_for_dialog.is_some() {
+                        crate::channels_wizard::handle_channels_pointer(
+                            dialog,
+                            hit_for_dialog.as_ref(),
+                            Some(&daemon.client),
+                            status,
+                        )
+                    } else {
+                        crate::channels_wizard::ChannelsInputOutcome::PassThrough
+                    };
+                    match outcome {
+                        crate::channels_wizard::ChannelsInputOutcome::CloseSettings => {
+                            *dialogs.settings_dialog = None;
+                            return;
+                        }
+                        crate::channels_wizard::ChannelsInputOutcome::Consumed => {
+                            return;
+                        }
+                        crate::channels_wizard::ChannelsInputOutcome::PassThrough => {}
+                    }
+                }
                 let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                 let previous_permission = *permission;
                 let previous_side_permission = right.side_permission(*permission);
@@ -3917,47 +3958,6 @@ impl Ui {
                     return;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
-                    return;
-                }
-            }
-            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Channels)
-                && dialogs.channels_dialog.is_some()
-            {
-                if let Event::Mouse(mouse) = &event
-                    && matches!(
-                        mouse.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    )
-                    && let Some(dialog) = dialogs.channels_dialog.as_mut()
-                {
-                    crate::channels_wizard::scroll_channels_dialog(
-                        dialog,
-                        mouse.kind == MouseEventKind::ScrollUp,
-                    );
-                    return;
-                }
-                if let Some(key) = key_event_for_dialog {
-                    crate::channels_wizard::dispatch_key(
-                        dialogs.top_dialog,
-                        dialogs.channels_dialog,
-                        key,
-                        status,
-                        Some(&daemon.client),
-                    );
-                    return;
-                }
-                if let Some(text) = paste_for_dialog {
-                    crate::channels_wizard::paste_text_slot(dialogs.channels_dialog, text);
-                    return;
-                }
-                if hit_for_dialog.is_some() {
-                    crate::channels_wizard::dispatch_pointer(
-                        dialogs.top_dialog,
-                        dialogs.channels_dialog,
-                        hit_for_dialog.as_ref(),
-                        status,
-                        Some(&daemon.client),
-                    );
                     return;
                 }
             }
@@ -5195,12 +5195,19 @@ impl Ui {
                             None
                         }
                         "channels" => {
+                            right.control_owner = crate::right_panel::ControlOwner::Main;
                             dialogs
                                 .dialog_stack
-                                .activate(crate::dialogs::DialogId::Channels);
-                            *dialogs.channels_dialog = Some(
-                                crate::channels_wizard::open_channels_dialog(Some(&daemon.client)),
+                                .activate(crate::dialogs::DialogId::Settings);
+                            let mut dialog = crate::view::SettingsDialog::with_daemon(
+                                crate::settings::CHANNELS_SETTINGS_PAGE,
+                                daemon.client.endpoint(),
                             );
+                            crate::channels_wizard::init_channels_panel(
+                                &mut dialog.channels,
+                                Some(&daemon.client),
+                            );
+                            *dialogs.settings_dialog = Some(dialog);
                             None
                         }
                         "status" | "info" | "session-info" => {
@@ -6119,7 +6126,6 @@ mod daemon_project_pointer_tests {
         let mut provider_jobs = crate::provider_jobs::ProviderJobs::default();
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut channels_dialog = None;
         let mut permission_dialog = None;
         let mut harness_dialog = None;
         let mut tool_dialog = None;
@@ -6168,7 +6174,6 @@ mod daemon_project_pointer_tests {
                     scope,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     permission_dialog: &mut permission_dialog,
                     confirmed_permission: &mut confirmed_permission,
                     harness_dialog: &mut harness_dialog,
@@ -6223,7 +6228,6 @@ mod daemon_project_pointer_tests {
         let mut provider_jobs = crate::provider_jobs::ProviderJobs::default();
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut channels_dialog = None;
         let mut permission_dialog = None;
         let mut harness_dialog = None;
         let mut tool_dialog = None;
@@ -6272,7 +6276,6 @@ mod daemon_project_pointer_tests {
                     scope,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     permission_dialog: &mut permission_dialog,
                     confirmed_permission: &mut confirmed_permission,
                     harness_dialog: &mut harness_dialog,
@@ -6335,7 +6338,6 @@ mod daemon_project_pointer_tests {
                     scope,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     permission_dialog: &mut permission_dialog,
                     confirmed_permission: &mut confirmed_permission,
                     harness_dialog: &mut harness_dialog,
@@ -6395,7 +6397,6 @@ mod daemon_project_pointer_tests {
                     scope,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     permission_dialog: &mut permission_dialog,
                     confirmed_permission: &mut confirmed_permission,
                     harness_dialog: &mut harness_dialog,
@@ -6455,7 +6456,6 @@ mod daemon_project_pointer_tests {
         let mut provider_jobs = crate::provider_jobs::ProviderJobs::default();
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut channels_dialog = None;
         let mut permission_dialog = None;
         let mut harness_dialog = None;
         let mut tool_dialog = None;
@@ -6508,7 +6508,6 @@ mod daemon_project_pointer_tests {
                             scope,
                             theme_dialog: &mut theme_dialog,
                             connect_dialog: &mut connect_dialog,
-                            channels_dialog: &mut channels_dialog,
                             permission_dialog: &mut permission_dialog,
                             confirmed_permission: &mut confirmed_permission,
                             harness_dialog: &mut harness_dialog,

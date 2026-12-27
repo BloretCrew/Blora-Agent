@@ -249,7 +249,6 @@ pub(in crate::right_panel) fn render(
         add_provider_dialog: model.add_provider_dialog,
         theme_dialog: model.theme_dialog,
         connect_dialog: model.connect_dialog,
-        channels_dialog: model.channels_dialog,
         settings_dialog: model.settings_dialog,
         harness_dialog: model.harness_dialog,
         mcp_dialog: model.mcp_dialog,

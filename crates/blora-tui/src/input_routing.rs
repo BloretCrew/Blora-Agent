@@ -427,6 +427,10 @@ impl WheelDialogs<'_> {
             }
             DialogId::Settings => {
                 if let Some(dialog) = self.settings.filter(|dialog| !dialog.minimized) {
+                    if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
+                        crate::channels_wizard::scroll_channels(&mut dialog.channels, up);
+                        return;
+                    }
                     dialog.daemon_confirm = None;
                     let count = if dialog.page == crate::web_settings::PAGE {
                         crate::web_settings::RELOAD + 1
@@ -540,6 +544,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
                 Some(
                     Hit::SettingsRow(_)
                         | Hit::SettingsTab(_)
+                        | Hit::ChannelsSettingsRow(_)
                         | Hit::SidebarSession(_)
                         | Hit::SidebarSettings
                         | Hit::SidebarToggle
@@ -557,7 +562,6 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
                 Some(DialogId::Question),
                 Some(Hit::QuestionOption(_, _) | Hit::QuestionRow(_) | Hit::QuestionTab(_))
             )
-            | (Some(DialogId::Channels), Some(Hit::ChannelsAction(_)))
     )
 }
 

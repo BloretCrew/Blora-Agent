@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+/*
+ * Blora Web 设置中心（含 IM 渠道图形配置）。
+ * - 左侧分类栏 + 右侧卡片式内容区，全部通过 /api/channels* 管理接口操作。
+ * - 二维码使用后端本地生成的 SVG（qrSvg），绝不把登录链接交给第三方二维码服务。
+ * - 所有加载/等待状态统一使用与 TUI 相同的 SPINNER 星序列（ping-pong）。
+ */
+(function () {
+  'use strict';
+
+  // 与 crates/blora-tui/src/view.rs 的 SPINNER 完全一致（20 个星字符来回摆动）。
+  const STAR_SEQUENCE = [
+    '✦', '✧', '✩', '✪', '✫', '✬', '✭', '✮', '✯', '✰',
+    '✴', '✵', '✶', '✷', '✸', '✹', '✺', '✻', '✼', '✽',
+  ];
+
+  const PLATFORMS = {
+    weixin: {
+      label: '个人微信',
+      badge: '微',
+      tone: '#278a52',
+      desc: 'iLink Bot 扫码登录，纯出站连接，无需公网 IP，适合 1v1 私聊。',
+    },
+    feishu: {
+      label: '飞书 / Lark',
+      badge: '飞',
+      tone: '#3370ff',
+      desc: '支持扫码一键创建应用（自动识别 feishu/lark），流式编辑与卡片按钮审批。',
+    },
+    wecom: {
+      label: '企业微信 AI Bot',
+      badge: '企',
+      tone: '#1677ff',
+      desc: '官方 WSS 长连接，填写 Bot ID 与 Secret 即可接入群聊或私聊。',
+    },
+    bluebubbles: {
+      label: 'iMessage (BlueBubbles)',
+      badge: 'iM',
+      tone: '#34aadc',
+      desc: '需要一台运行 BlueBubbles Server 的 Mac；自动注册回调，按气泡拆段回复。',
+    },
+  };
+
+  const PERMISSION_MODES = [
+    { value: 'auto', label: 'auto（推荐）· 常规操作自动执行，高影响操作需 IM 内审批' },
+    { value: 'ask', label: 'ask · 每次写文件和执行命令都需要在 IM 内审批' },
+    { value: 'default', label: 'default · 同 ask，默认逐项确认' },
+    { value: 'acceptEdits', label: 'acceptEdits · 自动通过文件编辑，shell 命令仍需审批' },
+    { value: 'plan', label: 'plan · 只读计划模式，禁止修改' },
+    { value: 'yolo', label: 'yolo · 全部自动放行（高危，仅限受信环境）' },
+  ];
+
+  const DM_POLICIES = [
+    { value: 'pairing', label: 'pairing · 陌生用户需配对码审批（默认推荐）' },
+    { value: 'allowlist', label: 'allowlist · 仅白名单用户可用' },
+    { value: 'open', label: 'open · 开放私聊（必须同时开启“允许所有用户”）' },
+    { value: 'disabled', label: 'disabled · 关闭私聊' },
+  ];
+
+  const GROUP_POLICIES = [
+    { value: 'disabled', label: 'disabled · 不响应群聊（默认）' },
+    { value: 'mention', label: 'mention · 群成员 @ 机器人即可对话' },
+    { value: 'allowlist', label: 'allowlist · 白名单成员在群内可用' },
+    { value: 'pairing', label: 'pairing · 群成员需配对审批' },
+    { value: 'open', label: 'open · 群内完全开放（需开启“允许所有用户”）' },
+  ];
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function starChar(tick) {
+    const count = STAR_SEQUENCE.length;
+    const period = 2 * (count - 1);
+    const step = (((Number(tick) || 0) % period) + period) % period;
+    return STAR_SEQUENCE[step < count ? step : period - step];
+  }
+
+  function starHtml() {
+    return '<span data-star-slot aria-hidden="true">' + STAR_SEQUENCE[0] + '</span>';
+  }
+
+  function stateBadge(state) {
+    switch (String(state || '').toLowerCase()) {
+      case 'online': return { label: '运行中', tone: 'ok', busy: false };
+      case 'starting': return { label: '启动中', tone: 'busy', busy: true };
+      case 'reconnecting': return { label: '重连中', tone: 'busy', busy: true };
+      case 'error': return { label: '异常', tone: 'danger', busy: false };
+      default: return { label: '已停止', tone: 'muted', busy: false };
+    }
+  }
+
+  function cleanSvg(svg) {
+    if (!svg || typeof svg !== 'string') return '';
+    if (!svg.includes('<svg') || svg.includes('<script')) return '';
+    return svg.replace(/^<\?xml[^>]*\?>\s*/i, '').trim();
+  }
+
+  function parseListText(text) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(text || '').split(/[,，\n;；\s]+/)) {
+      const item = part.trim();
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  function parseMentions(text) {
+    return String(text || '')
+      .split(/[,，\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  function nonEmptyOrNull(value) {
+    const s = String(value == null ? '' : value).trim();
+    return s ? s : null;
+  }
+
+  function uniqueChannelId(platform, items) {
+    const existing = new Set((items || []).map(item => (item.config && item.config.id) || item.id || ''));
+    const base = platform + '-main';
+    if (!existing.has(base)) return base;
+    let n = 2;
+    while (existing.has(platform + '-' + n)) n += 1;
+    return platform + '-' + n;
+  }
+
+  function emptyForm(platform, id) {
+    return {
+      id: id || platform + '-main',
+      platform,
+      name: '',
+      enabled: true,
+      workspace: '',
+      permissionMode: 'auto',
+      dmPolicy: 'pairing',
+      groupPolicy: 'disabled',
+      allowAllUsers: false,
+      allowedUsersText: '',
+      groupAllowedIdsText: '',
+      requireMention: true,
+      accountId: '',
+      baseUrl: '',
+      splitMultiline: false,
+      appId: '',
+      domain: 'feishu',
+      botId: '',
+      serverUrl: '',
+      webhookBaseUrl: '',
+      webhookListen: '',
+      mentionPatternsText: '',
+      // Secrets always start empty in the editor; empty means "keep existing".
+      token: '',
+      appSecret: '',
+      secret: '',
+      password: '',
+    };
+  }
+
+  function formFromStatus(item) {
+    const cfg = (item && item.config) || {};
+    const base = emptyForm(cfg.platform || 'feishu', cfg.id || '');
+    return {
+      ...base,
+      id: cfg.id || base.id,
+      platform: cfg.platform || base.platform,
+      name: cfg.name || '',
+      enabled: cfg.enabled !== false,
+      workspace: cfg.workspace || '',
+      permissionMode: cfg.permissionMode || 'auto',
+      dmPolicy: cfg.dmPolicy || 'pairing',
+      groupPolicy: cfg.groupPolicy || 'disabled',
+      allowAllUsers: Boolean(cfg.allowAllUsers),
+      allowedUsersText: (cfg.allowedUsers || []).join(', '),
+      groupAllowedIdsText: (cfg.groupAllowedIds || []).join(', '),
+      requireMention: cfg.requireMention !== false,
+      accountId: cfg.accountId || '',
+      baseUrl: cfg.baseUrl || '',
+      splitMultiline: Boolean(cfg.splitMultiline),
+      appId: cfg.appId || '',
+      domain: cfg.domain === 'lark' ? 'lark' : 'feishu',
+      botId: cfg.botId || '',
+      serverUrl: cfg.serverUrl || '',
+      webhookBaseUrl: cfg.webhookBaseUrl || '',
+      webhookListen: cfg.webhookListen || '',
+      mentionPatternsText: (cfg.mentionPatterns || []).join(', '),
+      // Never prefill with masked previews.
+      token: '',
+      appSecret: '',
+      secret: '',
+      password: '',
+    };
+  }
+
+  function validateFormClient(form) {
+    const id = String(form.id || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      return '渠道 ID 只能包含字母、数字、-、_（1~64 位）。';
+    }
+    if ((form.dmPolicy === 'open' || form.groupPolicy === 'open') && !form.allowAllUsers) {
+      return '私聊或群聊设为 open 时，必须同时勾选“允许所有用户”（请确认你确实希望公开使用）。';
+    }
+    return null;
+  }
+
+  function buildChannelPayload(form) {
+    return {
+      id: String(form.id || '').trim(),
+      platform: form.platform,
+      name: nonEmptyOrNull(form.name),
+      enabled: Boolean(form.enabled),
+      workspace: nonEmptyOrNull(form.workspace),
+      permissionMode: form.permissionMode || 'auto',
+      dmPolicy: form.dmPolicy || 'pairing',
+      groupPolicy: form.groupPolicy || 'disabled',
+      allowAllUsers: Boolean(form.allowAllUsers),
+      allowedUsers: parseListText(form.allowedUsersText),
+      groupAllowedIds: parseListText(form.groupAllowedIdsText),
+      requireMention: Boolean(form.requireMention),
+      accountId: nonEmptyOrNull(form.accountId),
+      token: nonEmptyOrNull(form.token),
+      baseUrl: nonEmptyOrNull(form.baseUrl),
+      splitMultiline: Boolean(form.splitMultiline),
+      appId: nonEmptyOrNull(form.appId),
+      appSecret: nonEmptyOrNull(form.appSecret),
+      domain: form.domain === 'lark' ? 'lark' : 'feishu',
+      botId: nonEmptyOrNull(form.botId),
+      secret: nonEmptyOrNull(form.secret),
+      serverUrl: nonEmptyOrNull(form.serverUrl),
+      password: nonEmptyOrNull(form.password),
+      webhookBaseUrl: nonEmptyOrNull(form.webhookBaseUrl),
+      webhookListen: nonEmptyOrNull(form.webhookListen),
+      mentionPatterns: parseMentions(form.mentionPatternsText),
+    };
+  }
+
+  function previewSummary(item) {
+    const cfg = (item && item.config) || {};
+    const parts = [];
+    switch (cfg.platform) {
+      case 'weixin':
+        if (cfg.accountId) parts.push('账号 ' + cfg.accountId);
+        if (item.tokenPreview) parts.push('Token ' + item.tokenPreview);
+        break;
+      case 'feishu':
+        parts.push(cfg.domain === 'lark' ? 'Lark 国际版' : '飞书');
+        if (cfg.appId) parts.push('App ' + cfg.appId);
+        if (item.appSecretPreview) parts.push('Secret ' + item.appSecretPreview);
+        break;
+      case 'wecom':
+        if (cfg.botId) parts.push('Bot ' + cfg.botId);
+        if (item.secretPreview) parts.push('密钥 ' + item.secretPreview);
+        break;
+      case 'bluebubbles':
+        if (cfg.serverUrl) parts.push(cfg.serverUrl);
+        if (item.passwordPreview) parts.push('密码 ' + item.passwordPreview);
+        break;
+      default:
+        break;
+    }
+    return parts.join(' · ') || '尚未配置凭证';
+  }
+
+  function normalizeOpenArg(arg) {
+    if (typeof arg === 'string') {
+      return arg.toLowerCase() === 'about' ? 'about' : 'channels';
+    }
+    if (arg && typeof arg === 'object' && arg.section === 'about') return 'about';
+    return 'channels';
+  }
+
+  // -------------------------------------------------------------------------
+  // Pure HTML renderers
+  // -------------------------------------------------------------------------
+
+  function renderNotice(state) {
+    if (!state.notice || !state.notice.text) return '';
+    const tone = state.notice.tone || 'info';
+    return '<div class="ba-settings-notice" data-tone="' + escapeHtml(tone) + '" role="status" aria-live="polite">'
+      + (tone === 'busy' ? starHtml() + ' ' : '')
+      + escapeHtml(state.notice.text) + '</div>';
+  }
+
+  function renderNav(state) {
+    const pendingCount = (state.pairing.pending || []).length;
+    const channelsActive = state.section === 'channels';
+    return '<nav class="ba-settings-nav" aria-label="设置分类">'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>IM 渠道</span>'
+      + '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>'
+      + '</button>'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (!channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于与说明</span>'
+      + '</button>'
+      + '<p class="ba-settings-nav__hint">配置保存在本机 0600 权限文件中，保存后自动热启动。</p>'
+      + '</nav>';
+  }
+
+  function renderBadge(badge) {
+    return '<span class="ba-settings-badge" data-tone="' + escapeHtml(badge.tone) + '" data-busy="' + (badge.busy ? 'true' : 'false') + '">'
+      + (badge.busy ? starHtml() : '')
+      + escapeHtml(badge.label) + '</span>';
+  }
+
+  function renderListHtml(state) {
+    const items = state.items || [];
+    const subTabs = '<div class="ba-settings-subtabs" role="tablist">'
+      + '<button type="button" class="ba-settings-subtab" data-active="true" data-action="switch-sub" data-sub="list">渠道列表 <span class="ba-settings-muted">(' + items.length + ')</span></button>'
+      + '<button type="button" class="ba-settings-subtab" data-active="false" data-action="switch-sub" data-sub="pairing">配对审批'
+      + (state.pairing.pending.length ? ' <span class="ba-settings-pill">' + state.pairing.pending.length + '</span>' : '')
+      + '</button>'
+      + '</div>';
+
+    let content = '';
+    if (state.loading && !items.length) {
+      content = '<div class="ba-settings-empty">' + starHtml() + ' <span>正在读取渠道配置…</span></div>';
+    } else if (!items.length) {
+      content = '<div class="ba-settings-empty-card">'
+        + '<div class="ba-settings-empty-card__title">还没有接入任何 IM 渠道</div>'
+        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot 和 iMessage。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
+        + '<button type="button" class="blora-button" data-variant="primary" data-action="open-add">＋ 添加第一个渠道</button>'
+        + '</div>';
+    } else {
+      content = '<div class="ba-settings-cards">' + items.map(item => {
+        const cfg = item.config || {};
+        const meta = PLATFORMS[cfg.platform] || { label: cfg.platform, badge: (cfg.platform || '?').slice(0, 2), tone: '#666' };
+        const badge = stateBadge(item.state);
+        const title = cfg.name ? (escapeHtml(cfg.name) + ' <span class="ba-settings-muted">(' + escapeHtml(cfg.id) + ')</span>') : escapeHtml(cfg.id);
+        const isWeixin = cfg.platform === 'weixin';
+        const isFeishu = cfg.platform === 'feishu';
+        const running = item.state === 'online' || item.state === 'starting' || item.state === 'reconnecting';
+        return '<section class="ba-settings-card">'
+          + '<div class="ba-settings-card__top">'
+          + '<div class="ba-settings-platform">'
+          + '<span class="ba-settings-plat-badge" style="background:' + escapeHtml(meta.tone) + '1f;color:' + escapeHtml(meta.tone) + '">' + escapeHtml(meta.badge) + '</span>'
+          + '<div><strong>' + title + '</strong><div class="ba-settings-muted">' + escapeHtml(meta.label) + '</div></div>'
+          + '</div>'
+          + renderBadge(badge)
+          + '</div>'
+          + '<div class="ba-settings-card__summary">'
+          + '<div>' + escapeHtml(previewSummary(item)) + '</div>'
+          + '<div class="ba-settings-muted">权限：' + escapeHtml(cfg.permissionMode || 'auto')
+          + ' · 私聊：' + escapeHtml(cfg.dmPolicy || 'pairing')
+          + ' · 群聊：' + escapeHtml(cfg.groupPolicy || 'disabled')
+          + (cfg.enabled === false ? ' · <strong>配置已停用</strong>' : '') + '</div>'
+          + (item.lastError ? '<div class="ba-settings-error-text">' + escapeHtml(item.lastError) + '</div>' : '')
+          + '</div>'
+          + '<div class="ba-settings-card__actions">'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="edit-channel" data-id="' + escapeHtml(cfg.id) + '">编辑</button>'
+          + (running
+            ? '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="toggle-channel" data-id="' + escapeHtml(cfg.id) + '" data-start="0">停止</button>'
+            : '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="toggle-channel" data-id="' + escapeHtml(cfg.id) + '" data-start="1">启动</button>')
+          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="restart-channel" data-id="' + escapeHtml(cfg.id) + '">重启</button>'
+          + ((isWeixin || isFeishu)
+            ? '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="start-qr" data-kind="' + (isWeixin ? 'weixin' : 'feishu') + '" data-channel-id="' + escapeHtml(cfg.id) + '">' + (isWeixin ? '重新扫码' : '扫码建应用') + '</button>'
+            : '')
+          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="filter-pairing" data-id="' + escapeHtml(cfg.id) + '">配对</button>'
+          + '<button type="button" class="blora-button ba-settings-danger-btn" data-variant="ghost" data-size="sm" data-action="delete-channel" data-id="' + escapeHtml(cfg.id) + '">删除</button>'
+          + '</div>'
+          + '</section>';
+      }).join('') + '</div>';
+    }
+
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">IM 消息渠道</h3><p class="ba-settings-muted">把 Agent 模式连接到微信、飞书、企业微信与 iMessage；在聊天内回复 /approve 审批工具。</p></div>'
+      + '<div class="ba-settings-actions">'
+      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">' + (state.loading ? starHtml() + ' ' : '') + '刷新</button>'
+      + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="open-add">＋ 添加渠道</button>'
+      + '</div></div>'
+      + renderNotice(state)
+      + subTabs
+      + content;
+  }
+
+  function renderAddPickerHtml() {
+    const cards = [
+      {
+        platform: 'weixin',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="start-qr" data-kind="weixin">扫码登录（推荐）</button>',
+          '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pick-manual" data-platform="weixin">手动填写</button>',
+        ],
+      },
+      {
+        platform: 'feishu',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="start-qr" data-kind="feishu">扫码一键建应用</button>',
+          '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pick-manual" data-platform="feishu">手填 App ID</button>',
+        ],
+      },
+      {
+        platform: 'wecom',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pick-manual" data-platform="wecom">填写凭证添加</button>',
+        ],
+      },
+      {
+        platform: 'bluebubbles',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pick-manual" data-platform="bluebubbles">连接 BlueBubbles</button>',
+        ],
+      },
+    ];
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">选择要接入的平台</h3><p class="ba-settings-muted">扫码方式会自动获取并保存凭证；也可以手动填写已有应用凭证。</p></div>'
+      + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回</button>'
+      + '</div>'
+      + '<div class="ba-settings-add-grid">'
+      + cards.map(c => {
+        const m = PLATFORMS[c.platform];
+        return '<div class="ba-settings-add-card">'
+          + '<span class="ba-settings-plat-badge ba-settings-plat-badge--lg" style="background:' + m.tone + '1f;color:' + m.tone + '">' + escapeHtml(m.badge) + '</span>'
+          + '<h4>' + escapeHtml(m.label) + '</h4>'
+          + '<p>' + escapeHtml(m.desc) + '</p>'
+          + '<div class="ba-settings-actions">' + c.buttons.join('') + '</div>'
+          + '</div>';
+      }).join('')
+      + '</div>';
+  }
+
+  function optionsHtml(list, selected) {
+    return list.map(o => '<option value="' + escapeHtml(o.value) + '"' + (o.value === selected ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>').join('');
+  }
+
+  function fieldText(label, field, value, opts) {
+    const o = opts || {};
+    const type = o.type || 'text';
+    const placeholder = o.placeholder || '';
+    const valueAttr = type === 'password' ? '' : (' value="' + escapeHtml(value || '') + '"');
+    return '<label class="ba-settings-field">'
+      + '<span class="ba-settings-label">' + escapeHtml(label) + '</span>'
+      + '<div class="ba-settings-input-row">'
+      + '<input class="blora-input" type="' + type + '" data-field="' + escapeHtml(field) + '"'
+      + valueAttr
+      + ' placeholder="' + escapeHtml(placeholder) + '"'
+      + (o.readonly ? ' readonly' : '')
+      + (o.autocomplete !== false ? ' autocomplete="' + (type === 'password' ? 'new-password' : 'off') + '"' : '')
+      + ' spellcheck="false">'
+      + (type === 'password' ? '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="toggle-secret" data-field="' + escapeHtml(field) + '">显示</button>' : '')
+      + '</div>'
+      + (o.hint ? '<span class="ba-settings-hint">' + escapeHtml(o.hint) + '</span>' : '')
+      + '</label>';
+  }
+
+  function renderSecretField(label, field, formValue, preview, hint) {
+    const hasPreview = Boolean(preview);
+    return fieldText(label, field, formValue, {
+      type: 'password',
+      placeholder: hasPreview ? ('已配置（' + preview + '），留空保持不变') : '输入后保存',
+      hint: hint || (hasPreview ? '安全提示：已保存的密钥不会回显明文；只有填入新值才会覆盖。' : '密钥将以 0600 权限保存在本机。'),
+    });
+  }
+
+  function renderFormHtml(state) {
+    const f = state.form;
+    const meta = PLATFORMS[f.platform] || { label: f.platform };
+    const preview = (state.formPreviews && state.formPreviews[f.platform]) || '';
+    let credFields = '';
+    switch (f.platform) {
+      case 'weixin':
+        credFields = '<div class="ba-settings-inline-banner">推荐直接'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="weixin"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码自动获取凭证</button>'
+          + '；手动修改 token 时请注意保持与 accountId 匹配。</div>'
+          + '<div class="ba-settings-form-grid">'
+          + fieldText('微信 Bot Account ID', 'accountId', f.accountId, { placeholder: '扫码后自动填入' })
+          + renderSecretField('微信 Bot Token', 'token', f.token, preview || (state.formIsEdit ? '' : ''), 'iLink 登录凭证，重新扫码可自动刷新')
+          + fieldText('iLink API 地址（可选）', 'baseUrl', f.baseUrl, { placeholder: '默认 https://ilinkai.weixin.qq.com' })
+          + '</div>';
+        break;
+      case 'feishu':
+        credFields = '<div class="ba-settings-inline-banner">没有现成应用？直接'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="feishu"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码一键创建并授权</button>'
+          + '</div>'
+          + '<div class="ba-settings-form-grid">'
+          + fieldText('App ID', 'appId', f.appId, { placeholder: 'cli_xxxxxxxx' })
+          + renderSecretField('App Secret', 'appSecret', f.appSecret, preview, '')
+          + '<label class="ba-settings-field"><span class="ba-settings-label">域名</span>'
+          + '<select class="blora-input" data-field="domain">'
+          + '<option value="feishu"' + (f.domain !== 'lark' ? ' selected' : '') + '>feishu（飞书中国版）</option>'
+          + '<option value="lark"' + (f.domain === 'lark' ? ' selected' : '') + '>lark（Lark 国际版）</option>'
+          + '</select></label>'
+          + '</div>';
+        break;
+      case 'wecom':
+        credFields = '<div class="ba-settings-form-grid">'
+          + fieldText('Bot ID', 'botId', f.botId, { placeholder: '企业微信 AI Bot 的 botId' })
+          + renderSecretField('Secret', 'secret', f.secret, preview, '')
+          + '</div>';
+        break;
+      case 'bluebubbles':
+        credFields = '<div class="ba-settings-form-grid">'
+          + fieldText('BlueBubbles 服务地址', 'serverUrl', f.serverUrl, { placeholder: 'http://127.0.0.1:1234 或 Mac 局域网地址' })
+          + renderSecretField('BlueBubbles 密码', 'password', f.password, preview, '')
+          + fieldText('回调基础地址 webhookBaseUrl（跨机必填）', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址；跨机填 http://<本机可达IP>:端口' })
+          + fieldText('独立回调监听 webhookListen（可选）', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765（仅开放 webhook 路由）' })
+          + fieldText('群聊提及关键词（逗号分隔）', 'mentionPatternsText', f.mentionPatternsText, { placeholder: '默认匹配 blora，如 blora, 小布' })
+          + '</div>'
+          + '<p class="ba-settings-hint">需在一台已登录 Apple 信息的 Mac 上运行 BlueBubbles Server。跨机且 Blora 仅监听 127.0.0.1 时，建议同时配置 webhookListen 与 webhookBaseUrl。</p>';
+        break;
+      default:
+        credFields = '';
+    }
+
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">' + (state.formIsEdit ? '编辑渠道' : '添加' + escapeHtml(meta.label)) + '</h3>'
+      + '<p class="ba-settings-muted">' + escapeHtml(meta.label) + (state.formIsEdit ? ' · 保存后自动热重启该渠道' : ' · 带 * 的常用项配置好即可，高级项可保持默认') + '</p></div>'
+      + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回</button></div>'
+      + renderNotice(state)
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>基础信息</strong></div>'
+      + '<div class="ba-settings-form-grid">'
+      + fieldText('渠道 ID *', 'id', f.id, { readonly: state.formIsEdit, hint: state.formIsEdit ? '渠道 ID 创建后不可修改' : '字母/数字/-/_，例如 feishu-main', placeholder: 'feishu-main' })
+      + fieldText('显示名称', 'name', f.name, { placeholder: '可选，方便在列表里辨认' })
+      + fieldText('绑定工作区路径', 'workspace', f.workspace, { placeholder: '留空使用 daemon 默认工作区' })
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="enabled"' + (f.enabled ? ' checked' : '') + '><span>启用该渠道（保存后自动启动连接）</span></label>'
+      + '</div></section>'
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>接入凭证</strong></div>'
+      + credFields
+      + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>权限与访问策略</strong></div>'
+      + '<div class="ba-settings-form-grid">'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">权限模式（工具审批策略）</span><select class="blora-input" data-field="permissionMode">'
+      + optionsHtml(PERMISSION_MODES, f.permissionMode) + '</select>'
+      + '<span class="ba-settings-hint">除显式 yolo 外均不会全自动放行高危工具；在 IM 内回复 /approve 即可放行。</span></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">私聊访问策略</span><select class="blora-input" data-field="dmPolicy">'
+      + optionsHtml(DM_POLICIES, f.dmPolicy) + '</select></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">群聊访问策略</span><select class="blora-input" data-field="groupPolicy">'
+      + optionsHtml(GROUP_POLICIES, f.groupPolicy) + '</select></label>'
+      + fieldText('白名单用户 ID（逗号或空格分隔）', 'allowedUsersText', f.allowedUsersText, { hint: '非空时未列入的用户静默忽略；留空配合 pairing 策略可向陌生人发配对码。' })
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（open 策略必需，慎用）</span></label>'
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="requireMention"' + (f.requireMention ? ' checked' : '') + '><span>群聊需要 @ 机器人或关键词才响应</span></label>'
+      + '</div>'
+      + '<details class="ba-settings-advanced"><summary>高级选项（群白名单、多行拆分等）</summary>'
+      + '<div class="ba-settings-form-grid" style="margin-top:10px">'
+      + fieldText('允许的群 ID（逗号分隔，留空不限群）', 'groupAllowedIdsText', f.groupAllowedIdsText)
+      + (f.platform === 'weixin' ? '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="splitMultiline"' + (f.splitMultiline ? ' checked' : '') + '><span>多行文本按行拆成多条气泡</span></label>' : '')
+      + '</div></details>'
+      + '</section>'
+      + '<div class="ba-settings-sticky-bar">'
+      + '<button type="button" class="blora-button" data-variant="outline" data-action="back-list">取消</button>'
+      + '<button type="button" class="blora-button" data-variant="primary" data-action="save-form"' + (state.busy ? ' disabled' : '') + '>'
+      + (state.busy ? starHtml() + ' ' + escapeHtml(state.busy) : (state.formIsEdit ? '保存并应用' : '创建并启用')) + '</button>'
+      + '</div>';
+  }
+
+  function renderQrHtml(state) {
+    const qr = state.qr || {};
+    const isWx = qr.kind === 'weixin';
+    const title = isWx ? '微信扫码登录' : '飞书扫码一键创建应用';
+    const done = qr.status === 'confirmed';
+    const failed = qr.status === 'failed' || qr.status === 'expired';
+    let statusLabel = '等待扫码…';
+    let badgeTone = 'busy';
+    if (qr.status === 'scanned') statusLabel = isWx ? '已扫码，请在手机上点击确认…' : '已扫码，正在授权…';
+    else if (done) { statusLabel = '✅ 已完成，渠道已保存并启动'; badgeTone = 'ok'; }
+    else if (failed) { statusLabel = qr.message || (qr.status === 'expired' ? '二维码已过期，请重新生成' : '扫码失败'); badgeTone = 'danger'; }
+    const svg = cleanSvg(qr.qrSvg);
+    const hint = isWx
+      ? '请使用个人微信“扫一扫”扫描下方二维码，并在手机上确认登录 iLink Bot。二维码过期会自动刷新（最多 3 次）。'
+      : '请使用飞书（或 Lark）“扫一扫”扫描下方二维码并确认授权。完成后会自动获得 App ID / Secret、识别飞书或 Lark 域名并启动长连接。';
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">' + escapeHtml(title) + '</h3><p class="ba-settings-muted">' + escapeHtml(hint) + '</p></div>'
+      + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回列表</button>'
+      + '</div>'
+      + '<div class="ba-settings-qr-layout">'
+      + '<div class="ba-settings-qr-box">'
+      + (svg && !done ? svg : '<div class="ba-settings-qr-placeholder">' + (done ? '✅' : starHtml()) + '</div>')
+      + '</div>'
+      + '<div class="ba-settings-qr-info">'
+      + renderBadge({ label: statusLabel, tone: badgeTone, busy: !done && !failed && qr.status !== 'scanned' })
+      + (qr.message && !failed ? '<p class="ba-settings-muted">' + escapeHtml(qr.message) + '</p>' : '')
+      + (done
+        ? '<p>渠道 ID：<code>' + escapeHtml(qr.resultChannelId || qr.targetChannelId || '已自动创建') + '</code></p>'
+          + '<button type="button" class="blora-button" data-variant="primary" data-action="back-list">返回渠道列表</button>'
+        : '')
+      + (!done && qr.qrUrl
+        ? '<div class="ba-settings-qr-link"><code>' + escapeHtml(qr.qrUrl) + '</code></div>'
+          + '<div class="ba-settings-actions">'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="copy-qr-url">复制扫码链接</button>'
+          + (failed ? '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="retry-qr">重新生成二维码</button>' : '')
+          + '</div>'
+          + '<p class="ba-settings-hint">二维码在本地由 daemon 生成，扫码链接不会发送给任何第三方服务。</p>'
+        : (!done && !failed ? '<p>' + starHtml() + ' 正在准备二维码…</p>' : ''))
+      + '</div></div>';
+  }
+
+  function formatTime(ms) {
+    const n = Number(ms || 0);
+    if (!n) return '';
+    try { return new Date(n).toLocaleString(); } catch (_) { return ''; }
+  }
+
+  function renderPairingHtml(state) {
+    const subTabs = '<div class="ba-settings-subtabs" role="tablist">'
+      + '<button type="button" class="ba-settings-subtab" data-active="false" data-action="switch-sub" data-sub="list">渠道列表</button>'
+      + '<button type="button" class="ba-settings-subtab" data-active="true" data-action="switch-sub" data-sub="pairing">配对审批'
+      + (state.pairing.pending.length ? ' <span class="ba-settings-pill">' + state.pairing.pending.length + '</span>' : '')
+      + '</button></div>';
+
+    const pendingRows = state.pairing.pending.length
+      ? state.pairing.pending.map(p => {
+        const meta = PLATFORMS[p.platform] || { label: p.platform };
+        return '<div class="ba-settings-pair-row">'
+          + '<div><strong>' + escapeHtml(p.userName || p.userId) + '</strong>'
+          + '<div class="ba-settings-muted">用户 ID：<code>' + escapeHtml(p.userId) + '</code> · 渠道 <code>' + escapeHtml(p.channelId) + '</code>（' + escapeHtml(meta.label) + '）</div>'
+          + '<div class="ba-settings-muted">有效期至 ' + escapeHtml(formatTime(p.expiresAtMs)) + '</div></div>'
+          + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pairing-approve" data-channel-id="' + escapeHtml(p.channelId) + '" data-user-id="' + escapeHtml(p.userId) + '">批准该用户</button>'
+          + '</div>';
+      }).join('')
+      : '<p class="ba-settings-muted">当前没有待批准的配对请求。</p>';
+
+    const approvedRows = state.pairing.approved.length
+      ? state.pairing.approved.map(p => {
+        const meta = PLATFORMS[p.platform] || { label: p.platform };
+        return '<div class="ba-settings-pair-row">'
+          + '<div><strong>' + escapeHtml(p.userName || p.userId) + '</strong>'
+          + '<div class="ba-settings-muted"><code>' + escapeHtml(p.userId) + '</code> · ' + escapeHtml(p.channelId) + '（' + escapeHtml(meta.label) + '）· ' + escapeHtml(formatTime(p.approvedAtMs)) + '</div></div>'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pairing-revoke" data-channel-id="' + escapeHtml(p.channelId) + '" data-user-id="' + escapeHtml(p.userId) + '">撤销授权</button>'
+          + '</div>';
+      }).join('')
+      : '<p class="ba-settings-muted">还没有已批准的用户。</p>';
+
+    const channelOptions = (state.items || []).map(item => {
+      const id = item.config && item.config.id;
+      return id ? '<option value="' + escapeHtml(id) + '">' + escapeHtml(id) + '</option>' : '';
+    }).join('');
+
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">配对与授权</h3><p class="ba-settings-muted">新用户私聊机器人时会收到 8 位配对码。你可以在这里一键批准待批用户，或凭配对码批准。</p></div>'
+      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">刷新</button>'
+      + '</div>'
+      + renderNotice(state)
+      + subTabs
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>凭配对码批准</strong></div>'
+      + '<div class="ba-settings-code-bar">'
+      + '<select class="blora-input" data-pairing-code-channel>' + channelOptions + '</select>'
+      + '<input class="blora-input" data-pairing-code-input placeholder="输入 8 位配对码（如 K7M2P9QX）" maxlength="16" autocomplete="off" spellcheck="false">'
+      + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="approve-by-code">批准</button>'
+      + '</div></section>'
+      + '<div class="ba-settings-pair-grid">'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>待批准请求 (' + state.pairing.pending.length + ')</strong></div>' + pendingRows + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>已授权用户 (' + state.pairing.approved.length + ')</strong></div>' + approvedRows + '</section>'
+      + '</div>';
+  }
+
+  function renderAboutHtml(state) {
+    const online = (state.items || []).filter(i => i.state === 'online').length;
+    return '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">关于 IM 渠道</h3>'
+      + '<p class="ba-settings-muted">渠道由 blora-server 内的 Rust 原生框架托管，每个聊天会话都在 Agent 模式下运行。</p></div></div>'
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-detail__grid">'
+      + '<span>已配置渠道</span><span>' + (state.items || []).length + ' 个（在线 ' + online + ' 个）</span>'
+      + '<span>配置文件目录</span><span>~/.blora/channels/（Unix 强制 0600 权限，密钥脱敏返回）</span>'
+      + '<span>默认审批策略</span><span>auto（高危操作需 IM 内 /approve 或飞书卡片审批）；可在渠道编辑里改为 ask</span>'
+      + '<span>完整文档</span><span>仓库内 <code>docs/operations/channels.md</code></span>'
+      + '</div></section>';
+  }
+
+  function renderBody(state) {
+    if (state.section === 'about') return renderAboutHtml(state);
+    switch (state.sub) {
+      case 'add': return renderAddPickerHtml();
+      case 'form': return renderFormHtml(state);
+      case 'qr': return renderQrHtml(state);
+      case 'pairing': return renderPairingHtml(state);
+      default: return renderListHtml(state);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Controller (browser only)
+  // -------------------------------------------------------------------------
+
+  function createController(modal, initialSection) {
+    const root = modal.element;
+    const state = {
+      section: initialSection === 'about' ? 'about' : 'channels',
+      sub: 'list',
+      items: [],
+      pairing: { pending: [], approved: [] },
+      loading: false,
+      busy: '',
+      notice: null,
+      form: null,
+      formIsEdit: false,
+      formPreviews: null,
+      qr: null,
+    };
+
+    let starTick = 0;
+    let closed = false;
+    let qrTimer = null;
+    let qrPollInFlight = false;
+    let qrSignature = '';
+    let autoReturnTimer = null;
+
+    async function csrf(extra) {
+      if (window.app && typeof window.app._csrfHeaders === 'function') {
+        try { return await window.app._csrfHeaders(extra); } catch (_) { /* fall through */ }
+      }
+      return extra;
+    }
+
+    async function request(path, options) {
+      const opts = options || {};
+      const headers = await csrf(opts.body ? { 'Content-Type': 'application/json' } : {});
+      const response = await fetch(path, {
+        credentials: 'same-origin',
+        method: opts.method || 'GET',
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        headers,
+      });
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = { error: text.slice(0, 200) }; }
+      }
+      if (!response.ok) {
+        let msg = (data && (data.error || data.message)) || '';
+        if (typeof msg !== 'string') msg = JSON.stringify(msg);
+        if (response.status === 401) {
+          msg = '当前 daemon 开启了访问令牌鉴权，请先完成登录或解锁后再管理渠道。';
+        } else if (!msg) {
+          msg = '请求失败 (HTTP ' + response.status + ')';
+        }
+        const err = new Error(msg);
+        err.status = response.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function bodyHost() {
+      return root.querySelector('[data-settings-body]');
+    }
+
+    function render() {
+      if (closed) return;
+      const host = bodyHost();
+      if (host) host.innerHTML = renderBody(state);
+      const badge = root.querySelector('[data-nav-pairing-count]');
+      if (badge) {
+        badge.textContent = state.pairing.pending.length ? String(state.pairing.pending.length) : '';
+        badge.hidden = !state.pairing.pending.length;
+      }
+    }
+
+    function stopQrTimer() {
+      if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+      if (autoReturnTimer) { clearTimeout(autoReturnTimer); autoReturnTimer = null; }
+    }
+
+    async function refreshPairing() {
+      try {
+        const data = await request('/api/channels/pairing');
+        state.pairing = {
+          pending: (data && data.pending) || [],
+          approved: (data && data.approved) || [],
+        };
+        if (state.sub === 'list' || state.sub === 'pairing') render();
+      } catch (_) { /* keep old snapshot */ }
+    }
+
+    async function refreshAll(showToastNotice) {
+      state.loading = true;
+      if (state.sub === 'list') render();
+      try {
+        const [listRes] = await Promise.all([
+          request('/api/channels'),
+          refreshPairing(),
+        ]);
+        state.items = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
+        if (showToastNotice) state.notice = { text: '已刷新渠道状态与配对列表', tone: 'success' };
+      } catch (err) {
+        state.notice = { text: err.message || '读取渠道失败', tone: 'danger' };
+      } finally {
+        state.loading = false;
+        if (state.sub === 'list' || state.sub === 'pairing' || state.section === 'about') render();
+      }
+    }
+
+    async function startQr(kind, targetChannelId) {
+      stopQrTimer();
+      qrSignature = '';
+      state.qr = {
+        kind,
+        loginId: '',
+        qrUrl: '',
+        qrSvg: '',
+        status: 'loading',
+        message: '正在生成二维码…',
+        targetChannelId: targetChannelId || '',
+        resultChannelId: '',
+      };
+      state.sub = 'qr';
+      render();
+      try {
+        const path = kind === 'weixin' ? '/api/channels/weixin/qr/start' : '/api/channels/feishu/onboard/start';
+        const data = await request(path, {
+          method: 'POST',
+          body: { channelId: targetChannelId || null },
+        });
+        if (!data || !data.loginId) throw new Error('服务端未返回登录会话 ID');
+        state.qr.loginId = data.loginId;
+        state.qr.qrUrl = data.qrUrl || '';
+        state.qr.qrSvg = data.qrSvg || '';
+        state.qr.status = 'wait';
+        state.qr.message = '';
+        render();
+        qrTimer = setInterval(pollQrOnce, 2000);
+      } catch (err) {
+        state.qr.status = 'failed';
+        state.qr.message = err.message || '获取二维码失败';
+        render();
+      }
+    }
+
+    async function pollQrOnce() {
+      const qr = state.qr;
+      if (closed || !qr || !qr.loginId || qrPollInFlight) return;
+      if (qr.status === 'confirmed' || qr.status === 'failed') return;
+      qrPollInFlight = true;
+      try {
+        const path = (qr.kind === 'weixin' ? '/api/channels/weixin/qr/' : '/api/channels/feishu/onboard/') + encodeURIComponent(qr.loginId);
+        const data = await request(path);
+        if (!data) return;
+        const sig = [data.status, data.qrSvg || '', data.channelId || '', data.message || ''].join('|');
+        qr.status = data.status || qr.status;
+        if (data.qrUrl) qr.qrUrl = data.qrUrl;
+        if (data.qrSvg) qr.qrSvg = data.qrSvg;
+        if (data.channelId) qr.resultChannelId = data.channelId;
+        qr.message = data.message || '';
+        if (qr.status === 'confirmed') {
+          stopQrTimer();
+          await refreshPairing();
+          try {
+            const listRes = await request('/api/channels');
+            state.items = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
+          } catch (_) { /* ignore */ }
+          state.notice = { text: '扫码成功！渠道已保存并启动。', tone: 'success' };
+          render();
+          autoReturnTimer = setTimeout(() => {
+            autoReturnTimer = null;
+            if (!closed && state.sub === 'qr' && state.qr && state.qr.status === 'confirmed') {
+              state.sub = 'list';
+              render();
+            }
+          }, 2600);
+        } else if (sig !== qrSignature && state.sub === 'qr') {
+          qrSignature = sig;
+          render();
+        }
+      } catch (err) {
+        qr.message = err.message || qr.message;
+      } finally {
+        qrPollInFlight = false;
+      }
+    }
+
+    function syncFormFromDom() {
+      if (!state.form || state.sub !== 'form') return;
+      root.querySelectorAll('[data-field]').forEach(el => {
+        const key = el.getAttribute('data-field');
+        if (!(key in state.form)) return;
+        state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+      });
+    }
+
+    async function handleAction(action, ds, trigger) {
+      switch (action) {
+        case 'switch-section':
+          syncFormFromDom();
+          state.section = ds.section === 'about' ? 'about' : 'channels';
+          render();
+          break;
+        case 'switch-sub':
+          stopQrTimer();
+          state.sub = ds.sub === 'pairing' ? 'pairing' : 'list';
+          render();
+          if (state.sub === 'pairing') refreshPairing();
+          break;
+        case 'filter-pairing':
+          stopQrTimer();
+          state.sub = 'pairing';
+          render();
+          refreshPairing();
+          break;
+        case 'open-add':
+          state.sub = 'add';
+          state.notice = null;
+          render();
+          break;
+        case 'pick-manual': {
+          const platform = ds.platform || 'feishu';
+          state.form = emptyForm(platform, uniqueChannelId(platform, state.items));
+          state.formIsEdit = false;
+          state.formPreviews = null;
+          state.notice = null;
+          state.sub = 'form';
+          render();
+          break;
+        }
+        case 'back-list':
+          syncFormFromDom();
+          stopQrTimer();
+          state.sub = 'list';
+          state.busy = '';
+          render();
+          break;
+        case 'refresh':
+          await refreshAll(true);
+          break;
+        case 'edit-channel': {
+          const item = (state.items || []).find(i => i.config && i.config.id === ds.id);
+          if (!item) return;
+          state.form = formFromStatus(item);
+          state.formIsEdit = true;
+          const p = item.config.platform;
+          state.formPreviews = {
+            [p]: p === 'weixin' ? item.tokenPreview : p === 'feishu' ? item.appSecretPreview : p === 'wecom' ? item.secretPreview : item.passwordPreview,
+          };
+          state.notice = null;
+          state.sub = 'form';
+          render();
+          break;
+        }
+        case 'start-qr':
+          await startQr(ds.kind === 'feishu' ? 'feishu' : 'weixin', ds.channelId || '');
+          break;
+        case 'retry-qr':
+          if (state.qr) await startQr(state.qr.kind, state.qr.targetChannelId);
+          break;
+        case 'copy-qr-url':
+          try {
+            await navigator.clipboard.writeText((state.qr && state.qr.qrUrl) || '');
+            state.notice = { text: '扫码链接已复制到剪贴板', tone: 'success' };
+          } catch (_) {
+            state.notice = { text: '当前环境无法直接写剪贴板，请手动复制上方链接文本', tone: 'info' };
+          }
+          render();
+          break;
+        case 'toggle-secret': {
+          if (!state.form) syncFormFromDom();
+          const row = trigger && trigger.closest ? trigger.closest('.ba-settings-input-row') : null;
+          const input = row && row.querySelector('input');
+          if (input) {
+            const next = input.type === 'password' ? 'text' : 'password';
+            input.type = next;
+            trigger.textContent = next === 'password' ? '显示' : '隐藏';
+          }
+          break;
+        }
+        case 'save-form': {
+          syncFormFromDom();
+          const errMsg = validateFormClient(state.form);
+          if (errMsg) {
+            state.notice = { text: errMsg, tone: 'danger' };
+            render();
+            return;
+          }
+          state.busy = '正在保存…';
+          state.notice = { text: '正在保存配置并热应用…', tone: 'busy' };
+          render();
+          try {
+            const payload = buildChannelPayload(state.form);
+            if (state.formIsEdit) {
+              await request('/api/channels/' + encodeURIComponent(state.form.id), { method: 'PUT', body: payload });
+            } else {
+              await request('/api/channels', { method: 'POST', body: payload });
+            }
+            state.busy = '';
+            state.notice = { text: '渠道「' + state.form.id + '」已保存并应用', tone: 'success' };
+            state.sub = 'list';
+            await refreshAll(false);
+          } catch (err) {
+            state.busy = '';
+            state.notice = { text: err.message || '保存失败', tone: 'danger' };
+            render();
+          }
+          break;
+        }
+        case 'toggle-channel': {
+          const start = ds.start === '1';
+          try {
+            await request('/api/channels/' + encodeURIComponent(ds.id) + (start ? '/start' : '/stop'), { method: 'POST' });
+            state.notice = { text: start ? '已请求启动渠道' : '已停止渠道', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '操作失败', tone: 'danger' };
+          }
+          await refreshAll(false);
+          break;
+        }
+        case 'restart-channel':
+          try {
+            await request('/api/channels/' + encodeURIComponent(ds.id) + '/restart', { method: 'POST' });
+            state.notice = { text: '已请求重启渠道', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '重启失败', tone: 'danger' };
+          }
+          await refreshAll(false);
+          break;
+        case 'delete-channel': {
+          const confirmed = window.Dialog && typeof window.Dialog.confirm === 'function'
+            ? await window.Dialog.confirm('删除渠道', '确定要删除渠道「' + ds.id + '」吗？配置会被删除，运行中的连接也会停止。', { danger: true, confirmText: '删除', cancelText: '取消' })
+            : false;
+          if (!confirmed) return;
+          try {
+            await request('/api/channels/' + encodeURIComponent(ds.id), { method: 'DELETE' });
+            state.notice = { text: '已删除渠道「' + ds.id + '」', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '删除失败', tone: 'danger' };
+          }
+          await refreshAll(false);
+          break;
+        }
+        case 'pairing-approve':
+          try {
+            await request('/api/channels/pairing/approve', {
+              method: 'POST',
+              body: { channelId: ds.channelId, userId: ds.userId },
+            });
+            state.notice = { text: '已批准用户 ' + ds.userId, tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '批准失败', tone: 'danger' };
+          }
+          await refreshPairing();
+          render();
+          break;
+        case 'approve-by-code': {
+          const channelSelect = root.querySelector('[data-pairing-code-channel]');
+          const codeInput = root.querySelector('[data-pairing-code-input]');
+          const channelId = channelSelect ? channelSelect.value : '';
+          const code = codeInput ? codeInput.value.trim() : '';
+          if (!channelId || !code) {
+            state.notice = { text: '请选择渠道并填写 8 位配对码', tone: 'danger' };
+            render();
+            return;
+          }
+          try {
+            await request('/api/channels/pairing/approve', {
+              method: 'POST',
+              body: { channelId, code },
+            });
+            state.notice = { text: '配对码验证通过，用户已批准', tone: 'success' };
+            await refreshPairing();
+          } catch (err) {
+            state.notice = { text: err.message || '配对码无效或已过期', tone: 'danger' };
+          }
+          render();
+          break;
+        }
+        case 'pairing-revoke': {
+          const confirmed = window.Dialog && typeof window.Dialog.confirm === 'function'
+            ? await window.Dialog.confirm('撤销授权', '确定撤销用户 ' + ds.userId + ' 在渠道 ' + ds.channelId + ' 的访问权限吗？', { danger: true, confirmText: '撤销', cancelText: '取消' })
+            : false;
+          if (!confirmed) return;
+          try {
+            await request('/api/channels/pairing/revoke', {
+              method: 'POST',
+              body: { channelId: ds.channelId, userId: ds.userId },
+            });
+            state.notice = { text: '已撤销该用户授权', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '撤销失败', tone: 'danger' };
+          }
+          await refreshPairing();
+          render();
+          break;
+        }
+        case 'close':
+          modal.close();
+          break;
+        default:
+          break;
+      }
+    }
+
+    root.addEventListener('click', event => {
+      const btn = event.target && event.target.closest ? event.target.closest('[data-action]') : null;
+      if (!btn || !root.contains(btn)) return;
+      event.preventDefault();
+      handleAction(btn.getAttribute('data-action'), btn.dataset || {}, btn);
+    });
+
+    root.addEventListener('input', event => {
+      const el = event.target;
+      if (!el || !el.getAttribute) return;
+      const key = el.getAttribute('data-field');
+      if (key && state.form && state.sub === 'form') {
+        state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+      }
+    });
+
+    root.addEventListener('change', event => {
+      const el = event.target;
+      if (!el || !el.getAttribute) return;
+      const key = el.getAttribute('data-field');
+      if (key && state.form && state.sub === 'form') {
+        state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+      }
+    });
+
+    render();
+    refreshAll(false);
+
+    const starInterval = setInterval(() => {
+      if (closed) return;
+      starTick += 1;
+      const ch = starChar(starTick);
+      root.querySelectorAll('[data-star-slot]').forEach(node => { node.textContent = ch; });
+    }, 420);
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(starInterval);
+      stopQrTimer();
+    };
+    root.addEventListener('blora-close', event => {
+      if (event.target === root) cleanup();
+    });
+    modal.promise.then(cleanup, cleanup);
+
+    return { render, state };
+  }
+
+  let currentModal = null;
+  let openingPromise = null;
+
+  async function open(arg) {
+    if (typeof window === 'undefined' || typeof window.Dialog === 'undefined') return null;
+    const section = normalizeOpenArg(arg);
+    if (currentModal) {
+      if (section === 'about') currentModal.renderSection('about');
+      return currentModal;
+    }
+    if (openingPromise) return openingPromise;
+    openingPromise = (async () => {
+      try { await window.customElements?.whenDefined?.('blora-dialog'); } catch (_) { /* ignore */ }
+      const modal = window.Dialog.showModal({
+        title: '设置',
+        width: 980,
+        content: '<div class="ba-settings-shell" data-settings-root>'
+          + '<div data-settings-nav>' + renderNav({ section, pairing: { pending: [] } }) + '</div>'
+          + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
+          + '</div>',
+        footer: '<button type="button" class="blora-button" data-variant="outline" data-action="close">关闭</button>',
+      });
+      currentModal = modal;
+      // Wrap nav in a persistent host and patch section switching cleanly.
+      const navHost = modal.element.querySelector('[data-settings-nav]');
+      const controller = createController(modal, section);
+      // Keep left nav selection in sync when switching sections.
+      modal.element.addEventListener('click', event => {
+        const btn = event.target && event.target.closest ? event.target.closest('[data-action="switch-section"]') : null;
+        if (!btn || !navHost) return;
+        const sec = btn.getAttribute('data-section') || 'channels';
+        controller.state.section = sec;
+        navHost.innerHTML = renderNav(controller.state);
+      });
+
+      modal.promise.then(() => {
+        if (currentModal === modal) currentModal = null;
+      });
+      return modal;
+    })();
+    try {
+      return await openingPromise;
+    } finally {
+      openingPromise = null;
+    }
+  }
+
+  function close() {
+    if (currentModal) {
+      try { currentModal.close(); } catch (_) { /* ignore */ }
+      currentModal = null;
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.BloraSettings = { open, close };
+    window.BloraChannels = { open: () => open('channels') };
+
+    if (typeof document !== 'undefined' && !window.__baSettingsBound) {
+      window.__baSettingsBound = true;
+      document.addEventListener('click', event => {
+        const target = event.target;
+        if (!target || !target.closest) return;
+        const channelsBtn = target.closest('[data-open-channels]');
+        if (channelsBtn) {
+          event.preventDefault();
+          open('channels');
+          return;
+        }
+        const settingsBtn = target.closest('#baSettingsBtn');
+        if (settingsBtn) {
+          event.preventDefault();
+          open('channels');
+        }
+      });
+    }
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      open,
+      close,
+      STAR_SEQUENCE,
+      PLATFORMS,
+      escapeHtml,
+      starChar,
+      stateBadge,
+      cleanSvg,
+      parseListText,
+      uniqueChannelId,
+      emptyForm,
+      formFromStatus,
+      validateFormClient,
+      buildChannelPayload,
+      normalizeOpenArg,
+      renderBody,
+      renderNav,
+      renderListHtml,
+      renderFormHtml,
+      renderQrHtml,
+      renderPairingHtml,
+    };
+  }
+})();

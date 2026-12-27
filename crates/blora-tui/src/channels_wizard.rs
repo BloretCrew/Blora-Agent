@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! `/channels` IM 渠道管理面板：状态机、非阻塞后台任务、二维码渲染与按键分发。
+//! `/settings` 渠道分页状态机：非阻塞后台 HTTP 任务、二维码与分步表单。
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
-use crate::dialogs::DialogId;
-use crate::view::{ChannelsAction, Hit};
+use crate::view::{Hit, SettingsDialog};
 use blora_types::channels::{
     ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, PairingSnapshot, QrLoginStartResponse,
     QrLoginStatusResponse,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qrcode::QrCode;
+use std::fmt;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub const PLATFORM_WEIXIN: &str = "weixin";
-pub const PLATFORM_FEISHU: &str = "feishu";
-pub const PLATFORM_WECOM: &str = "wecom";
-pub const PLATFORM_BLUEBUBBLES: &str = "bluebubbles";
+pub(crate) const PLATFORM_WEIXIN: &str = "weixin";
+pub(crate) const PLATFORM_FEISHU: &str = "feishu";
+pub(crate) const PLATFORM_WECOM: &str = "wecom";
+pub(crate) const PLATFORM_BLUEBUBBLES: &str = "bluebubbles";
 
-pub const SUPPORTED_PLATFORMS: [&str; 4] = [
+pub(crate) const SUPPORTED_PLATFORMS: [&str; 4] = [
     PLATFORM_WEIXIN,
     PLATFORM_FEISHU,
     PLATFORM_WECOM,
@@ -29,66 +29,158 @@ pub const SUPPORTED_PLATFORMS: [&str; 4] = [
 
 const LIST_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const QR_RESTART_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelsTab {
-    Channels,
+pub(crate) enum ChannelsScreen {
+    List,
+    Detail,
+    DeleteConfirm,
+    AddPlatform,
+    AddFeishuMode,
+    Edit,
+    Qr,
     Pairing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChannelsMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditReturn {
     List,
-    PlatformPick,
-    EditForm,
-    WeixinQr,
-    FeishuQr,
-    ConfirmDelete(String),
+    Detail,
+    AddPlatform,
+    AddFeishuMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairingSection {
+    Pending,
+    Approved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QrKind {
+    Weixin,
+    Feishu,
+}
+
+/// Clickable rows inside the channels settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsRow {
+    Item(usize),
+    Menu(usize),
+    Platform(usize),
+    FeishuMode(usize),
+    Field(usize),
+    Confirm(usize),
+    PairingPending(usize),
+    PairingApproved(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsInputOutcome {
+    Consumed,
+    CloseSettings,
+    PassThrough,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FormField {
+pub(crate) enum FormRow {
+    Field(usize),
+    AdvancedToggle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FormField {
     pub key: String,
     pub label: String,
     pub value: String,
     pub secret: bool,
+    pub advanced: bool,
+    pub locked: bool,
     pub hint: String,
 }
 
 impl FormField {
-    fn new(key: &str, label: &str, value: String, secret: bool, hint: &str) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        key: &str,
+        label: &str,
+        value: String,
+        secret: bool,
+        advanced: bool,
+        locked: bool,
+        hint: &str,
+    ) -> Self {
         Self {
             key: key.to_owned(),
             label: label.to_owned(),
             value,
             secret,
+            advanced,
+            locked,
             hint: hint.to_owned(),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PairingSelection {
-    Pending { channel_id: String, user_id: String },
-    Approved { channel_id: String, user_id: String },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailItem {
+    ToggleRunning,
+    Edit,
+    QrLogin,
+    Pairing,
+    Delete,
+    Back,
 }
 
-pub fn platform_label(platform: &str) -> &'static str {
+pub(crate) fn platform_label(platform: &str) -> &'static str {
     match platform {
-        PLATFORM_WEIXIN => "个人微信 (iLink)",
+        PLATFORM_WEIXIN => "个人微信",
         PLATFORM_FEISHU => "飞书 / Lark",
         PLATFORM_WECOM => "企业微信 AI Bot",
-        PLATFORM_BLUEBUBBLES => "iMessage (BlueBubbles)",
+        PLATFORM_BLUEBUBBLES => "iMessage / BlueBubbles",
         _ => "未知平台",
     }
 }
 
-pub fn platform_hint(platform: &str) -> &'static str {
+fn platform_short_name(platform: &str) -> &'static str {
     match platform {
-        PLATFORM_WEIXIN => "扫码登录微信，自动获取并保存凭证",
-        PLATFORM_FEISHU => "扫码一键建应用（表单内 Ctrl+Q），或手填 App ID / Secret",
-        PLATFORM_WECOM => "填写企业微信 AI Bot 的 bot_id 与 secret",
-        PLATFORM_BLUEBUBBLES => "连接 Mac 上的 BlueBubbles 服务收发 iMessage",
+        PLATFORM_WEIXIN => "微信",
+        PLATFORM_FEISHU => "飞书",
+        PLATFORM_WECOM => "企微",
+        PLATFORM_BLUEBUBBLES => "iMessage",
+        _ => "渠道",
+    }
+}
+
+pub(crate) fn permission_mode_hint(mode: &str) -> &'static str {
+    match mode {
+        "auto" => "默认，高风险操作需审批",
+        "ask" => "每次写和执行都审批",
+        "acceptEdits" => "自动接受文件编辑",
+        "plan" => "计划模式，只读规划",
+        "yolo" => "全自动执行（谨慎）",
+        _ => "",
+    }
+}
+
+pub(crate) fn dm_policy_hint(policy: &str) -> &'static str {
+    match policy {
+        "pairing" => "配对码审批（推荐）",
+        "allowlist" => "仅白名单用户可用",
+        "open" => "开放（需允许所有用户）",
+        "disabled" => "关闭私聊",
+        _ => "",
+    }
+}
+
+pub(crate) fn group_policy_hint(policy: &str) -> &'static str {
+    match policy {
+        "disabled" => "关闭群聊",
+        "mention" => "需 @ 机器人触发",
+        "allowlist" => "白名单群可用",
+        "open" => "开放群聊",
+        "pairing" => "配对审批",
         _ => "",
     }
 }
@@ -115,74 +207,94 @@ fn parse_csv(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn secret_hint(preview: Option<&str>, extra: &str) -> String {
+fn secret_placeholder(preview: Option<&str>, is_new: bool) -> String {
     match preview.filter(|p| !p.is_empty()) {
-        Some(preview) => format!("密码留空保留原值（当前 {preview}）。{extra}"),
-        None => format!("密码输入时不回显；留空表示不修改。{extra}"),
+        Some(p) if !is_new => format!("已配置（{p}，留空保持不变）"),
+        None if !is_new => "已配置（留空保持不变）".to_owned(),
+        _ => "输入密钥；扫码登录可自动获取".to_owned(),
     }
 }
 
-/// 按平台构造编辑表单字段。`include_id` 为 true（新建）时首项包含可编辑的渠道 id。
-pub fn build_form_fields(
+/// 构造按平台分组的表单字段：常用字段在前，高级字段标记 `advanced` 默认收起。
+pub(crate) fn build_form_fields(
     cfg: &ChannelConfig,
     previews: &ChannelSecretPreviews,
     include_id: bool,
 ) -> Vec<FormField> {
     let mut fields = Vec::new();
-    if include_id {
-        fields.push(FormField::new(
-            "id",
-            "渠道 ID",
-            cfg.id.clone(),
-            false,
-            "唯一标识（字母/数字/-/_），创建后不可修改",
-        ));
-    }
     fields.push(FormField::new(
         "name",
-        "显示名称",
+        "名称",
         cfg.name.clone().unwrap_or_default(),
         false,
-        "可选备注名，留空使用渠道 ID",
+        false,
+        false,
+        "备注名称，留空显示渠道 ID",
+    ));
+    fields.push(FormField::new(
+        "id",
+        "渠道 ID",
+        cfg.id.clone(),
+        false,
+        false,
+        !include_id,
+        if include_id {
+            "字母、数字、-、_，创建后不可修改"
+        } else {
+            "已有渠道 ID 不可修改"
+        },
     ));
     fields.push(FormField::new(
         "workspace",
-        "工作目录",
+        "工作区",
         cfg.workspace.clone().unwrap_or_default(),
         false,
-        "可选，Agent 处理消息时绑定的工作区路径",
+        false,
+        false,
+        "Agent 处理消息的工作目录，留空用 daemon 默认",
+    ));
+    fields.push(FormField::new(
+        "permission_mode",
+        "权限模式",
+        if cfg.permission_mode.is_empty() {
+            "auto".to_owned()
+        } else {
+            cfg.permission_mode.clone()
+        },
+        false,
+        false,
+        false,
+        "←→ 切换权限模式",
     ));
     fields.push(FormField::new(
         "dm_policy",
         "私聊策略",
         cfg.dm_policy.clone(),
         false,
-        "pairing(配对审批) / allowlist(白名单) / open(开放) / disabled；左右键切换",
-    ));
-    fields.push(FormField::new(
-        "group_policy",
-        "群聊策略",
-        cfg.group_policy.clone(),
         false,
-        "disabled / mention(需@) / allowlist / open / pairing；左右键切换",
-    ));
-    fields.push(FormField::new(
-        "allow_all_users",
-        "允许所有用户",
-        cfg.allow_all_users.to_string(),
         false,
-        "true / false；策略设为 open 时需同时为 true，左右键切换",
+        "open 需同时在高级设置开启「允许所有用户」",
     ));
-    fields.push(FormField::new(
-        "allowed_users",
-        "用户白名单",
-        cfg.allowed_users.join(", "),
-        false,
-        "逗号分隔的用户 ID 列表",
-    ));
-
     match cfg.platform.as_str() {
         PLATFORM_WEIXIN => {
+            fields.push(FormField::new(
+                "account_id",
+                "账号 ID",
+                cfg.account_id.clone().unwrap_or_default(),
+                false,
+                false,
+                false,
+                "扫码登录自动写入，一般无需手填",
+            ));
+            fields.push(FormField::new(
+                "token",
+                "Token",
+                String::new(),
+                true,
+                false,
+                false,
+                &secret_placeholder(previews.token_preview.as_deref(), include_id),
+            ));
             fields.push(FormField::new(
                 "base_url",
                 "接口地址",
@@ -190,7 +302,9 @@ pub fn build_form_fields(
                     .clone()
                     .unwrap_or_else(|| "https://ilinkai.weixin.qq.com".to_owned()),
                 false,
-                "微信使用扫码登录获取凭证（按 Ctrl+Q 扫码/重新扫码），一般无需改地址",
+                false,
+                false,
+                "微信 iLink 接口地址，通常保持默认",
             ));
         }
         PLATFORM_FEISHU => {
@@ -199,36 +313,31 @@ pub fn build_form_fields(
                 "App ID",
                 cfg.app_id.clone().unwrap_or_default(),
                 false,
-                "飞书开放平台应用的 App ID；也可按 Ctrl+Q 扫码一键建应用",
+                false,
+                false,
+                "飞书开放平台应用 App ID",
             ));
             fields.push(FormField::new(
                 "app_secret",
                 "App Secret",
                 String::new(),
                 true,
-                &secret_hint(
-                    previews.app_secret_preview.as_deref(),
-                    "Ctrl+Q 可扫码建应用",
-                ),
+                false,
+                false,
+                &secret_placeholder(previews.app_secret_preview.as_deref(), include_id),
             ));
             fields.push(FormField::new(
                 "domain",
                 "站点域名",
                 if cfg.domain == "lark" {
-                    "lark"
+                    "lark".to_owned()
                 } else {
-                    "feishu"
-                }
-                .to_owned(),
+                    "feishu".to_owned()
+                },
                 false,
-                "feishu(国内飞书) / lark(海外 Lark)；左右键切换",
-            ));
-            fields.push(FormField::new(
-                "require_mention",
-                "群聊需@机器人",
-                cfg.require_mention.to_string(),
                 false,
-                "true / false；左右键切换",
+                false,
+                "feishu 国内飞书 / lark 海外 Lark，←→ 切换",
             ));
         }
         PLATFORM_WECOM => {
@@ -237,14 +346,18 @@ pub fn build_form_fields(
                 "Bot ID",
                 cfg.bot_id.clone().unwrap_or_default(),
                 false,
-                "企业微信智能机器人 bot_id",
+                false,
+                false,
+                "企业微信智能机器人 Bot ID",
             ));
             fields.push(FormField::new(
                 "secret",
                 "Secret",
                 String::new(),
                 true,
-                &secret_hint(previews.secret_preview.as_deref(), "企业微信 AI Bot 密钥"),
+                false,
+                false,
+                &secret_placeholder(previews.secret_preview.as_deref(), include_id),
             ));
         }
         PLATFORM_BLUEBUBBLES => {
@@ -253,22 +366,88 @@ pub fn build_form_fields(
                 "服务地址",
                 cfg.server_url.clone().unwrap_or_default(),
                 false,
-                "BlueBubbles 服务地址，例如 http://192.168.1.10:1234",
+                false,
+                false,
+                "BlueBubbles 地址，如 http://192.168.1.10:1234",
             ));
             fields.push(FormField::new(
                 "password",
                 "密码",
                 String::new(),
                 true,
-                &secret_hint(
-                    previews.password_preview.as_deref(),
-                    "BlueBubbles 服务端密码",
-                ),
+                false,
+                false,
+                &secret_placeholder(previews.password_preview.as_deref(), include_id),
             ));
+        }
+        _ => {}
+    }
+
+    // 高级设置（默认折叠）
+    fields.push(FormField::new(
+        "allow_all_users",
+        "允许所有用户",
+        cfg.allow_all_users.to_string(),
+        false,
+        true,
+        false,
+        "私聊或群策略为 open 时必须开启（true）",
+    ));
+    fields.push(FormField::new(
+        "allowed_users",
+        "用户白名单",
+        cfg.allowed_users.join(", "),
+        false,
+        true,
+        false,
+        "逗号分隔的用户 ID（私聊策略为 allowlist 时生效）",
+    ));
+    fields.push(FormField::new(
+        "group_policy",
+        "群聊策略",
+        cfg.group_policy.clone(),
+        false,
+        true,
+        false,
+        "←→ 切换群聊触发策略",
+    ));
+    fields.push(FormField::new(
+        "require_mention",
+        "群聊需 @",
+        cfg.require_mention.to_string(),
+        false,
+        true,
+        false,
+        "true 时群里需 @ 机器人才响应",
+    ));
+    fields.push(FormField::new(
+        "group_allowed_ids",
+        "群白名单",
+        cfg.group_allowed_ids.join(", "),
+        false,
+        true,
+        false,
+        "逗号分隔的群 ID（group_policy 为 allowlist 时生效）",
+    ));
+    match cfg.platform.as_str() {
+        PLATFORM_WEIXIN => {
+            fields.push(FormField::new(
+                "split_multiline",
+                "多行分段发送",
+                cfg.split_multiline.to_string(),
+                false,
+                true,
+                false,
+                "true 时把多行长回复拆成多条发送",
+            ));
+        }
+        PLATFORM_BLUEBUBBLES => {
             fields.push(FormField::new(
                 "webhook_base_url",
                 "Webhook 回调地址",
                 cfg.webhook_base_url.clone().unwrap_or_default(),
+                false,
+                true,
                 false,
                 "BlueBubbles 可访问到本机 daemon 的地址前缀",
             ));
@@ -277,6 +456,8 @@ pub fn build_form_fields(
                 "Webhook 监听",
                 cfg.webhook_listen.clone().unwrap_or_default(),
                 false,
+                true,
+                false,
                 "host:port 格式，例如 0.0.0.0:8645",
             ));
             fields.push(FormField::new(
@@ -284,7 +465,9 @@ pub fn build_form_fields(
                 "提及匹配规则",
                 cfg.mention_patterns.join(", "),
                 false,
-                "逗号分隔的正则或关键词，用于群聊触发",
+                true,
+                false,
+                "逗号分隔的关键词或正则",
             ));
         }
         _ => {}
@@ -301,23 +484,33 @@ fn field_value<'a>(fields: &'a [FormField], key: &str) -> Option<&'a str> {
 
 fn field_bool(fields: &[FormField], key: &str, fallback: bool) -> bool {
     match field_value(fields, key).map(str::trim) {
-        Some("true" | "1" | "yes" | "是") => true,
-        Some("false" | "0" | "no" | "否") => false,
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
         _ => fallback,
     }
 }
 
-/// 将表单字段合并回 `ChannelConfig`。留空的 secret 字段转为 `None`，由服务端保留原密钥。
-pub fn apply_form_fields(base: &ChannelConfig, fields: &[FormField]) -> ChannelConfig {
+/// 把表单合并回 `ChannelConfig` 副本。
+///
+/// 安全约束：所有密钥字段只取表单新输入；表单未修改时一律为 `None`（而非后端脱敏预览或原值），
+/// 由服务端 `preserve_omitted_secrets` 恢复原密钥，绝不提交掩码字符串。
+pub(crate) fn apply_form_fields(base: &ChannelConfig, fields: &[FormField]) -> ChannelConfig {
     let mut cfg = base.clone();
     if let Some(id) = field_value(fields, "id") {
-        cfg.id = id.trim().to_owned();
+        if !id.trim().is_empty() {
+            cfg.id = id.trim().to_owned();
+        } else if cfg.id.is_empty() {
+            cfg.id = String::new();
+        }
     }
     if let Some(value) = field_value(fields, "name") {
         cfg.name = opt_string(value);
     }
     if let Some(value) = field_value(fields, "workspace") {
         cfg.workspace = opt_string(value);
+    }
+    if let Some(value) = field_value(fields, "permission_mode") {
+        cfg.permission_mode = value.trim().to_owned();
     }
     if let Some(value) = field_value(fields, "dm_policy") {
         cfg.dm_policy = value.trim().to_ascii_lowercase();
@@ -326,39 +519,34 @@ pub fn apply_form_fields(base: &ChannelConfig, fields: &[FormField]) -> ChannelC
         cfg.group_policy = value.trim().to_ascii_lowercase();
     }
     cfg.allow_all_users = field_bool(fields, "allow_all_users", cfg.allow_all_users);
+    cfg.require_mention = field_bool(fields, "require_mention", cfg.require_mention);
     if let Some(value) = field_value(fields, "allowed_users") {
         cfg.allowed_users = parse_csv(value);
+    }
+    if let Some(value) = field_value(fields, "group_allowed_ids") {
+        cfg.group_allowed_ids = parse_csv(value);
     }
     if let Some(value) = field_value(fields, "base_url") {
         cfg.base_url = opt_string(value);
     }
+    if let Some(value) = field_value(fields, "account_id") {
+        cfg.account_id = opt_string(value);
+    }
     if let Some(value) = field_value(fields, "app_id") {
         cfg.app_id = opt_string(value);
     }
-    if let Some(value) = field_value(fields, "app_secret") {
-        // 空字符串 -> None，服务端 preserve_omitted_secrets 会保留原密钥。
-        cfg.app_secret = opt_string(value);
-    }
     if let Some(value) = field_value(fields, "domain") {
         cfg.domain = if value.trim() == "lark" {
-            "lark"
+            "lark".to_owned()
         } else {
-            "feishu"
-        }
-        .to_owned();
+            "feishu".to_owned()
+        };
     }
-    cfg.require_mention = field_bool(fields, "require_mention", cfg.require_mention);
     if let Some(value) = field_value(fields, "bot_id") {
         cfg.bot_id = opt_string(value);
     }
-    if let Some(value) = field_value(fields, "secret") {
-        cfg.secret = opt_string(value);
-    }
     if let Some(value) = field_value(fields, "server_url") {
         cfg.server_url = opt_string(value);
-    }
-    if let Some(value) = field_value(fields, "password") {
-        cfg.password = opt_string(value);
     }
     if let Some(value) = field_value(fields, "webhook_base_url") {
         cfg.webhook_base_url = opt_string(value);
@@ -369,22 +557,30 @@ pub fn apply_form_fields(base: &ChannelConfig, fields: &[FormField]) -> ChannelC
     if let Some(value) = field_value(fields, "mention_patterns") {
         cfg.mention_patterns = parse_csv(value);
     }
+    cfg.split_multiline = field_bool(fields, "split_multiline", cfg.split_multiline);
+
+    cfg.token = opt_string(field_value(fields, "token").unwrap_or(""));
+    cfg.app_secret = opt_string(field_value(fields, "app_secret").unwrap_or(""));
+    cfg.secret = opt_string(field_value(fields, "secret").unwrap_or(""));
+    cfg.password = opt_string(field_value(fields, "password").unwrap_or(""));
+    cfg.encrypt_key = None;
+    cfg.verification_token = None;
     cfg
 }
 
 fn field_choices(key: &str) -> &'static [&'static str] {
     match key {
+        "permission_mode" => &["auto", "ask", "acceptEdits", "plan", "yolo"],
         "dm_policy" => &["pairing", "allowlist", "open", "disabled"],
         "group_policy" => &["disabled", "mention", "allowlist", "open", "pairing"],
         "domain" => &["feishu", "lark"],
-        "require_mention" | "allow_all_users" => &["true", "false"],
+        "require_mention" | "allow_all_users" | "split_multiline" => &["true", "false"],
         _ => &[],
     }
 }
 
-/// 用 Unicode 半块字符渲染二维码（带 2 模块白边），每个字符串元素对应一行终端文本。
-/// 在视图中以黑前景 + 白背景绘制即可被手机摄像头正常识别。
-pub fn qr_halfblock_rows(url: &str) -> Vec<String> {
+/// 用 Unicode 半块字符渲染二维码（带 2 模块白边）。
+pub(crate) fn qr_halfblock_rows(url: &str) -> Vec<String> {
     if url.trim().is_empty() {
         return Vec::new();
     }
@@ -423,12 +619,6 @@ pub fn qr_halfblock_rows(url: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // 后台任务队列（UI 线程绝不阻塞 HTTP）
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QrKind {
-    Weixin,
-    Feishu,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum JobKey {
@@ -473,7 +663,9 @@ struct ChannelsJobs {
     rx: mpsc::Receiver<JobResult>,
     active: Vec<JobKey>,
     last_refresh: Option<Instant>,
+    last_pairing_refresh: Option<Instant>,
     last_qr_poll: Option<Instant>,
+    last_qr_restart: Option<Instant>,
     next_mutation_seq: u64,
 }
 
@@ -485,13 +677,29 @@ impl ChannelsJobs {
             rx,
             active: Vec::new(),
             last_refresh: None,
+            last_pairing_refresh: None,
             last_qr_poll: None,
+            last_qr_restart: None,
             next_mutation_seq: 1,
         }
     }
 
     fn is_active(&self, key: &JobKey) -> bool {
         self.active.iter().any(|item| item == key)
+    }
+}
+
+impl Clone for ChannelsJobs {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ChannelsJobs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelsJobs")
+            .field("active", &self.active)
+            .finish()
     }
 }
 
@@ -502,24 +710,24 @@ fn channels_wake() -> Option<crate::event_pump::WakeSender> {
     CHANNELS_WAKE.get().cloned()
 }
 
-pub(super) fn set_channels_wake(wake: crate::event_pump::WakeSender) {
+pub(crate) fn set_channels_wake(wake: crate::event_pump::WakeSender) {
     let _ = CHANNELS_WAKE.set(wake);
 }
 
 fn error_text(err: &DaemonClientError) -> String {
     match err {
         DaemonClientError::UnsupportedCapability { .. } => {
-            "当前后台服务不支持 IM 渠道管理，请升级或重启新版 daemon（blora daemon stop 后重新打开）".to_owned()
+            "当前后台服务不支持 IM 渠道管理，请升级或重启新版 daemon".to_owned()
         }
         other => other.to_string(),
     }
 }
 
 fn no_client_message() -> String {
-    "当前未连接后台 Daemon，无法管理 IM 渠道；请启动 daemon 并使用 daemon 模式进入".to_owned()
+    "未连接后台 Daemon：渠道管理需在 daemon 模式下使用".to_owned()
 }
 
-fn spawn_job<F>(dialog: &mut ChannelsDialog, client: &DaemonClient, key: JobKey, work: F)
+fn spawn_job<F>(dialog: &mut ChannelsState, client: &DaemonClient, key: JobKey, work: F)
 where
     F: FnOnce(DaemonClient) -> JobOutcome + Send + 'static,
 {
@@ -540,13 +748,13 @@ where
 }
 
 fn spawn_list_refresh(
-    dialog: &mut ChannelsDialog,
+    dialog: &mut ChannelsState,
     client: Option<&DaemonClient>,
     show_spinner: bool,
 ) {
     let Some(client) = client else {
         dialog.loading = false;
-        dialog.error = Some(no_client_message());
+        dialog.status = no_client_message();
         return;
     };
     if show_spinner {
@@ -558,17 +766,13 @@ fn spawn_list_refresh(
     });
 }
 
-fn spawn_pairing_refresh(
-    dialog: &mut ChannelsDialog,
-    client: Option<&DaemonClient>,
-    record_poll_time: bool,
-) {
+fn spawn_pairing_refresh(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     let Some(client) = client else {
+        dialog.pairing_loading = false;
         return;
     };
-    if record_poll_time {
-        dialog.jobs.last_refresh = Some(Instant::now());
-    }
+    dialog.pairing_loading = true;
+    dialog.jobs.last_pairing_refresh = Some(Instant::now());
     spawn_job(dialog, client, JobKey::Pairing, |client| {
         JobOutcome::Pairing(
             client
@@ -578,25 +782,46 @@ fn spawn_pairing_refresh(
     });
 }
 
-fn refresh_both(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, show_spinner: bool) {
+fn refresh_both(dialog: &mut ChannelsState, client: Option<&DaemonClient>, show_spinner: bool) {
     spawn_list_refresh(dialog, client, show_spinner);
-    spawn_pairing_refresh(dialog, client, false);
+    spawn_pairing_refresh(dialog, client);
+}
+
+fn next_mutation_job_key(dialog: &mut ChannelsState) -> JobKey {
+    loop {
+        let seq = dialog.jobs.next_mutation_seq.max(1);
+        dialog.jobs.next_mutation_seq = seq.wrapping_add(1).max(1);
+        let key = JobKey::Mutation(seq);
+        if !dialog.jobs.is_active(&key) {
+            return key;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 对话框状态
+// 面板状态
 // ---------------------------------------------------------------------------
 
-pub struct ChannelsDialog {
-    pub tab: ChannelsTab,
-    pub mode: ChannelsMode,
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelsState {
+    pub screen: ChannelsScreen,
     pub items: Vec<ChannelStatusInfo>,
     pub selected: usize,
+    pub detail_cursor: usize,
+    pub confirm_cursor: usize,
+    pub platform_cursor: usize,
+    pub feishu_mode_cursor: usize,
     pub fields: Vec<FormField>,
     pub field_cursor: usize,
+    pub advanced_expanded: bool,
+    pub text_editing: bool,
+    pub is_new: bool,
+    pub edit_return: EditReturn,
     pub pairing: PairingSnapshot,
+    pub pairing_section: PairingSection,
     pub pairing_cursor: usize,
     pub loading: bool,
+    pub pairing_loading: bool,
     pub busy: bool,
     pub status: String,
     pub error: Option<String>,
@@ -604,230 +829,328 @@ pub struct ChannelsDialog {
     pub qr_login_id: Option<String>,
     pub qr_state: String,
     pub qr_message: Option<String>,
-    pub fullscreen: bool,
-    pub minimized: bool,
-    pub daemon_attached: bool,
+    pub qr_kind: QrKind,
+    pub initialized: bool,
     base_config: ChannelConfig,
-    is_new: bool,
     editing_id: Option<String>,
-    platform_cursor: usize,
     qr_target_channel: Option<String>,
     qr_base_url: Option<String>,
     jobs: ChannelsJobs,
 }
 
-impl ChannelsDialog {
-    pub fn is_editing_new(&self) -> bool {
-        self.is_new
-    }
-
-    pub fn base_config_platform(&self) -> &str {
-        &self.base_config.platform
-    }
-
-    pub fn editing_id_label(&self) -> String {
-        self.editing_id
-            .clone()
-            .unwrap_or_else(|| self.base_config.id.clone())
-    }
-
-    pub fn platform_selected(&self) -> usize {
-        self.platform_cursor
-    }
-
-    pub fn selected_item(&self) -> Option<&ChannelStatusInfo> {
-        self.items.get(self.selected)
-    }
-
-    pub fn pairing_total(&self) -> usize {
-        self.pairing.pending.len() + self.pairing.approved.len()
-    }
-
-    pub fn pairing_selection(&self) -> Option<PairingSelection> {
-        let pending_len = self.pairing.pending.len();
-        if self.pairing_cursor < pending_len {
-            let item = self.pairing.pending.get(self.pairing_cursor)?;
-            Some(PairingSelection::Pending {
-                channel_id: item.channel_id.clone(),
-                user_id: item.user_id.clone(),
-            })
-        } else {
-            let item = self
-                .pairing
-                .approved
-                .get(self.pairing_cursor.saturating_sub(pending_len))?;
-            Some(PairingSelection::Approved {
-                channel_id: item.channel_id.clone(),
-                user_id: item.user_id.clone(),
-            })
-        }
-    }
-
-    pub fn move_selection(&mut self, down: bool) {
-        let max_idx = match self.mode {
-            ChannelsMode::List => match self.tab {
-                ChannelsTab::Channels => self.items.len().saturating_sub(1),
-                ChannelsTab::Pairing => self.pairing_total().saturating_sub(1),
-            },
-            ChannelsMode::EditForm => self.fields.len().saturating_sub(1),
-            ChannelsMode::PlatformPick => SUPPORTED_PLATFORMS.len() - 1,
-            _ => return,
-        };
-        let cursor = match self.mode {
-            ChannelsMode::List => match self.tab {
-                ChannelsTab::Channels => &mut self.selected,
-                ChannelsTab::Pairing => &mut self.pairing_cursor,
-            },
-            ChannelsMode::EditForm => &mut self.field_cursor,
-            ChannelsMode::PlatformPick => &mut self.platform_cursor,
-            _ => return,
-        };
-        *cursor = if down {
-            cursor.saturating_add(1).min(max_idx)
-        } else {
-            cursor.saturating_sub(1)
-        };
-    }
-
-    pub fn animating(&self) -> bool {
-        self.loading
-            || self.busy
-            || (matches!(self.mode, ChannelsMode::WeixinQr | ChannelsMode::FeishuQr)
-                && matches!(self.qr_state.as_str(), "wait" | "scanned" | "starting"))
-    }
-
-    fn clamp_cursors(&mut self) {
-        self.selected = self.selected.min(self.items.len().saturating_sub(1));
-        self.pairing_cursor = self
-            .pairing_cursor
-            .min(self.pairing_total().saturating_sub(1));
-        self.field_cursor = self.field_cursor.min(self.fields.len().saturating_sub(1));
-    }
-
-    fn active_qr_kind(&self) -> Option<QrKind> {
-        match self.mode {
-            ChannelsMode::WeixinQr => Some(QrKind::Weixin),
-            ChannelsMode::FeishuQr => Some(QrKind::Feishu),
-            _ => None,
-        }
+impl Default for ChannelsState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-fn suggest_channel_id(items: &[ChannelStatusInfo], platform: &str) -> String {
-    let prefix = match platform {
-        PLATFORM_WEIXIN => "weixin",
-        PLATFORM_FEISHU => "feishu",
-        PLATFORM_WECOM => "wecom",
-        PLATFORM_BLUEBUBBLES => "imessage",
-        _ => "channel",
+pub(crate) fn suggest_channel_id(items: &[ChannelStatusInfo], platform: &str) -> String {
+    let base = match platform {
+        PLATFORM_WEIXIN => "weixin-main",
+        PLATFORM_FEISHU => "feishu-main",
+        PLATFORM_WECOM => "wecom-main",
+        PLATFORM_BLUEBUBBLES => "bluebubbles-main",
+        _ => "channel-main",
     };
-    for n in 1..=999 {
-        let candidate = format!("{prefix}-{n}");
+    if !items.iter().any(|item| item.config.id == base) {
+        return base.to_owned();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base}-{n}");
         if !items.iter().any(|item| item.config.id == candidate) {
             return candidate;
         }
     }
-    format!("{prefix}-new")
+    format!("{base}-new")
 }
 
-fn open_new_edit_form(dialog: &mut ChannelsDialog, platform: &str) {
-    let id = suggest_channel_id(&dialog.items, platform);
-    let mut cfg = ChannelConfig::new(platform, &id);
-    if platform == PLATFORM_FEISHU {
-        cfg.domain = "feishu".to_owned();
+impl ChannelsState {
+    pub(crate) fn new() -> Self {
+        Self {
+            screen: ChannelsScreen::List,
+            items: Vec::new(),
+            selected: 0,
+            detail_cursor: 0,
+            confirm_cursor: 1,
+            platform_cursor: 0,
+            feishu_mode_cursor: 0,
+            fields: Vec::new(),
+            field_cursor: 0,
+            advanced_expanded: false,
+            text_editing: false,
+            is_new: false,
+            edit_return: EditReturn::List,
+            pairing: PairingSnapshot {
+                pending: Vec::new(),
+                approved: Vec::new(),
+            },
+            pairing_section: PairingSection::Pending,
+            pairing_cursor: 0,
+            loading: false,
+            pairing_loading: false,
+            busy: false,
+            status: String::new(),
+            error: None,
+            qr_url: None,
+            qr_login_id: None,
+            qr_state: String::new(),
+            qr_message: None,
+            qr_kind: QrKind::Weixin,
+            initialized: false,
+            base_config: ChannelConfig::default(),
+            editing_id: None,
+            qr_target_channel: None,
+            qr_base_url: None,
+            jobs: ChannelsJobs::new(),
+        }
     }
-    dialog.base_config = cfg.clone();
-    dialog.is_new = true;
-    dialog.editing_id = None;
-    dialog.fields = build_form_fields(&cfg, &ChannelSecretPreviews::default(), true);
-    dialog.field_cursor = 0;
-    dialog.mode = ChannelsMode::EditForm;
-    dialog.error = None;
-    dialog.status = match platform {
-        PLATFORM_WEIXIN => "微信请直接扫码登录（列表按 q，或表单按 Ctrl+Q）".to_owned(),
-        PLATFORM_FEISHU => "按 Ctrl+Q 扫码一键创建飞书应用，或填写凭证后 Ctrl+S 保存".to_owned(),
-        _ => format!(
-            "新增{}：填写完成后按 Ctrl+S 或最后一项 Enter 保存",
-            platform_label(platform)
-        ),
-    };
+
+    pub(crate) fn selected_item(&self) -> Option<&ChannelStatusInfo> {
+        self.items.get(self.selected)
+    }
+
+    pub(crate) fn base_config_platform(&self) -> &str {
+        &self.base_config.platform
+    }
+
+    pub(crate) fn animating(&self) -> bool {
+        self.loading
+            || self.busy
+            || (self.screen == ChannelsScreen::Qr
+                && matches!(
+                    self.qr_state.as_str(),
+                    "starting" | "wait" | "scanned" | "expired"
+                ))
+    }
+
+    pub(crate) fn form_rows(&self) -> Vec<FormRow> {
+        let mut rows = Vec::new();
+        for (index, field) in self.fields.iter().enumerate() {
+            if !field.advanced {
+                rows.push(FormRow::Field(index));
+            }
+        }
+        rows.push(FormRow::AdvancedToggle);
+        if self.advanced_expanded {
+            for (index, field) in self.fields.iter().enumerate() {
+                if field.advanced {
+                    rows.push(FormRow::Field(index));
+                }
+            }
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_form_field_keys(&self) -> Vec<&str> {
+        self.form_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                FormRow::Field(index) => self.fields.get(index).map(|f| f.key.as_str()),
+                FormRow::AdvancedToggle => None,
+            })
+            .collect()
+    }
+
+    fn detail_actions(&self) -> Vec<(DetailItem, &'static str)> {
+        let mut menu = Vec::new();
+        if let Some(item) = self.selected_item() {
+            menu.push((
+                DetailItem::ToggleRunning,
+                if is_running_state(&item.state) {
+                    "停止渠道"
+                } else {
+                    "启动渠道"
+                },
+            ));
+        }
+        menu.push((DetailItem::Edit, "编辑配置"));
+        if let Some(item) = self.selected_item() {
+            match item.config.platform.as_str() {
+                PLATFORM_WEIXIN => {
+                    menu.push((DetailItem::QrLogin, "微信扫码登录 / 重新扫码"));
+                }
+                PLATFORM_FEISHU => {
+                    menu.push((DetailItem::QrLogin, "飞书扫码一键建应用"));
+                }
+                _ => {}
+            }
+        }
+        menu.push((DetailItem::Pairing, "配对与授权管理"));
+        menu.push((DetailItem::Delete, "删除渠道"));
+        menu.push((DetailItem::Back, "返回列表"));
+        menu
+    }
+
+    pub(crate) fn detail_menu_labels(&self) -> Vec<&'static str> {
+        self.detail_actions()
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect()
+    }
+
+    pub(crate) fn form_row_hint(&self, row_index: usize) -> Option<String> {
+        match self.form_rows().get(row_index) {
+            Some(FormRow::Field(index)) => self.fields.get(*index).map(|f| f.hint.clone()),
+            Some(FormRow::AdvancedToggle) => {
+                Some("包含允许所有用户、白名单、群聊策略等平台高级项".to_owned())
+            }
+            None => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_form_field(&self) -> Option<&FormField> {
+        match self.form_rows().get(self.field_cursor) {
+            Some(FormRow::Field(index)) => self.fields.get(*index),
+            _ => None,
+        }
+    }
+
+    fn active_form_field_mut(&mut self) -> Option<&mut FormField> {
+        let field_index = match self.form_rows().get(self.field_cursor) {
+            Some(FormRow::Field(index)) => *index,
+            _ => return None,
+        };
+        self.fields.get_mut(field_index)
+    }
+
+    fn active_pairing_len(&self) -> usize {
+        match self.pairing_section {
+            PairingSection::Pending => self.pairing.pending.len(),
+            PairingSection::Approved => self.pairing.approved.len(),
+        }
+    }
+
+    fn clamp_cursors(&mut self) {
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.detail_cursor = self
+            .detail_cursor
+            .min(self.detail_actions().len().saturating_sub(1));
+        self.pairing_cursor = self
+            .pairing_cursor
+            .min(self.active_pairing_len().saturating_sub(1));
+        self.field_cursor = self
+            .field_cursor
+            .min(self.form_rows().len().saturating_sub(1));
+    }
 }
 
-fn open_selected_edit_form(dialog: &mut ChannelsDialog) {
-    let Some(info) = dialog.selected_item().cloned() else {
-        dialog.status = "当前没有可编辑的渠道，按 a 新增".to_owned();
+fn screen_menu_len(dialog: &ChannelsState) -> usize {
+    match dialog.screen {
+        ChannelsScreen::List => dialog.items.len(),
+        ChannelsScreen::Detail => dialog.detail_actions().len(),
+        ChannelsScreen::DeleteConfirm => 2,
+        ChannelsScreen::AddPlatform => SUPPORTED_PLATFORMS.len(),
+        ChannelsScreen::AddFeishuMode => 2,
+        ChannelsScreen::Edit => dialog.form_rows().len(),
+        ChannelsScreen::Pairing => dialog.active_pairing_len(),
+        ChannelsScreen::Qr => 0,
+    }
+}
+
+fn screen_cursor_mut(dialog: &mut ChannelsState) -> Option<&mut usize> {
+    match dialog.screen {
+        ChannelsScreen::List => Some(&mut dialog.selected),
+        ChannelsScreen::Detail => Some(&mut dialog.detail_cursor),
+        ChannelsScreen::DeleteConfirm => Some(&mut dialog.confirm_cursor),
+        ChannelsScreen::AddPlatform => Some(&mut dialog.platform_cursor),
+        ChannelsScreen::AddFeishuMode => Some(&mut dialog.feishu_mode_cursor),
+        ChannelsScreen::Edit => Some(&mut dialog.field_cursor),
+        ChannelsScreen::Pairing => Some(&mut dialog.pairing_cursor),
+        ChannelsScreen::Qr => None,
+    }
+}
+
+pub(crate) fn scroll_channels(state: &mut ChannelsState, up: bool) {
+    if state.screen == ChannelsScreen::Edit && state.text_editing {
         return;
-    };
-    dialog.base_config = info.config.clone();
-    dialog.is_new = false;
-    dialog.editing_id = Some(info.config.id.clone());
-    dialog.fields = build_form_fields(&info.config, &info.previews, false);
-    dialog.field_cursor = 0;
-    dialog.mode = ChannelsMode::EditForm;
-    dialog.error = None;
-    dialog.status = format!("编辑渠道 {} · Ctrl+S 保存 · Esc 返回", info.config.id);
+    }
+    let max_idx = screen_menu_len(state).saturating_sub(1);
+    if let Some(cursor) = screen_cursor_mut(state) {
+        *cursor = if up {
+            cursor.saturating_sub(1)
+        } else {
+            cursor.saturating_add(1).min(max_idx)
+        };
+    }
 }
 
-/// 打开渠道管理弹窗（仅创建状态并派发异步拉取任务，不在 UI 线程做阻塞请求）。
-pub fn open_channels_dialog(client: Option<&DaemonClient>) -> ChannelsDialog {
-    let mut dialog = ChannelsDialog {
-        tab: ChannelsTab::Channels,
-        mode: ChannelsMode::List,
-        items: Vec::new(),
-        selected: 0,
-        fields: Vec::new(),
-        field_cursor: 0,
-        pairing: PairingSnapshot {
-            pending: Vec::new(),
-            approved: Vec::new(),
-        },
-        pairing_cursor: 0,
-        loading: client.is_some(),
-        busy: false,
-        status: String::new(),
-        error: None,
-        qr_url: None,
-        qr_login_id: None,
-        qr_state: String::new(),
-        qr_message: None,
-        fullscreen: false,
-        minimized: false,
-        daemon_attached: client.is_some(),
-        base_config: ChannelConfig::default(),
-        is_new: false,
-        editing_id: None,
-        platform_cursor: 0,
-        qr_target_channel: None,
-        qr_base_url: None,
-        jobs: ChannelsJobs::new(),
-    };
+fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
+    dialog.text_editing = false;
+    dialog.error = None;
+    match dialog.screen {
+        ChannelsScreen::List => return ChannelsInputOutcome::CloseSettings,
+        ChannelsScreen::Detail | ChannelsScreen::Pairing | ChannelsScreen::AddPlatform => {
+            dialog.screen = ChannelsScreen::List;
+            dialog.status.clear();
+        }
+        ChannelsScreen::DeleteConfirm => {
+            dialog.screen = if dialog.selected_item().is_some() {
+                ChannelsScreen::Detail
+            } else {
+                ChannelsScreen::List
+            };
+        }
+        ChannelsScreen::AddFeishuMode => {
+            dialog.screen = ChannelsScreen::AddPlatform;
+        }
+        ChannelsScreen::Edit => {
+            dialog.screen = match dialog.edit_return {
+                EditReturn::List => ChannelsScreen::List,
+                EditReturn::Detail if dialog.selected_item().is_some() => ChannelsScreen::Detail,
+                EditReturn::Detail => ChannelsScreen::List,
+                EditReturn::AddPlatform => ChannelsScreen::AddPlatform,
+                EditReturn::AddFeishuMode => ChannelsScreen::AddFeishuMode,
+            };
+            dialog.status = "已放弃未保存的修改".to_owned();
+        }
+        ChannelsScreen::Qr => {
+            dialog.screen = ChannelsScreen::List;
+            dialog.qr_login_id = None;
+            dialog.qr_url = None;
+            dialog.qr_state.clear();
+            dialog.qr_message = None;
+            dialog.loading = false;
+            dialog.status = "已退出扫码流程".to_owned();
+        }
+    }
+    ChannelsInputOutcome::Consumed
+}
+
+/// 当渠道分页首次激活时后台拉取数据（切换分页再回来保留已加载数据）。
+pub(crate) fn init_channels_panel(state: &mut ChannelsState, client: Option<&DaemonClient>) {
+    if state.initialized {
+        return;
+    }
+    state.initialized = true;
     match client {
         Some(client) if client.supports("channels.manage") => {
-            dialog.status = "正在加载渠道与配对信息…".to_owned();
-            refresh_both(&mut dialog, Some(client), true);
+            state.status = "正在加载渠道与配对信息…".to_owned();
+            refresh_both(state, Some(client), true);
         }
         Some(_) => {
-            dialog.loading = false;
-            dialog.error = Some(
-                "当前后台服务版本过旧，不支持 channels.manage；请重启新版 daemon 后再试".to_owned(),
-            );
-            dialog.status = "daemon 不支持 IM 渠道管理".to_owned();
+            state.loading = false;
+            state.status = "当前后台服务版本过旧，不支持渠道管理；请重启新版 daemon".to_owned();
         }
         None => {
-            dialog.loading = false;
-            dialog.status = "未连接后台 Daemon：IM 渠道与配对数据需在 daemon 模式下管理".to_owned();
+            state.loading = false;
+            state.status = no_client_message();
         }
     }
-    dialog
 }
 
-#[derive(Default)]
-pub struct ChannelsService {
+pub(crate) struct ChannelsService {
     pub changed: bool,
     pub status: Option<String>,
 }
 
-fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut ChannelsService) {
+fn apply_job_result(
+    dialog: &mut ChannelsState,
+    job: JobResult,
+    client: Option<&DaemonClient>,
+    service: &mut ChannelsService,
+) {
     service.changed = true;
     match job.outcome {
         JobOutcome::List(result) => {
@@ -843,48 +1166,52 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
                     }
                     dialog.clamp_cursors();
                     if dialog.status.starts_with("正在加载") {
-                        dialog.status = format!("共 {} 个渠道", dialog.items.len());
+                        dialog.status.clear();
                     }
                 }
                 Err(err) => {
-                    if !dialog.daemon_attached || dialog.error.is_none() {
+                    if dialog.screen != ChannelsScreen::Edit {
                         dialog.error = Some(err);
-                    } else {
-                        dialog.status = format!("刷新渠道失败：{err}");
                     }
                 }
             }
         }
-        JobOutcome::Pairing(result) => match result {
-            Ok(snapshot) => {
-                dialog.pairing = snapshot;
-                dialog.clamp_cursors();
-            }
-            Err(err) => {
-                if dialog.tab == ChannelsTab::Pairing {
-                    dialog.status = format!("获取配对列表失败：{err}");
+        JobOutcome::Pairing(result) => {
+            dialog.pairing_loading = false;
+            match result {
+                Ok(snapshot) => {
+                    dialog.pairing = snapshot;
+                    dialog.clamp_cursors();
+                }
+                Err(err) => {
+                    if dialog.screen == ChannelsScreen::Pairing {
+                        dialog.status = format!("获取配对列表失败：{err}");
+                    }
                 }
             }
-        },
+        }
         JobOutcome::Saved { result, is_create } => {
             dialog.busy = false;
             match result {
                 Ok(info) => {
                     let id = info.config.id.clone();
-                    dialog.mode = ChannelsMode::List;
-                    dialog.tab = ChannelsTab::Channels;
+                    if let Some(slot) = dialog.items.iter_mut().find(|item| item.config.id == id) {
+                        *slot = info;
+                    }
+                    dialog.screen = ChannelsScreen::List;
+                    dialog.text_editing = false;
                     dialog.error = None;
                     let msg = if is_create {
-                        format!("已创建渠道 {id}（{}）", info.state)
+                        format!("已创建渠道 {id}")
                     } else {
-                        format!("已保存渠道 {id}（{}）", info.state)
+                        format!("已保存渠道 {id}")
                     };
                     dialog.status = msg.clone();
                     service.status = Some(msg);
-                    dialog.jobs.last_refresh = None;
+                    spawn_list_refresh(dialog, client, false);
                 }
                 Err(err) => {
-                    dialog.error = Some(format!("保存渠道失败：{err}"));
+                    dialog.error = Some(format!("保存失败：{err}"));
                 }
             }
         }
@@ -892,14 +1219,16 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
             dialog.busy = false;
             match result {
                 Ok(()) => {
-                    dialog.mode = ChannelsMode::List;
+                    dialog.screen = ChannelsScreen::List;
+                    dialog.selected = dialog.selected.min(dialog.items.len().saturating_sub(1));
+                    dialog.error = None;
                     let msg = "已删除渠道".to_owned();
                     dialog.status = msg.clone();
                     service.status = Some(msg);
-                    dialog.jobs.last_refresh = None;
+                    spawn_list_refresh(dialog, client, false);
                 }
                 Err(err) => {
-                    dialog.mode = ChannelsMode::List;
+                    dialog.screen = ChannelsScreen::List;
                     dialog.error = Some(format!("删除渠道失败：{err}"));
                 }
             }
@@ -912,13 +1241,15 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
                     if let Some(slot) = dialog.items.iter_mut().find(|item| item.config.id == id) {
                         *slot = info;
                     }
-                    dialog.jobs.last_refresh = None;
+                    dialog.error = None;
                     let msg = format!("已{verb}渠道 {id}");
                     dialog.status = msg.clone();
                     service.status = Some(msg);
+                    spawn_list_refresh(dialog, client, false);
                 }
                 Err(err) => {
                     dialog.error = Some(format!("{verb}失败：{err}"));
+                    spawn_list_refresh(dialog, client, false);
                 }
             }
         }
@@ -927,6 +1258,7 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
             match result {
                 Ok(msg) => {
                     dialog.status = msg.clone();
+                    dialog.error = None;
                     service.status = Some(msg);
                 }
                 Err(err) => {
@@ -934,16 +1266,17 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
                     dialog.status = err;
                 }
             }
-            dialog.jobs.last_refresh = None;
+            spawn_pairing_refresh(dialog, client);
         }
         JobOutcome::QrStarted { kind, result } => {
-            if dialog.active_qr_kind() != Some(kind) {
+            if dialog.screen != ChannelsScreen::Qr || dialog.qr_kind != kind {
                 return;
             }
             if !matches!(dialog.qr_state.as_str(), "starting") && dialog.qr_login_id.is_some() {
                 return;
             }
             dialog.loading = false;
+            dialog.jobs.last_qr_restart = Some(Instant::now());
             match result {
                 Ok(resp) => {
                     dialog.qr_login_id = Some(resp.login_id);
@@ -953,7 +1286,7 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
                     dialog.jobs.last_qr_poll = None;
                     dialog.error = None;
                     dialog.status = if kind == QrKind::Weixin {
-                        "请使用微信扫描二维码登录".to_owned()
+                        "等待扫码…".to_owned()
                     } else {
                         "请使用飞书扫描二维码创建应用".to_owned()
                     };
@@ -970,7 +1303,8 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
             login_id,
             result,
         } => {
-            if dialog.active_qr_kind() != Some(kind)
+            if dialog.screen != ChannelsScreen::Qr
+                || dialog.qr_kind != kind
                 || dialog.qr_login_id.as_deref() != Some(login_id.as_str())
             {
                 return;
@@ -979,10 +1313,9 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
                 return;
             }
             match result {
-                Ok(resp) => apply_qr_status(dialog, resp, service),
+                Ok(resp) => apply_qr_status(dialog, resp, client, service),
                 Err(err) => {
                     dialog.qr_message = Some(format!("查询扫码状态失败：{err}"));
-                    // 下一轮继续轮询，单次网络抖动不终止扫码。
                     dialog.jobs.last_qr_poll = Some(Instant::now());
                 }
             }
@@ -991,11 +1324,11 @@ fn apply_job_result(dialog: &mut ChannelsDialog, job: JobResult, service: &mut C
 }
 
 fn apply_qr_status(
-    dialog: &mut ChannelsDialog,
+    dialog: &mut ChannelsState,
     resp: QrLoginStatusResponse,
+    client: Option<&DaemonClient>,
     service: &mut ChannelsService,
 ) {
-    let qr_kind = dialog.active_qr_kind();
     if let Some(url) = resp.qr_url.clone() {
         dialog.qr_url = Some(url);
     }
@@ -1008,38 +1341,35 @@ fn apply_qr_status(
         "scanned" => {
             dialog.qr_state = "scanned".to_owned();
             dialog.qr_message = resp.message;
-            dialog.status = "已扫码，请在手机端确认登录/授权…".to_owned();
+            dialog.status = "已扫码，请在手机确认…".to_owned();
         }
         "expired" => {
             dialog.qr_state = "expired".to_owned();
-            dialog.qr_message = Some("二维码已过期，按 r 或 Enter 重新生成二维码".to_owned());
-            dialog.status = "二维码已过期".to_owned();
+            dialog.qr_message = Some("二维码已过期，正在自动刷新…".to_owned());
+            dialog.status = "二维码已过期，正在自动刷新…".to_owned();
         }
         "confirmed" => {
-            dialog.qr_state = "confirmed".to_owned();
-            dialog.mode = ChannelsMode::List;
-            dialog.tab = ChannelsTab::Channels;
+            dialog.screen = ChannelsScreen::List;
             dialog.qr_login_id = None;
             dialog.qr_url = None;
-            let msg = match resp.message {
-                Some(text) if !text.trim().is_empty() => text,
-                _ if qr_kind == Some(QrKind::Feishu) => {
-                    "飞书应用创建成功，渠道已自动启动".to_owned()
-                }
-                _ => "微信扫码登录成功，渠道已自动创建并启动".to_owned(),
-            };
+            dialog.qr_state = "confirmed".to_owned();
+            dialog.qr_message = None;
+            dialog.loading = false;
+            dialog.error = None;
+            let msg = "渠道添加成功".to_owned();
             dialog.status = msg.clone();
             service.status = Some(msg);
             dialog.jobs.last_refresh = None;
+            spawn_list_refresh(dialog, client, false);
         }
         "failed" => {
             dialog.qr_state = "failed".to_owned();
             dialog.qr_message = Some(
                 resp.message
                     .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| "操作失败，请重试".to_owned()),
+                    .unwrap_or_else(|| "扫码失败，请按 r 重试".to_owned()),
             );
-            dialog.status = "扫码流程失败，按 r 重试或 Esc 返回".to_owned();
+            dialog.status = "扫码失败，按 r 重新获取二维码或 Esc 返回".to_owned();
         }
         other => {
             dialog.qr_state = other.to_owned();
@@ -1051,64 +1381,80 @@ fn apply_qr_status(
 }
 
 /// 每帧调用：收取后台任务结果，并调度列表定时刷新与二维码轮询。
-pub fn service_channels_dialog(
-    dialog: Option<&mut ChannelsDialog>,
+pub(crate) fn service_channels_state(
+    slot: Option<&mut ChannelsState>,
     client: Option<&DaemonClient>,
+    active: bool,
 ) -> ChannelsService {
-    let mut service = ChannelsService::default();
-    let Some(dialog) = dialog else {
+    let mut service = ChannelsService {
+        changed: false,
+        status: None,
+    };
+    let Some(dialog) = slot else {
         return service;
     };
     let mut drained = Vec::new();
     while let Ok(job) = dialog.jobs.rx.try_recv() {
         drained.push(job);
     }
-    let mut pending_pairing_refresh = false;
     for job in drained {
-        if matches!(job.outcome, JobOutcome::PairingChanged(_)) {
-            pending_pairing_refresh = true;
-        }
         dialog.jobs.active.retain(|key| *key != job.key);
-        apply_job_result(dialog, job, &mut service);
+        apply_job_result(dialog, job, client, &mut service);
     }
 
     let Some(client) = client else {
+        if active && !dialog.initialized {
+            init_channels_panel(dialog, None);
+            service.changed = true;
+        }
         return service;
     };
     if !client.supports("channels.manage") {
+        if active && !dialog.initialized {
+            init_channels_panel(dialog, Some(client));
+            service.changed = true;
+        }
         return service;
     }
 
-    if pending_pairing_refresh {
-        spawn_pairing_refresh(dialog, Some(client), false);
+    if active && !dialog.initialized {
+        init_channels_panel(dialog, Some(client));
+        service.changed = true;
     }
 
-    match dialog.mode {
-        ChannelsMode::List => {
+    match dialog.screen {
+        ChannelsScreen::List if active => {
             let due = dialog
                 .jobs
                 .last_refresh
                 .is_none_or(|last| last.elapsed() >= LIST_POLL_INTERVAL);
             if due {
-                dialog.jobs.last_refresh = Some(Instant::now());
                 spawn_list_refresh(dialog, Some(client), false);
-                spawn_pairing_refresh(dialog, Some(client), false);
             }
         }
-        ChannelsMode::WeixinQr | ChannelsMode::FeishuQr => {
-            let active = matches!(dialog.qr_state.as_str(), "wait" | "scanned");
-            if active && let Some(login_id) = dialog.qr_login_id.clone() {
+        ChannelsScreen::Qr => {
+            if dialog.qr_state == "expired" {
+                let due = dialog
+                    .jobs
+                    .last_qr_restart
+                    .is_none_or(|last| last.elapsed() >= QR_RESTART_INTERVAL);
+                if due {
+                    dialog.jobs.last_qr_restart = Some(Instant::now());
+                    let kind = dialog.qr_kind;
+                    let target = dialog.qr_target_channel.clone();
+                    let base_url = dialog.qr_base_url.clone();
+                    start_qr_login(dialog, kind, target, base_url, Some(client));
+                }
+            } else if matches!(dialog.qr_state.as_str(), "wait" | "scanned")
+                && let Some(login_id) = dialog.qr_login_id.clone()
+            {
                 let due = dialog
                     .jobs
                     .last_qr_poll
                     .is_none_or(|last| last.elapsed() >= QR_POLL_INTERVAL);
                 if due {
                     dialog.jobs.last_qr_poll = Some(Instant::now());
-                    let kind = if matches!(dialog.mode, ChannelsMode::WeixinQr) {
-                        QrKind::Weixin
-                    } else {
-                        QrKind::Feishu
-                    };
+                    let kind = dialog.qr_kind;
                     let key = JobKey::QrPoll(kind, login_id.clone());
                     spawn_job(dialog, client, key, move |client| {
                         let result = match kind {
@@ -1135,13 +1481,13 @@ pub fn service_channels_dialog(
 // ---------------------------------------------------------------------------
 
 fn start_qr_login(
-    dialog: &mut ChannelsDialog,
+    dialog: &mut ChannelsState,
     kind: QrKind,
     target_channel: Option<String>,
     base_url: Option<String>,
     client: Option<&DaemonClient>,
-    status: &mut String,
 ) {
+    dialog.qr_kind = kind;
     dialog.qr_target_channel = target_channel.clone();
     dialog.qr_base_url = base_url.clone();
     dialog.qr_login_id = None;
@@ -1149,16 +1495,13 @@ fn start_qr_login(
     dialog.qr_message = None;
     dialog.qr_state = "starting".to_owned();
     dialog.loading = true;
+    dialog.busy = false;
     dialog.error = None;
-    dialog.mode = match kind {
-        QrKind::Weixin => ChannelsMode::WeixinQr,
-        QrKind::Feishu => ChannelsMode::FeishuQr,
+    dialog.screen = ChannelsScreen::Qr;
+    dialog.status = match kind {
+        QrKind::Weixin => "正在获取微信二维码…".to_owned(),
+        QrKind::Feishu => "正在生成飞书建应用二维码…".to_owned(),
     };
-    let msg = match kind {
-        QrKind::Weixin => "正在获取微信登录二维码…",
-        QrKind::Feishu => "正在生成飞书应用创建二维码…",
-    };
-    dialog.status = msg.to_owned();
     let Some(client) = client else {
         dialog.loading = false;
         dialog.qr_state = "failed".to_owned();
@@ -1166,27 +1509,30 @@ fn start_qr_login(
         return;
     };
     dialog.jobs.last_qr_poll = Some(Instant::now());
-    let start_target = target_channel.clone();
-    let start_base = base_url.clone();
     spawn_job(dialog, client, JobKey::QrStart(kind), move |client| {
         let result = match kind {
             QrKind::Weixin => {
-                client.weixin_qr_start(start_target.as_deref(), start_base.as_deref())
+                client.weixin_qr_start(target_channel.as_deref(), base_url.as_deref())
             }
-            QrKind::Feishu => client.feishu_onboard_start(None, None),
+            QrKind::Feishu => {
+                client.feishu_onboard_start(target_channel.as_deref(), base_url.as_deref())
+            }
         }
         .map_err(|err| error_text(&err));
         JobOutcome::QrStarted { kind, result }
     });
-    *status = msg.to_owned();
 }
 
 fn require_client(
-    dialog: &mut ChannelsDialog,
+    dialog: &mut ChannelsState,
     client: Option<&DaemonClient>,
 ) -> Option<DaemonClient> {
     match client {
-        Some(client) => Some(client.clone()),
+        Some(client) if client.supports("channels.manage") => Some(client.clone()),
+        Some(_) => {
+            dialog.error = Some("当前后台服务不支持渠道管理，请重启新版 daemon".to_owned());
+            None
+        }
         None => {
             dialog.error = Some(no_client_message());
             None
@@ -1194,23 +1540,46 @@ fn require_client(
     }
 }
 
-fn next_mutation_job(dialog: &mut ChannelsDialog) -> JobKey {
-    loop {
-        let seq = dialog.jobs.next_mutation_seq.max(1);
-        dialog.jobs.next_mutation_seq = seq.wrapping_add(1).max(1);
-        let key = JobKey::Mutation(seq);
-        if !dialog.jobs.is_active(&key) {
-            return key;
-        }
-    }
+fn open_new_edit_form(dialog: &mut ChannelsState, platform: &str, return_to: EditReturn) {
+    let id = suggest_channel_id(&dialog.items, platform);
+    let mut cfg = ChannelConfig::new(platform, &id);
+    cfg.permission_mode = "auto".to_owned();
+    dialog.base_config = cfg.clone();
+    dialog.is_new = true;
+    dialog.editing_id = None;
+    dialog.fields = build_form_fields(&cfg, &ChannelSecretPreviews::default(), true);
+    dialog.field_cursor = 0;
+    dialog.advanced_expanded = false;
+    dialog.text_editing = false;
+    dialog.edit_return = return_to;
+    dialog.error = None;
+    dialog.screen = ChannelsScreen::Edit;
+    dialog.status = format!("填写{}信息，Ctrl+S 保存", platform_short_name(platform));
+}
+
+fn open_selected_edit_form(dialog: &mut ChannelsState, return_to: EditReturn) {
+    let Some(info) = dialog.selected_item().cloned() else {
+        dialog.status = "请先选择渠道".to_owned();
+        return;
+    };
+    dialog.base_config = info.config.clone();
+    dialog.is_new = false;
+    dialog.editing_id = Some(info.config.id.clone());
+    dialog.fields = build_form_fields(&info.config, &info.previews, false);
+    dialog.field_cursor = 0;
+    dialog.advanced_expanded = false;
+    dialog.text_editing = false;
+    dialog.edit_return = return_to;
+    dialog.error = None;
+    dialog.screen = ChannelsScreen::Edit;
+    dialog.status = format!("编辑 {} · Ctrl+S 保存", info.config.id);
 }
 
 fn do_channel_action(
-    dialog: &mut ChannelsDialog,
+    dialog: &mut ChannelsState,
     client: Option<&DaemonClient>,
     action: &'static str,
     verb: &'static str,
-    status: &mut String,
 ) {
     if dialog.busy {
         return;
@@ -1226,103 +1595,26 @@ fn do_channel_action(
     dialog.busy = true;
     dialog.error = None;
     dialog.status = format!("正在{verb}渠道 {id}…");
-    let key = next_mutation_job(dialog);
+    let key = next_mutation_job_key(dialog);
     spawn_job(dialog, &client, key, move |client| JobOutcome::ActionDone {
         result: client
             .channel_action(&id, action)
             .map_err(|err| error_text(&err)),
         verb,
     });
-    *status = dialog.status.clone();
 }
 
-fn do_edit_or_approve(
-    dialog: &mut ChannelsDialog,
-    client: Option<&DaemonClient>,
-    status: &mut String,
-) {
-    match dialog.tab {
-        ChannelsTab::Channels => open_selected_edit_form(dialog),
-        ChannelsTab::Pairing => do_approve(dialog, client, status),
-    }
-}
-
-fn do_approve(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, status: &mut String) {
+fn submit_form(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     if dialog.busy {
         return;
     }
-    let Some(PairingSelection::Pending {
-        channel_id,
-        user_id,
-    }) = dialog.pairing_selection()
-    else {
-        dialog.status = if dialog.tab == ChannelsTab::Pairing {
-            "选中项不是待批准请求（已批准用户可按 d/x 撤销）".to_owned()
-        } else {
-            dialog.status.clone()
-        };
-        return;
-    };
-    let Some(client) = require_client(dialog, client) else {
-        return;
-    };
-    dialog.busy = true;
-    dialog.error = None;
-    let msg = format!("正在批准用户 {user_id}…");
-    dialog.status = msg.clone();
-    let key = next_mutation_job(dialog);
-    spawn_job(dialog, &client, key, move |client| {
-        JobOutcome::PairingChanged(
-            client
-                .channels_pairing_approve(&channel_id, &user_id)
-                .map(|_| format!("已批准用户 {user_id}"))
-                .map_err(|err| format!("批准失败：{}", error_text(&err))),
-        )
-    });
-    *status = msg;
-}
-
-fn do_revoke(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, status: &mut String) {
-    if dialog.busy {
-        return;
-    }
-    match dialog.pairing_selection() {
-        Some(PairingSelection::Approved {
-            channel_id,
-            user_id,
-        }) => {
-            let Some(client) = require_client(dialog, client) else {
-                return;
-            };
-            dialog.busy = true;
-            dialog.error = None;
-            let msg = format!("正在撤销用户 {user_id} 的访问权限…");
-            dialog.status = msg.clone();
-            let key = next_mutation_job(dialog);
-            spawn_job(dialog, &client, key, move |client| {
-                JobOutcome::PairingChanged(
-                    client
-                        .channels_pairing_revoke(&channel_id, &user_id)
-                        .map(|_| format!("已撤销用户 {user_id} 的授权"))
-                        .map_err(|err| format!("撤销失败：{}", error_text(&err))),
-                )
-            });
-            *status = msg;
-        }
-        Some(PairingSelection::Pending { .. }) => {
-            dialog.status = "待批准请求按 Enter/a 批准；无需操作时会自动过期失效".to_owned();
-        }
-        None => {
-            dialog.status = "当前没有配对记录".to_owned();
-        }
-    }
-}
-
-fn submit_form(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, status: &mut String) {
-    if dialog.busy {
-        return;
-    }
+    dialog.text_editing = false;
     let cfg = apply_form_fields(&dialog.base_config, &dialog.fields);
+    if cfg.dm_policy == "open" && !cfg.allow_all_users {
+        dialog.error =
+            Some("私聊策略为 open（开放）时，请展开高级设置并开启「允许所有用户」".to_owned());
+        return;
+    }
     if let Err(err) = cfg.validate(false) {
         dialog.error = Some(err);
         return;
@@ -1339,8 +1631,7 @@ fn submit_form(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, statu
     } else {
         format!("正在保存渠道 {target_id}…")
     };
-    let msg = dialog.status.clone();
-    let key = next_mutation_job(dialog);
+    let key = next_mutation_job_key(dialog);
     spawn_job(dialog, &client, key, move |client| {
         let result = if is_new {
             client.channel_create(&cfg)
@@ -1353,891 +1644,1178 @@ fn submit_form(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, statu
             is_create: is_new,
         }
     });
-    *status = msg;
 }
 
-fn launch_form_qr(dialog: &mut ChannelsDialog, client: Option<&DaemonClient>, status: &mut String) {
-    match dialog.base_config.platform.as_str() {
-        PLATFORM_WEIXIN => {
-            let base_url = field_value(&dialog.fields, "base_url")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let target = dialog.editing_id.clone();
-            start_qr_login(dialog, QrKind::Weixin, target, base_url, client, status);
-        }
-        PLATFORM_FEISHU => {
-            start_qr_login(dialog, QrKind::Feishu, None, None, client, status);
-        }
-        _ => {
-            dialog.status = "当前平台使用密钥凭证配置，无需扫码登录".to_owned();
-        }
+fn execute_delete(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    if dialog.busy {
+        return;
     }
-}
-
-fn delete_selected(dialog: &mut ChannelsDialog) {
-    if let Some(id) = dialog.selected_item().map(|item| item.config.id.clone()) {
-        dialog.mode = ChannelsMode::ConfirmDelete(id);
-        dialog.status = "按 y 确认删除，其他任意键取消".to_owned();
-    }
-}
-
-fn execute_delete(
-    dialog: &mut ChannelsDialog,
-    id: &str,
-    client: Option<&DaemonClient>,
-    status: &mut String,
-) {
-    let Some(client) = require_client(dialog, client) else {
-        dialog.mode = ChannelsMode::List;
+    let Some(id) = dialog.selected_item().map(|item| item.config.id.clone()) else {
+        dialog.screen = ChannelsScreen::List;
         return;
     };
-    let id_owned = id.to_owned();
+    let Some(client) = require_client(dialog, client) else {
+        dialog.screen = ChannelsScreen::List;
+        return;
+    };
     dialog.busy = true;
     dialog.error = None;
-    dialog.mode = ChannelsMode::List;
-    let msg = format!("正在删除渠道 {id_owned}…");
-    dialog.status = msg.clone();
-    let key = next_mutation_job(dialog);
+    dialog.screen = ChannelsScreen::List;
+    dialog.status = format!("正在删除渠道 {id}…");
+    let key = next_mutation_job_key(dialog);
     spawn_job(dialog, &client, key, move |client| {
         JobOutcome::Deleted(
             client
-                .channel_delete(&id_owned)
+                .channel_delete(&id)
                 .map(|_| ())
                 .map_err(|err| error_text(&err)),
         )
     });
-    *status = msg;
 }
 
-pub fn paste_text(dialog: &mut ChannelsDialog, text: &str) {
-    if dialog.minimized || dialog.mode != ChannelsMode::EditForm {
+fn do_approve(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    if dialog.busy {
         return;
     }
-    if let Some(field) = dialog.fields.get_mut(dialog.field_cursor) {
-        for c in text.chars() {
-            if c != '\r' && c != '\n' {
-                field.value.push(c);
-            }
-        }
-    }
-}
-
-pub fn paste_text_slot(slot: &mut Option<ChannelsDialog>, text: &str) {
-    if let Some(dialog) = slot.as_mut() {
-        paste_text(dialog, text);
-    }
-}
-
-fn step_back(dialog: &mut ChannelsDialog, status: &mut String) -> bool {
-    match dialog.mode {
-        ChannelsMode::List => {
-            *status = "已关闭 IM 渠道管理".to_owned();
-            return true;
-        }
-        ChannelsMode::WeixinQr | ChannelsMode::FeishuQr => {
-            dialog.mode = ChannelsMode::List;
-            dialog.qr_login_id = None;
-            dialog.qr_url = None;
-            dialog.qr_state.clear();
-            dialog.qr_message = None;
-            dialog.loading = false;
-            dialog.status = "已退出扫码流程（已开始的扫码可稍后在渠道列表中重试）".to_owned();
-        }
-        _ => {
-            dialog.mode = ChannelsMode::List;
-            dialog.error = None;
-            dialog.status = "按 Enter/e 编辑选中渠道，或 a 新增渠道".to_owned();
-        }
-    }
-    false
-}
-
-fn handle_list_key(
-    dialog: &mut ChannelsDialog,
-    key: KeyEvent,
-    client: Option<&DaemonClient>,
-    status: &mut String,
-) -> Option<bool> {
-    // 返回 None 表示该按键不属于列表专属逻辑，继续走通用逻辑。
-    let plain_char = |c: char| {
-        matches!(key.code, KeyCode::Char(ch) if ch == c)
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    let Some(item) = dialog.pairing.pending.get(dialog.pairing_cursor) else {
+        dialog.status = "没有待批准的用户（←→ 可切换分区查看已授权用户）".to_owned();
+        return;
     };
-    let shift_char = |c: char| matches!(key.code, KeyCode::Char(ch) if ch == c);
+    let channel_id = item.channel_id.clone();
+    let user_id = item.user_id.clone();
+    let Some(client) = require_client(dialog, client) else {
+        return;
+    };
+    dialog.busy = true;
+    dialog.error = None;
+    dialog.status = format!("正在批准用户 {user_id}…");
+    let key = next_mutation_job_key(dialog);
+    spawn_job(dialog, &client, key, move |client| {
+        JobOutcome::PairingChanged(
+            client
+                .channels_pairing_approve(&channel_id, &user_id)
+                .map(|_| format!("已批准用户 {user_id}"))
+                .map_err(|err| format!("批准失败：{}", error_text(&err))),
+        )
+    });
+}
 
-    if key.code == KeyCode::F(5) {
-        refresh_both(dialog, client, true);
-        dialog.status = "正在刷新渠道与配对列表…".to_owned();
-        return Some(true);
+fn do_revoke(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    if dialog.busy {
+        return;
     }
-    if dialog.tab == ChannelsTab::Channels {
-        if plain_char('s') || plain_char('r') {
+    let Some(item) = dialog.pairing.approved.get(dialog.pairing_cursor) else {
+        dialog.status = "没有可撤销的已授权用户（←→ 切换分区，x 撤销授权）".to_owned();
+        return;
+    };
+    let channel_id = item.channel_id.clone();
+    let user_id = item.user_id.clone();
+    let Some(client) = require_client(dialog, client) else {
+        return;
+    };
+    dialog.busy = true;
+    dialog.error = None;
+    dialog.status = format!("正在撤销用户 {user_id} 的授权…");
+    let key = next_mutation_job_key(dialog);
+    spawn_job(dialog, &client, key, move |client| {
+        JobOutcome::PairingChanged(
+            client
+                .channels_pairing_revoke(&channel_id, &user_id)
+                .map(|_| format!("已撤销用户 {user_id} 的授权"))
+                .map_err(|err| format!("撤销失败：{}", error_text(&err))),
+        )
+    });
+}
+
+fn execute_detail_action(
+    dialog: &mut ChannelsState,
+    action: DetailItem,
+    client: Option<&DaemonClient>,
+) {
+    match action {
+        DetailItem::ToggleRunning => {
             let running = dialog
                 .selected_item()
-                .is_some_and(|i| is_running_state(&i.state));
+                .is_some_and(|item| is_running_state(&item.state));
             if running {
-                do_channel_action(dialog, client, "stop", "停止", status);
+                do_channel_action(dialog, client, "stop", "停止");
             } else {
-                do_channel_action(dialog, client, "start", "启动", status);
+                do_channel_action(dialog, client, "start", "启动");
             }
-            return Some(true);
         }
-        if shift_char('R') {
-            do_channel_action(dialog, client, "restart", "重启", status);
-            return Some(true);
-        }
-        if plain_char('u') {
-            refresh_both(dialog, client, true);
-            dialog.status = "正在刷新渠道与配对列表…".to_owned();
-            return Some(true);
-        }
-        if plain_char('a') || plain_char('n') {
-            dialog.mode = ChannelsMode::PlatformPick;
-            dialog.platform_cursor = 0;
+        DetailItem::Edit => open_selected_edit_form(dialog, EditReturn::Detail),
+        DetailItem::QrLogin => match dialog.selected_item() {
+            Some(item) if item.config.platform == PLATFORM_WEIXIN => {
+                let target = Some(item.config.id.clone());
+                let base_url = item.config.base_url.clone();
+                start_qr_login(dialog, QrKind::Weixin, target, base_url, client);
+            }
+            Some(item) if item.config.platform == PLATFORM_FEISHU => {
+                start_qr_login(
+                    dialog,
+                    QrKind::Feishu,
+                    Some(item.config.id.clone()),
+                    None,
+                    client,
+                );
+            }
+            _ => {}
+        },
+        DetailItem::Pairing => {
+            dialog.screen = ChannelsScreen::Pairing;
+            dialog.pairing_section = PairingSection::Pending;
+            dialog.pairing_cursor = 0;
             dialog.error = None;
-            dialog.status = "选择要接入的平台（↑↓ 选择，Enter 确认，Esc 返回）".to_owned();
-            return Some(true);
+            spawn_pairing_refresh(dialog, client);
         }
-        if plain_char('e') {
-            do_edit_or_approve(dialog, client, status);
-            return Some(true);
+        DetailItem::Delete => {
+            dialog.screen = ChannelsScreen::DeleteConfirm;
+            dialog.confirm_cursor = 1;
+            dialog.error = None;
         }
-        if plain_char('d') {
-            delete_selected(dialog);
-            return Some(true);
-        }
-        if plain_char('q') {
-            if let Some(item) = dialog.selected_item() {
-                match item.config.platform.as_str() {
-                    PLATFORM_WEIXIN => {
-                        let target = Some(item.config.id.clone());
-                        let base_url = item.config.base_url.clone();
-                        start_qr_login(dialog, QrKind::Weixin, target, base_url, client, status);
-                    }
-                    PLATFORM_FEISHU => {
-                        start_qr_login(dialog, QrKind::Feishu, None, None, client, status);
-                    }
-                    _ => dialog.status = "该平台请使用密钥凭证，按 e 进入编辑".to_owned(),
-                }
-            } else {
-                dialog.status = "请先选择渠道，或按 a 新增微信渠道扫码".to_owned();
-            }
-            return Some(true);
-        }
-    } else {
-        if plain_char('a') {
-            do_approve(dialog, client, status);
-            return Some(true);
-        }
-        if plain_char('d') || plain_char('x') {
-            do_revoke(dialog, client, status);
-            return Some(true);
-        }
-        if plain_char('u') {
-            spawn_pairing_refresh(dialog, client, false);
-            dialog.status = "正在刷新配对列表…".to_owned();
-            return Some(true);
+        DetailItem::Back => {
+            dialog.screen = ChannelsScreen::List;
         }
     }
-    None
 }
 
-pub fn scroll_channels_dialog(dialog: &mut ChannelsDialog, up: bool) {
-    if dialog.minimized {
+fn choose_platform(dialog: &mut ChannelsState, index: usize, client: Option<&DaemonClient>) {
+    match index {
+        0 => start_qr_login(dialog, QrKind::Weixin, None, None, client),
+        1 => {
+            dialog.screen = ChannelsScreen::AddFeishuMode;
+            dialog.feishu_mode_cursor = 0;
+            dialog.error = None;
+        }
+        2 => open_new_edit_form(dialog, PLATFORM_WECOM, EditReturn::AddPlatform),
+        _ => open_new_edit_form(dialog, PLATFORM_BLUEBUBBLES, EditReturn::AddPlatform),
+    }
+}
+
+fn cycle_choice_field(field: &mut FormField, forward: bool) {
+    let choices = field_choices(&field.key);
+    if choices.is_empty() {
         return;
     }
-    dialog.move_selection(!up);
+    let cur = choices
+        .iter()
+        .position(|item| *item == field.value.trim())
+        .unwrap_or(0);
+    let next = if forward {
+        (cur + 1) % choices.len()
+    } else {
+        (cur + choices.len() - 1) % choices.len()
+    };
+    field.value = choices[next].to_owned();
 }
 
-pub fn dispatch_key(
-    top_dialog: Option<DialogId>,
-    slot: &mut Option<ChannelsDialog>,
+pub(crate) fn paste_channels_text(dialog: &mut ChannelsState, text: &str) {
+    if dialog.screen != ChannelsScreen::Edit {
+        return;
+    }
+    dialog.text_editing = true;
+    if let Some(field) = dialog.active_form_field_mut()
+        && !field.locked
+        && field_choices(&field.key).is_empty()
+    {
+        for ch in text.chars() {
+            if ch != '\r' && ch != '\n' {
+                field.value.push(ch);
+            }
+        }
+    }
+}
+
+fn plain_char(key: KeyEvent, c: char) -> bool {
+    matches!(key.code, KeyCode::Char(ch) if ch == c)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn handle_edit_key(
+    settings: &mut SettingsDialog,
     key: KeyEvent,
-    status: &mut String,
     client: Option<&DaemonClient>,
-) -> bool {
-    if top_dialog != Some(DialogId::Channels) {
-        return false;
+) -> ChannelsInputOutcome {
+    let dialog = &mut settings.channels;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) {
+        submit_form(dialog, client);
+        return ChannelsInputOutcome::Consumed;
     }
-    let Some(dialog) = slot.as_mut() else {
-        return false;
-    };
-    if dialog.minimized {
-        match key.code {
-            KeyCode::Esc => {
-                *slot = None;
-                *status = "已关闭 IM 渠道管理".to_owned();
-            }
-            KeyCode::Enter => dialog.minimized = false,
-            _ => {}
-        }
-        return true;
-    }
-
-    if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) {
         if let Some(text) = crate::read_clipboard_text() {
-            paste_text(dialog, &text);
+            paste_channels_text(dialog, &text);
         }
-        return true;
+        return ChannelsInputOutcome::Consumed;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && key.code != KeyCode::Esc
+    {
+        return ChannelsInputOutcome::PassThrough;
     }
 
-    if key.code == KeyCode::Esc {
-        if dialog.mode == ChannelsMode::List {
-            *slot = None;
-            *status = "已关闭 IM 渠道管理".to_owned();
-        } else {
-            step_back(dialog, status);
-        }
-        return true;
-    }
-
-    if let ChannelsMode::ConfirmDelete(id) = dialog.mode.clone() {
-        if matches!(key.code, KeyCode::Char('y' | 'Y')) {
-            execute_delete(dialog, &id, client, status);
-        } else {
-            dialog.mode = ChannelsMode::List;
-            dialog.status = "已取消删除".to_owned();
-        }
-        return true;
-    }
-
-    match dialog.mode.clone() {
-        ChannelsMode::List => {
-            match key.code {
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                    dialog.tab = match dialog.tab {
-                        ChannelsTab::Channels => ChannelsTab::Pairing,
-                        ChannelsTab::Pairing => ChannelsTab::Channels,
-                    };
-                    dialog.clamp_cursors();
-                    dialog.error = None;
-                    if dialog.tab == ChannelsTab::Pairing {
-                        spawn_pairing_refresh(dialog, client, false);
-                        dialog.status =
-                            "配对审批：Enter/a 批准待批准用户 · d/x 撤销已授权用户 · Tab 返回渠道"
-                                .to_owned();
-                    } else {
-                        dialog.status =
-                            "渠道列表：Enter/e 编辑 · s/r 启停 · R 重启 · a 新增 · d 删除"
-                                .to_owned();
-                    }
-                    return true;
-                }
-                KeyCode::Up => {
-                    dialog.move_selection(false);
-                    return true;
-                }
-                KeyCode::Down => {
-                    dialog.move_selection(true);
-                    return true;
-                }
-                KeyCode::Enter => {
-                    do_edit_or_approve(dialog, client, status);
-                    return true;
-                }
-                _ => {}
-            }
-            let plain = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            if plain {
-                match key.code {
-                    KeyCode::Char('k') => {
-                        dialog.move_selection(false);
-                        return true;
-                    }
-                    KeyCode::Char('j') => {
-                        dialog.move_selection(true);
-                        return true;
-                    }
-                    _ => {}
+    if dialog.text_editing {
+        match key.code {
+            KeyCode::Enter | KeyCode::Esc => dialog.text_editing = false,
+            KeyCode::Backspace => {
+                if let Some(field) = dialog.active_form_field_mut() {
+                    field.value.pop();
                 }
             }
-            if let Some(consumed) = handle_list_key(dialog, key, client, status) {
-                return consumed;
-            }
-            true
-        }
-        ChannelsMode::PlatformPick => {
-            match key.code {
-                KeyCode::Up => dialog.move_selection(false),
-                KeyCode::Down => dialog.move_selection(true),
-                KeyCode::Left => {
-                    dialog.platform_cursor = dialog.platform_cursor.saturating_sub(1);
-                }
-                KeyCode::Right => {
-                    dialog.platform_cursor =
-                        (dialog.platform_cursor + 1).min(SUPPORTED_PLATFORMS.len() - 1);
-                }
-                KeyCode::Enter => {
-                    let platform = SUPPORTED_PLATFORMS
-                        .get(dialog.platform_cursor)
-                        .copied()
-                        .unwrap_or(PLATFORM_WEIXIN);
-                    match platform {
-                        PLATFORM_WEIXIN => {
-                            start_qr_login(dialog, QrKind::Weixin, None, None, client, status);
-                        }
-                        _ => open_new_edit_form(dialog, platform),
-                    }
-                }
-                KeyCode::Char('q')
-                    if !key
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    match SUPPORTED_PLATFORMS
-                        .get(dialog.platform_cursor)
-                        .copied()
-                        .unwrap_or(PLATFORM_WEIXIN)
-                    {
-                        PLATFORM_WEIXIN => {
-                            start_qr_login(dialog, QrKind::Weixin, None, None, client, status);
-                        }
-                        PLATFORM_FEISHU => {
-                            start_qr_login(dialog, QrKind::Feishu, None, None, client, status);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            true
-        }
-        ChannelsMode::EditForm => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Char('s') if ctrl => {
-                    submit_form(dialog, client, status);
-                    true
-                }
-                KeyCode::Char('q') if ctrl => {
-                    launch_form_qr(dialog, client, status);
-                    true
-                }
-                KeyCode::F(2) => {
-                    launch_form_qr(dialog, client, status);
-                    true
-                }
-                KeyCode::Up | KeyCode::BackTab => {
-                    dialog.move_selection(false);
-                    if key.code == KeyCode::BackTab && dialog.field_cursor == 0 {
-                        dialog.field_cursor = dialog.fields.len().saturating_sub(1);
-                    }
-                    true
-                }
-                KeyCode::Down | KeyCode::Tab => {
-                    dialog.move_selection(true);
-                    if key.code == KeyCode::Tab {
-                        let len = dialog.fields.len().max(1);
-                        dialog.field_cursor = (dialog.field_cursor + 1) % len;
-                    }
-                    true
-                }
-                KeyCode::Enter => {
-                    if dialog.field_cursor + 1 < dialog.fields.len() {
-                        dialog.field_cursor += 1;
-                    } else {
-                        submit_form(dialog, client, status);
-                    }
-                    true
-                }
-                KeyCode::Left | KeyCode::Right => {
-                    let forward = key.code == KeyCode::Right;
-                    if let Some(field) = dialog.fields.get_mut(dialog.field_cursor) {
-                        let choices = field_choices(&field.key);
-                        if !choices.is_empty() {
-                            let cur = choices
-                                .iter()
-                                .position(|item| *item == field.value.trim())
-                                .unwrap_or(0);
-                            let next = if forward {
-                                (cur + 1) % choices.len()
-                            } else {
-                                (cur + choices.len() - 1) % choices.len()
-                            };
-                            field.value = choices[next].to_owned();
-                        }
-                    }
-                    true
-                }
-                KeyCode::Backspace => {
-                    if let Some(field) = dialog.fields.get_mut(dialog.field_cursor) {
-                        field.value.pop();
-                    }
-                    true
-                }
-                KeyCode::Char(c)
-                    if !c.is_control()
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    if let Some(field) = dialog.fields.get_mut(dialog.field_cursor) {
-                        field.value.push(c);
-                    }
-                    true
-                }
-                _ => true,
-            }
-        }
-        ChannelsMode::WeixinQr | ChannelsMode::FeishuQr => {
-            if matches!(key.code, KeyCode::Char('r') | KeyCode::Enter)
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
-                let retryable = matches!(dialog.qr_state.as_str(), "expired" | "failed");
-                let manual_refresh = matches!(key.code, KeyCode::Char('r'));
-                if retryable || manual_refresh {
-                    if dialog.active_qr_kind() == Some(QrKind::Weixin) {
-                        start_qr_login(
-                            dialog,
-                            QrKind::Weixin,
-                            dialog.qr_target_channel.clone(),
-                            dialog.qr_base_url.clone(),
-                            client,
-                            status,
-                        );
-                    } else {
-                        start_qr_login(dialog, QrKind::Feishu, None, None, client, status);
-                    }
+                if let Some(field) = dialog.active_form_field_mut()
+                    && !field.locked
+                {
+                    field.value.push(ch);
                 }
             }
-            true
+            KeyCode::Tab => {
+                dialog.text_editing = false;
+                settings.next_page(crate::settings::SETTINGS_PAGE_COUNT);
+            }
+            _ => {}
         }
-        ChannelsMode::ConfirmDelete(_) => true,
+        return ChannelsInputOutcome::Consumed;
     }
+
+    match key.code {
+        KeyCode::Up => scroll_channels(dialog, true),
+        KeyCode::Down => scroll_channels(dialog, false),
+        KeyCode::Left | KeyCode::Right => {
+            let forward = key.code == KeyCode::Right;
+            if matches!(
+                dialog.form_rows().get(dialog.field_cursor),
+                Some(FormRow::AdvancedToggle)
+            ) {
+                dialog.advanced_expanded = forward;
+                dialog.clamp_cursors();
+            } else if let Some(field) = dialog.active_form_field_mut() {
+                cycle_choice_field(field, forward);
+            }
+        }
+        KeyCode::Enter => {
+            if matches!(
+                dialog.form_rows().get(dialog.field_cursor),
+                Some(FormRow::AdvancedToggle)
+            ) {
+                dialog.advanced_expanded = !dialog.advanced_expanded;
+                dialog.clamp_cursors();
+            } else if let Some(field) = dialog.active_form_field_mut() {
+                if field.locked {
+                    dialog.status = "渠道 ID 创建后不可修改".to_owned();
+                } else if field_choices(&field.key).is_empty() {
+                    dialog.text_editing = true;
+                    dialog.status = "输入后按 Enter 或 Esc 确认，Ctrl+S 保存".to_owned();
+                } else {
+                    cycle_choice_field(field, true);
+                }
+            }
+        }
+        KeyCode::Esc => return step_back(dialog),
+        _ => {}
+    }
+    ChannelsInputOutcome::Consumed
 }
 
-pub fn dispatch_pointer(
-    top_dialog: Option<DialogId>,
-    slot: &mut Option<ChannelsDialog>,
-    hit: Option<&Hit>,
-    status: &mut String,
+fn handle_pairing_key(
+    settings: &mut SettingsDialog,
+    key: KeyEvent,
     client: Option<&DaemonClient>,
-) -> bool {
-    if top_dialog != Some(DialogId::Channels) || slot.is_none() {
-        return false;
-    }
-    let Some(dialog) = slot.as_mut() else {
-        return false;
-    };
-    match hit {
-        Some(Hit::TrafficClose) => {
-            *slot = None;
-            *status = "已关闭 IM 渠道管理".to_owned();
-            return true;
+) -> ChannelsInputOutcome {
+    let dialog = &mut settings.channels;
+    match key.code {
+        KeyCode::Up => scroll_channels(dialog, true),
+        KeyCode::Down => scroll_channels(dialog, false),
+        KeyCode::Left | KeyCode::Right => {
+            dialog.pairing_section = match dialog.pairing_section {
+                PairingSection::Pending => PairingSection::Approved,
+                PairingSection::Approved => PairingSection::Pending,
+            };
+            dialog.pairing_cursor = 0;
+            dialog.error = None;
         }
-        Some(Hit::TrafficMinimize) => {
-            dialog.minimized = true;
-            dialog.fullscreen = false;
-            return true;
+        KeyCode::Char('b') if plain_char(key, 'b') => {
+            dialog.pairing_section = match dialog.pairing_section {
+                PairingSection::Pending => PairingSection::Approved,
+                PairingSection::Approved => PairingSection::Pending,
+            };
+            dialog.pairing_cursor = 0;
         }
-        Some(Hit::TrafficOpenBrowser) => {
-            dialog.fullscreen = !dialog.fullscreen;
-            dialog.minimized = false;
-            return true;
+        KeyCode::Enter => do_approve(dialog, client),
+        KeyCode::Char('x') if plain_char(key, 'x') => do_revoke(dialog, client),
+        KeyCode::Char('r') if plain_char(key, 'r') => {
+            spawn_pairing_refresh(dialog, client);
+            dialog.status = "正在刷新配对列表…".to_owned();
+        }
+        KeyCode::Esc => return step_back(dialog),
+        _ if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            return ChannelsInputOutcome::PassThrough;
         }
         _ => {}
     }
-    let Some(Hit::ChannelsAction(action)) = hit else {
+    ChannelsInputOutcome::Consumed
+}
+
+/// 渠道分页按键处理；仅在 `settings.page == CHANNELS_SETTINGS_PAGE` 时接管。
+pub(crate) fn handle_channels_key(
+    settings: &mut SettingsDialog,
+    key: KeyEvent,
+    client: Option<&DaemonClient>,
+    status: &mut String,
+) -> ChannelsInputOutcome {
+    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE || settings.minimized {
+        return ChannelsInputOutcome::PassThrough;
+    }
+    if key.code == KeyCode::Tab {
+        if settings.channels.text_editing {
+            settings.channels.text_editing = false;
+        }
+        settings.next_page(crate::settings::SETTINGS_PAGE_COUNT);
+        *status = "已切换设置分页".to_owned();
+        return ChannelsInputOutcome::Consumed;
+    }
+    if key.code == KeyCode::BackTab {
+        settings.channels.text_editing = false;
+        let count = crate::settings::SETTINGS_PAGE_COUNT;
+        settings.page = (settings.page + count - 1) % count;
+        settings.selected = 0;
+        return ChannelsInputOutcome::Consumed;
+    }
+
+    match settings.channels.screen {
+        ChannelsScreen::Edit => return handle_edit_key(settings, key, client),
+        ChannelsScreen::Pairing => return handle_pairing_key(settings, key, client),
+        _ => {}
+    }
+
+    let dialog = &mut settings.channels;
+    match dialog.screen {
+        ChannelsScreen::List => match key.code {
+            KeyCode::Up => scroll_channels(dialog, true),
+            KeyCode::Down => scroll_channels(dialog, false),
+            KeyCode::Enter => {
+                if dialog.selected_item().is_some() {
+                    dialog.screen = ChannelsScreen::Detail;
+                    dialog.detail_cursor = 0;
+                    dialog.error = None;
+                } else {
+                    dialog.status = "尚未配置渠道，按 a 添加渠道".to_owned();
+                }
+            }
+            KeyCode::Esc => return step_back(dialog),
+            _ if plain_char(key, 'a') => {
+                dialog.screen = ChannelsScreen::AddPlatform;
+                dialog.platform_cursor = 0;
+                dialog.error = None;
+            }
+            _ if plain_char(key, 'p') => {
+                dialog.screen = ChannelsScreen::Pairing;
+                dialog.pairing_section = PairingSection::Pending;
+                dialog.pairing_cursor = 0;
+                dialog.error = None;
+                spawn_pairing_refresh(dialog, client);
+            }
+            _ if plain_char(key, 'r') || key.code == KeyCode::F(5) => {
+                refresh_both(dialog, client, true);
+                dialog.status = "正在刷新渠道列表…".to_owned();
+            }
+            _ if plain_char(key, 'j') => scroll_channels(dialog, false),
+            _ if plain_char(key, 'k') => scroll_channels(dialog, true),
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            _ => {}
+        },
+        ChannelsScreen::Detail => match key.code {
+            KeyCode::Up => scroll_channels(dialog, true),
+            KeyCode::Down => scroll_channels(dialog, false),
+            KeyCode::Enter => {
+                let items = dialog.detail_actions();
+                if let Some((action, _)) = items.get(dialog.detail_cursor).copied() {
+                    execute_detail_action(dialog, action, client);
+                }
+            }
+            KeyCode::Esc => return step_back(dialog),
+            _ if plain_char(key, 'r') => {
+                spawn_list_refresh(dialog, client, true);
+                dialog.status = "正在刷新渠道状态…".to_owned();
+            }
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            _ => {}
+        },
+        ChannelsScreen::DeleteConfirm => match key.code {
+            KeyCode::Up | KeyCode::Left => {
+                dialog.confirm_cursor = dialog.confirm_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Right => {
+                dialog.confirm_cursor = (dialog.confirm_cursor + 1).min(1);
+            }
+            KeyCode::Enter => {
+                if dialog.confirm_cursor == 0 {
+                    execute_delete(dialog, client);
+                } else {
+                    step_back(dialog);
+                }
+            }
+            KeyCode::Esc => return step_back(dialog),
+            _ if plain_char(key, 'y') => execute_delete(dialog, client),
+            _ => {}
+        },
+        ChannelsScreen::AddPlatform => match key.code {
+            KeyCode::Up => scroll_channels(dialog, true),
+            KeyCode::Down => scroll_channels(dialog, false),
+            KeyCode::Enter => {
+                let cursor = dialog.platform_cursor;
+                choose_platform(dialog, cursor, client);
+            }
+            KeyCode::Esc => return step_back(dialog),
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            _ => {}
+        },
+        ChannelsScreen::AddFeishuMode => match key.code {
+            KeyCode::Up => scroll_channels(dialog, true),
+            KeyCode::Down => scroll_channels(dialog, false),
+            KeyCode::Enter => {
+                if dialog.feishu_mode_cursor == 0 {
+                    start_qr_login(dialog, QrKind::Feishu, None, None, client);
+                } else {
+                    open_new_edit_form(dialog, PLATFORM_FEISHU, EditReturn::AddFeishuMode);
+                }
+            }
+            KeyCode::Esc => return step_back(dialog),
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            _ => {}
+        },
+        ChannelsScreen::Qr => {
+            if plain_char(key, 'r') {
+                let kind = dialog.qr_kind;
+                let target = dialog.qr_target_channel.clone();
+                let base_url = dialog.qr_base_url.clone();
+                start_qr_login(dialog, kind, target, base_url, client);
+            } else if key.code == KeyCode::Esc {
+                return step_back(dialog);
+            }
+        }
+        _ => {}
+    }
+    status.clone_from(&settings.channels.status);
+    ChannelsInputOutcome::Consumed
+}
+
+pub(crate) fn handle_channels_paste(settings: &mut SettingsDialog, text: &str) -> bool {
+    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE
+        || settings.channels.screen != ChannelsScreen::Edit
+    {
         return false;
-    };
-    if dialog.minimized {
-        return true;
     }
-    match *action {
-        ChannelsAction::SelectTab(tab) => {
-            dialog.tab = tab;
-            dialog.clamp_cursors();
-            if dialog.mode != ChannelsMode::List {
-                dialog.mode = ChannelsMode::List;
-            }
-            if tab == ChannelsTab::Pairing {
-                spawn_pairing_refresh(dialog, client, false);
-            }
-        }
-        ChannelsAction::ChannelRow(idx) => {
-            dialog.mode = ChannelsMode::List;
-            dialog.tab = ChannelsTab::Channels;
-            dialog.selected = idx.min(dialog.items.len().saturating_sub(1));
-        }
-        ChannelsAction::PlatformRow(idx) => {
-            dialog.platform_cursor = idx.min(SUPPORTED_PLATFORMS.len() - 1);
-        }
-        ChannelsAction::FieldRow(idx) => {
-            dialog.field_cursor = idx.min(dialog.fields.len().saturating_sub(1));
-        }
-        ChannelsAction::PairingRow(idx) => {
-            dialog.pairing_cursor = idx.min(dialog.pairing_total().saturating_sub(1));
-        }
-        ChannelsAction::StartStop => {
-            let running = dialog
-                .selected_item()
-                .is_some_and(|i| is_running_state(&i.state));
-            if running {
-                do_channel_action(dialog, client, "stop", "停止", status);
-            } else {
-                do_channel_action(dialog, client, "start", "启动", status);
-            }
-        }
-        ChannelsAction::Restart => {
-            do_channel_action(dialog, client, "restart", "重启", status);
-        }
-        ChannelsAction::Refresh => refresh_both(dialog, client, true),
-        ChannelsAction::Add => {
-            dialog.tab = ChannelsTab::Channels;
-            dialog.mode = ChannelsMode::PlatformPick;
-            dialog.platform_cursor = 0;
-            dialog.error = None;
-        }
-        ChannelsAction::Edit => do_edit_or_approve(dialog, client, status),
-        ChannelsAction::Delete => {
-            if dialog.tab == ChannelsTab::Pairing {
-                do_revoke(dialog, client, status);
-            } else {
-                delete_selected(dialog);
-            }
-        }
-        ChannelsAction::Save => submit_form(dialog, client, status),
-        ChannelsAction::QrLogin => launch_form_qr(dialog, client, status),
-        ChannelsAction::Approve => do_approve(dialog, client, status),
-        ChannelsAction::Revoke => do_revoke(dialog, client, status),
-        ChannelsAction::Back => {
-            if step_back(dialog, status) {
-                *slot = None;
-            }
-        }
-    }
+    paste_channels_text(&mut settings.channels, text);
     true
+}
+
+pub(crate) fn handle_channels_pointer(
+    settings: &mut SettingsDialog,
+    hit: Option<&Hit>,
+    client: Option<&DaemonClient>,
+    status: &mut String,
+) -> ChannelsInputOutcome {
+    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE || settings.minimized {
+        return ChannelsInputOutcome::PassThrough;
+    }
+    let Some(hit) = hit else {
+        return ChannelsInputOutcome::PassThrough;
+    };
+    if let Hit::SettingsTab(index) = hit {
+        settings.channels.text_editing = false;
+        settings.select_page(*index, crate::settings::SETTINGS_PAGE_COUNT);
+        return ChannelsInputOutcome::Consumed;
+    }
+    let Hit::ChannelsSettingsRow(row) = hit else {
+        return ChannelsInputOutcome::PassThrough;
+    };
+    if settings.channels.text_editing {
+        settings.channels.text_editing = false;
+    }
+    let dialog = &mut settings.channels;
+    match (*row, dialog.screen) {
+        (ChannelsRow::Item(index), ChannelsScreen::List) => {
+            if index < dialog.items.len() {
+                dialog.selected = index;
+                dialog.screen = ChannelsScreen::Detail;
+                dialog.detail_cursor = 0;
+            }
+        }
+        (ChannelsRow::Menu(index), ChannelsScreen::Detail) => {
+            if index < dialog.detail_actions().len() {
+                let execute = dialog.detail_cursor == index;
+                dialog.detail_cursor = index;
+                if execute {
+                    if let Some((action, _)) = dialog.detail_actions().get(index).copied() {
+                        execute_detail_action(dialog, action, client);
+                    }
+                }
+            }
+        }
+        (ChannelsRow::Menu(index), ChannelsScreen::DeleteConfirm) => {
+            if index < 2 {
+                dialog.confirm_cursor = index;
+            }
+        }
+        (ChannelsRow::Platform(index), ChannelsScreen::AddPlatform) => {
+            if index < SUPPORTED_PLATFORMS.len() {
+                dialog.platform_cursor = index;
+                choose_platform(dialog, index, client);
+            }
+        }
+        (ChannelsRow::FeishuMode(index), ChannelsScreen::AddFeishuMode) => {
+            if index < 2 {
+                dialog.feishu_mode_cursor = index;
+            }
+        }
+        (ChannelsRow::Field(index), ChannelsScreen::Edit) => {
+            if index < dialog.form_rows().len() {
+                dialog.field_cursor = index;
+            }
+        }
+        (ChannelsRow::PairingPending(index), ChannelsScreen::Pairing) => {
+            dialog.pairing_section = PairingSection::Pending;
+            if index < dialog.pairing.pending.len() {
+                dialog.pairing_cursor = index;
+            }
+        }
+        (ChannelsRow::PairingApproved(index), ChannelsScreen::Pairing) => {
+            dialog.pairing_section = PairingSection::Approved;
+            if index < dialog.pairing.approved.len() {
+                dialog.pairing_cursor = index;
+            }
+        }
+        _ => return ChannelsInputOutcome::PassThrough,
+    }
+    status.clone_from(&dialog.status);
+    ChannelsInputOutcome::Consumed
+}
+
+/// 供渲染与提示共用的当前屏上下文提示。
+pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
+    let dialog = &settings.channels;
+    if dialog.screen == ChannelsScreen::Edit && dialog.text_editing {
+        return "输入中 · Enter/Esc 确认输入 · Ctrl+S 保存 · Tab 切页";
+    }
+    match dialog.screen {
+        ChannelsScreen::List => {
+            "↑↓ 选择 · Enter 管理 · a 新增 · p 配对 · r 刷新 · Tab 切页 · Esc 关闭"
+        }
+        ChannelsScreen::Detail => "↑↓ 选择 · Enter 执行 · Esc 返回列表",
+        ChannelsScreen::DeleteConfirm => "↑↓ 选择 · Enter 确认/取消 · Esc 取消删除",
+        ChannelsScreen::AddPlatform => "↑↓ 选择平台 · Enter 下一步 · Esc 返回列表 · Tab 切页",
+        ChannelsScreen::AddFeishuMode => "↑↓ 选择方式 · Enter 下一步 · Esc 返回 · Tab 切页",
+        ChannelsScreen::Edit => "↑↓ 字段 · ←→ 选项/展开 · Enter 编辑 · Ctrl+S 保存 · Esc 返回",
+        ChannelsScreen::Qr => "r 重新获取二维码 · Esc 返回列表",
+        ChannelsScreen::Pairing => {
+            "↑↓ 选择 · ←→/b 切换分区 · Enter 批准 · x 撤销 · r 刷新 · Esc 返回"
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialogs::{DialogId, DialogStack};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
 
-    fn sample_info(id: &str, platform: &str) -> ChannelStatusInfo {
+    fn sample_info(id: &str, platform: &str, state: &str) -> ChannelStatusInfo {
         ChannelStatusInfo {
             config: ChannelConfig::new(platform, id),
             previews: ChannelSecretPreviews::default(),
-            state: "stopped".to_owned(),
+            state: state.to_owned(),
             last_error: None,
             connected_at: None,
         }
     }
 
-    #[test]
-    fn channels_form_fields_cover_each_platform_and_mask_secrets() {
-        let wx = ChannelConfig::new("weixin", "wx-1");
-        let wx_fields = build_form_fields(&wx, &ChannelSecretPreviews::default(), false);
-        assert!(wx_fields.iter().any(|f| f.key == "base_url"));
-        assert!(!wx_fields.iter().any(|f| f.key == "id"));
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
 
-        let mut fs = ChannelConfig::new("feishu", "fs-1");
-        fs.app_id = Some("cli_123".into());
-        let fs_fields = build_form_fields(&fs, &ChannelSecretPreviews::default(), false);
-        for key in ["name", "dm_policy", "app_id", "app_secret", "domain"] {
-            assert!(fs_fields.iter().any(|f| f.key == key), "missing {key}");
+    fn render_channels(settings: &SettingsDialog, tick: u64) -> String {
+        compact_text(settings, tick).0
+    }
+
+    fn compact_text(settings: &SettingsDialog, tick: u64) -> (String, crate::view::HitMap) {
+        use crate::theme::Theme;
+        use crate::view::FrameModel;
+        let theme = Theme::dark();
+        let sidebar = crate::view::SidebarState::default();
+        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        let mut out_hits = crate::view::HitMap::default();
+        terminal
+            .draw(|frame| {
+                let model = FrameModel {
+                    suppress_cursor: false,
+                    dialog_stack: &[DialogId::Settings],
+                    workspace: std::path::Path::new("."),
+                    sessions: &[],
+                    index: 0,
+                    sidebar: &sidebar,
+                    right_panel: None,
+                    mobile_drawer: Default::default(),
+                    drawer_progress: 0.0,
+                    projection: None,
+                    pending: &[],
+                    input: "",
+                    status: "",
+                    notice: None,
+                    paste_preview: None,
+                    passport_dialog: None,
+                    provider_dialog: None,
+                    add_provider_dialog: None,
+                    theme_dialog: None,
+                    connect_dialog: None,
+                    context_dialog: None,
+                    harness_dialog: None,
+                    mcp_dialog: None,
+                    permission_dialog: None,
+                    settings_dialog: Some(settings),
+                    tool_dialog: None,
+                    tool_detail_dialog: None,
+                    slash_hits: &[],
+                    slash_selected: 0,
+                    mentions: None,
+                    search: None,
+                    hide_tools: false,
+                    message_roles: false,
+                    reduce_motion: true,
+                    scroll: 0,
+                    permission_mode: blora_policy::PermissionMode::Auto,
+                    model: "",
+                    provider: "",
+                    mode_menu: None,
+                    project_picker: None,
+                    folder_picker: None,
+                    question_dialog: None,
+                    session_picker: None,
+                    git_dialog: None,
+                    git_status: None,
+                    user_label: "you",
+                    running: false,
+                    tick,
+                    pointer: None,
+                    text_selection: None,
+                };
+                out_hits = crate::view::render_settings_page(
+                    frame,
+                    Rect::new(0, 0, 110, 40),
+                    &model,
+                    settings,
+                    &theme,
+                );
+            })
+            .unwrap();
+        let mut text = String::new();
+        for cell in &terminal.backend().buffer().content {
+            for ch in cell.symbol().chars() {
+                if !ch.is_whitespace() {
+                    text.push(ch);
+                }
+            }
         }
-        let secret = fs_fields.iter().find(|f| f.key == "app_secret").unwrap();
-        assert!(secret.secret && secret.value.is_empty());
+        (text, out_hits)
+    }
 
-        let wc = build_form_fields(
-            &ChannelConfig::new("wecom", "wc-1"),
-            &ChannelSecretPreviews::default(),
-            true,
+    fn assert_no_braille(text: &str) {
+        assert!(
+            !text.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+            "rendered text must not contain braille spinner characters: {text}"
         );
-        assert_eq!(wc[0].key, "id");
-        assert!(wc.iter().any(|f| f.key == "bot_id" && f.secret == false));
-        assert!(wc.iter().any(|f| f.key == "secret" && f.secret));
-
-        let bb = build_form_fields(
-            &ChannelConfig::new("bluebubbles", "bb-1"),
-            &ChannelSecretPreviews::default(),
-            false,
-        );
-        for key in [
-            "server_url",
-            "password",
-            "webhook_base_url",
-            "webhook_listen",
-        ] {
-            assert!(bb.iter().any(|f| f.key == key), "missing {key}");
-        }
     }
 
     #[test]
-    fn channels_blank_secret_becomes_none_and_policies_sanitize() {
-        let mut base = ChannelConfig::new("feishu", "fs-main");
-        base.app_secret = Some("original".into());
-        let mut fields = build_form_fields(&base, &ChannelSecretPreviews::default(), false);
-        for f in &mut fields {
-            match f.key.as_str() {
-                "name" => f.value = "  团队机器人  ".into(),
-                "dm_policy" => f.value = "open".into(),
-                "allow_all_users" => f.value = "true".into(),
-                "allowed_users" => f.value = "u1, u2，u3, ".into(),
-                "app_secret" => f.value.clear(),
-                _ => {}
-            }
-        }
-        let cfg = apply_form_fields(&base, &fields);
-        assert_eq!(
-            cfg.app_secret, None,
-            "blank secret must become None for server preserve"
+    fn channels_default_list_is_clean_and_navigation_screens_flow() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.items = vec![
+            sample_info("fs-1", "feishu", "online"),
+            sample_info("wc-1", "wecom", "stopped"),
+        ];
+        let list_text = render_channels(&settings, 0);
+        assert_no_braille(&list_text);
+        assert!(list_text.contains("IM消息渠道"));
+        assert!(list_text.contains("飞书"));
+        assert!(list_text.contains("●"));
+        assert!(
+            !list_text.contains("Token"),
+            "list must not contain form fields"
         );
-        assert_eq!(cfg.name.as_deref(), Some("团队机器人"));
-        assert_eq!(cfg.dm_policy, "open");
-        assert!(cfg.allow_all_users);
-        assert_eq!(cfg.allowed_users, vec!["u1", "u2", "u3"]);
-        assert!(cfg.validate(false).is_ok());
+        assert!(!list_text.contains("WebHook") && !list_text.contains("允许所有用户"));
 
-        // 非空 secret 正常写入新值。
+        let mut status = String::new();
+        // a -> AddPlatform -> select wecom (index 2) -> Edit
+        assert_eq!(
+            handle_channels_key(&mut settings, key(KeyCode::Char('a')), None, &mut status),
+            ChannelsInputOutcome::Consumed
+        );
+        assert_eq!(settings.channels.screen, ChannelsScreen::AddPlatform);
+        assert!(render_channels(&settings, 0).contains("个人微信"));
+        settings.channels.platform_cursor = 2;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Edit);
+        assert_eq!(settings.channels.base_config_platform(), PLATFORM_WECOM);
+        assert!(settings.channels.base_config.id.starts_with("wecom"));
+
+        // Advanced fields collapsed by default.
+        let keys = settings.channels.visible_form_field_keys();
+        assert!(!keys.contains(&"allow_all_users"));
+        assert!(!keys.contains(&"group_policy"));
+        assert!(keys.contains(&"name") && keys.contains(&"dm_policy"));
+        assert!(settings.channels.form_rows().len() <= 9);
+
+        // Esc leaves Edit (not closes settings), then Esc on List closes settings.
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::AddPlatform);
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::List);
+        assert_eq!(
+            handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status),
+            ChannelsInputOutcome::CloseSettings
+        );
+    }
+
+    #[test]
+    fn channels_feishu_platform_choice_offers_qr_or_manual_form() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let mut status = String::new();
+        settings.channels.screen = ChannelsScreen::AddPlatform;
+        settings.channels.platform_cursor = 1;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::AddFeishuMode);
+        settings.channels.feishu_mode_cursor = 1;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Edit);
+        assert_eq!(settings.channels.base_config_platform(), PLATFORM_FEISHU);
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::AddFeishuMode);
+
+        settings.channels.platform_cursor = 0;
+        settings.channels.screen = ChannelsScreen::AddPlatform;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Qr);
+        // 无 daemon client 时后台任务立即失败并给出提示，不阻塞 UI。
+        assert_eq!(settings.channels.qr_state, "failed");
+    }
+
+    #[test]
+    fn channels_detail_menu_reflects_running_and_delete_defaults_to_cancel() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.items = vec![sample_info("wx-1", "weixin", "online")];
+        settings.channels.screen = ChannelsScreen::Detail;
+        let labels = settings.channels.detail_menu_labels();
+        assert_eq!(labels[0], "停止渠道");
+        assert!(labels.contains(&"微信扫码登录 / 重新扫码"));
+
+        settings.channels.items[0].state = "stopped".to_owned();
+        let labels = settings.channels.detail_menu_labels();
+        assert_eq!(labels[0], "启动渠道");
+
+        // Detail menu: find 删除渠道 and Enter -> DeleteConfirm with cursor on 取消.
+        let delete_idx = labels.iter().position(|l| *l == "删除渠道").unwrap();
+        settings.channels.detail_cursor = delete_idx;
+        let mut status = String::new();
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::DeleteConfirm);
+        assert_eq!(settings.channels.confirm_cursor, 1, "取消 must be default");
+        // Enter on default (取消) must NOT delete and returns to Detail.
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Detail);
+        assert_eq!(settings.channels.items.len(), 1);
+        let del_text = render_channels(&settings, 0);
+        assert_no_braille(&del_text);
+    }
+
+    #[test]
+    fn channels_edit_secrets_are_never_prefilled_or_submitted_as_previews() {
+        let mut base = ChannelConfig::new("feishu", "fs-main");
+        // Simulate even a polluted base config carrying masked previews / old secrets.
+        base.app_secret = Some("abcd…wxyz".to_owned());
+        base.token = Some("tok-orig".to_owned());
+        base.encrypt_key = Some("enc-key".to_owned());
+        let previews = ChannelSecretPreviews {
+            app_secret_preview: Some("abcd…wxyz".to_owned()),
+            ..ChannelSecretPreviews::default()
+        };
+        let fields = build_form_fields(&base, &previews, false);
+        let secret = fields.iter().find(|f| f.key == "app_secret").unwrap();
+        assert!(secret.value.is_empty(), "secret field never prefilled");
+        assert!(secret.hint.contains("已配置"));
+
+        let cfg = apply_form_fields(&base, &fields);
+        assert_eq!(cfg.app_secret, None, "unchanged secret must submit None");
+        assert_eq!(cfg.token, None, "unrelated secret must submit None");
+        assert_eq!(cfg.encrypt_key, None);
+        assert_eq!(cfg.verification_token, None);
+
+        // Explicit new secret is kept.
         let mut fields2 = fields.clone();
         fields2
             .iter_mut()
             .find(|f| f.key == "app_secret")
             .unwrap()
-            .value = "new-secret".into();
+            .value = "new-secret".to_owned();
         let cfg2 = apply_form_fields(&base, &fields2);
         assert_eq!(cfg2.app_secret.as_deref(), Some("new-secret"));
+
+        // Editing field id is locked on existing channel.
+        let id_field = fields.iter().find(|f| f.key == "id").unwrap();
+        assert!(id_field.locked);
     }
 
     #[test]
-    fn channels_qr_halfblock_renders_blocks_with_quiet_zone() {
-        let rows = qr_halfblock_rows("https://ilinkai.weixin.qq.com/login?token=abc123");
-        assert!(rows.len() > 8, "expected multi-row QR, got {rows:?}");
-        let joined = rows.join("\n");
-        assert!(
-            joined.contains('█'),
-            "QR must contain dark block characters"
+    fn channels_open_dm_policy_requires_allow_all_users_and_form_typing_is_isolated() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let mut status = String::new();
+        settings.channels.items.clear();
+        open_new_edit_form(
+            &mut settings.channels,
+            PLATFORM_WECOM,
+            EditReturn::AddPlatform,
+        );
+        let dm_idx = settings
+            .channels
+            .form_rows()
+            .iter()
+            .position(|row| matches!(row, FormRow::Field(i) if settings.channels.fields[*i].key == "dm_policy"))
+            .unwrap();
+        settings.channels.field_cursor = dm_idx;
+        // cycle pairing -> allowlist -> open
+        handle_channels_key(&mut settings, key(KeyCode::Right), None, &mut status);
+        handle_channels_key(&mut settings, key(KeyCode::Right), None, &mut status);
+        assert_eq!(settings.channels.active_form_field().unwrap().value, "open");
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            None,
+            &mut status,
         );
         assert!(
-            rows[0].chars().all(|c| c == ' '),
-            "quiet zone row must be light"
+            settings
+                .channels
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("允许所有用户")
+        );
+
+        // Text editing consumes 'a' instead of jumping to AddPlatform; Esc confirms text only.
+        let secret_idx = settings
+            .channels
+            .form_rows()
+            .iter()
+            .position(|row| matches!(row, FormRow::Field(i) if settings.channels.fields[*i].key == "secret"))
+            .unwrap();
+        settings.channels.field_cursor = secret_idx;
+        settings.channels.text_editing = false;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert!(settings.channels.text_editing);
+        handle_channels_key(&mut settings, key(KeyCode::Char('a')), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Edit);
+        assert_eq!(settings.channels.active_form_field().unwrap().value, "a");
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert!(!settings.channels.text_editing);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Edit);
+    }
+
+    #[test]
+    fn channels_tab_switch_preserves_subscreen_and_data() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.items = vec![sample_info("a", "wecom", "online")];
+        settings.channels.screen = ChannelsScreen::Detail;
+        let mut status = String::new();
+        handle_channels_key(&mut settings, key(KeyCode::Tab), None, &mut status);
+        assert_ne!(settings.page, crate::settings::CHANNELS_SETTINGS_PAGE);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Detail);
+        assert_eq!(settings.channels.items.len(), 1);
+    }
+
+    #[test]
+    fn channels_qr_and_loading_render_with_star_spinner_only() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.screen = ChannelsScreen::Qr;
+        settings.channels.qr_kind = QrKind::Weixin;
+        settings.channels.qr_state = "wait".to_owned();
+        settings.channels.qr_url =
+            Some("https://ilinkai.weixin.qq.com/login?token=abc123".to_owned());
+        for tick in 0..12u64 {
+            let text = render_channels(&settings, tick);
+            assert_no_braille(&text);
+            assert!(text.contains("等待扫码"));
+            assert!(
+                text.contains(crate::view::spinner(tick)),
+                "tick {tick} must render star spinner"
+            );
+        }
+        // Other screens also render without braille indicators.
+        for screen in [
+            ChannelsScreen::List,
+            ChannelsScreen::Detail,
+            ChannelsScreen::Edit,
+            ChannelsScreen::Pairing,
+        ] {
+            settings.channels.screen = screen;
+            settings.channels.fields = build_form_fields(
+                &ChannelConfig::new(PLATFORM_WEIXIN, "w1"),
+                &ChannelSecretPreviews::default(),
+                true,
+            );
+            assert_no_braille(&render_channels(&settings, 3));
+        }
+        let spin = crate::view::spinner(0);
+        assert!(matches!(spin, '✦' | '✧' | '✩' | '✪' | '✫'));
+    }
+
+    #[test]
+    fn channels_pairing_sections_switch_with_arrows_and_navigate() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let mut status = String::new();
+        settings.channels.pairing.pending = vec![blora_types::channels::PendingPairingView {
+            channel_id: "wx-1".into(),
+            platform: "weixin".into(),
+            user_id: "u1".into(),
+            user_name: None,
+            created_at_ms: 0,
+            expires_at_ms: 0,
+        }];
+        settings.channels.pairing.approved = vec![blora_types::channels::ApprovedUser {
+            channel_id: "wx-1".into(),
+            platform: "weixin".into(),
+            user_id: "u2".into(),
+            user_name: None,
+            approved_at_ms: 1,
+        }];
+        settings.channels.screen = ChannelsScreen::Pairing;
+        handle_channels_key(&mut settings, key(KeyCode::Right), None, &mut status);
+        assert_eq!(settings.channels.pairing_section, PairingSection::Approved);
+        let text = render_channels(&settings, 0);
+        assert!(text.contains("u1") && text.contains("u2"));
+        assert_no_braille(&text);
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::List);
+    }
+
+    #[test]
+    fn slash_channels_and_im_open_settings_channels_page() {
+        assert_eq!(
+            crate::slash::resolve("channels").map(|s| s.name),
+            Some("channels")
         );
         assert_eq!(
-            rows[0].chars().count(),
-            rows[rows.len() - 1].chars().count()
+            crate::slash::resolve("im").map(|s| s.name),
+            Some("channels")
         );
+
+        for command in ["/channels", "/im"] {
+            let runtime =
+                blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+            let mut reduce_motion = false;
+            let mut message_roles = true;
+            let mut permission = blora_policy::PermissionMode::Auto;
+            let mut confirmation = permission;
+            let mut panel = crate::right_panel::RightPanel::default();
+            let mut sessions = Vec::new();
+            let mut index = 0;
+            let mut search = None;
+            let mut hide_tools = false;
+            let mut model = String::new();
+            let mut provider = String::new();
+            let session_id = blora_types::SessionId::generate();
+            let main_permission = permission;
+            let outcome = crate::slash_commands::slash(crate::slash_commands::SlashContext {
+                runtime: &runtime,
+                daemon: None,
+                approval_backend: &runtime,
+                session_usage_backend: &runtime,
+                display_preferences: &runtime,
+                reduce_motion: &mut reduce_motion,
+                message_roles: &mut message_roles,
+                command,
+                session_id: &session_id,
+                permission_mode: &mut permission,
+                main_permission,
+                main_permission_owner: true,
+                permission_panel: &mut panel,
+                permission_confirmation: &mut confirmation,
+                sessions: &mut sessions,
+                index: &mut index,
+                workspace: std::path::Path::new("."),
+                cancel: &crate::CancelToken::new(),
+                search: &mut search,
+                hide_tools: &mut hide_tools,
+                model: &mut model,
+                provider: &mut provider,
+            });
+            assert!(matches!(
+                outcome,
+                crate::slash_outcome::SlashOutcome::ChannelsSettings
+            ));
+            let mut dialog_stack = DialogStack::default();
+            let mut settings_dialog = None;
+            let mut right_panel = crate::right_panel::RightPanel::default();
+            let cancel = crate::CancelToken::new();
+            let mut notice = None;
+            let mut status = String::new();
+            let mut provider_dialog = None;
+            let mut theme_dialog = None;
+            let mut connect_dialog = None;
+            let mut account_logged_in = false;
+            let mut account_username = String::new();
+            let mut account_needs_login = false;
+            let mut onboarding = None;
+            let mut mcp_dialog = None;
+            let applied = crate::slash_outcome::apply_slash(
+                outcome,
+                crate::slash_outcome::SlashApplyContext {
+                    right_panel: &mut right_panel,
+                    dialog_stack: &mut dialog_stack,
+                    settings_dialog: &mut settings_dialog,
+                    cancel: &cancel,
+                    notice: &mut notice,
+                    status: &mut status,
+                    provider_dialog: &mut provider_dialog,
+                    provider_override: "",
+                    model_override: "",
+                    logged_in: false,
+                    theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
+                    account_logged_in: &mut account_logged_in,
+                    account_username: &mut account_username,
+                    account_needs_login: &mut account_needs_login,
+                    onboarding: &mut onboarding,
+                    mcp_dialog: &mut mcp_dialog,
+                },
+            );
+            assert!(!applied);
+            assert_eq!(dialog_stack.top(), Some(DialogId::Settings));
+            let dialog = settings_dialog.unwrap();
+            assert_eq!(dialog.page, crate::settings::CHANNELS_SETTINGS_PAGE);
+        }
+    }
+
+    #[test]
+    fn channels_qr_halfblock_dimensions_and_quiet_zone() {
+        use unicode_width::UnicodeWidthStr;
+        let rows = qr_halfblock_rows("https://ilinkai.weixin.qq.com/login?token=abc123");
+        assert!(rows.len() > 8);
+        assert!(rows[0].chars().all(|c| c == ' '));
+        assert!(rows.iter().all(|r| r.width() == rows[0].width()));
+        assert_eq!(rows[0].width(), rows[rows.len() - 1].width());
+        assert!(rows.iter().any(|r| r.contains('█')));
         assert!(qr_halfblock_rows("").is_empty());
     }
 
     #[test]
-    fn channels_pairing_and_list_selection_bounds_clamp() {
-        let mut dialog = open_channels_dialog(None);
-        assert_eq!(dialog.selected, 0);
-        dialog.move_selection(true);
-        assert_eq!(dialog.selected, 0);
-
-        dialog.items = vec![sample_info("a", "wecom"), sample_info("b", "wecom")];
-        for _ in 0..5 {
-            dialog.move_selection(true);
-        }
-        assert_eq!(dialog.selected, 1);
-        for _ in 0..5 {
-            dialog.move_selection(false);
-        }
-        assert_eq!(dialog.selected, 0);
-
-        dialog.tab = ChannelsTab::Pairing;
-        dialog.pairing.pending = vec![blora_types::channels::PendingPairingView {
-            channel_id: "a".into(),
-            platform: "wecom".into(),
-            user_id: "u-pending".into(),
-            user_name: None,
-            created_at_ms: 0,
-            expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
-        }];
-        dialog.pairing.approved = vec![blora_types::channels::ApprovedUser {
-            channel_id: "a".into(),
-            platform: "wecom".into(),
-            user_id: "u-approved".into(),
-            user_name: None,
-            approved_at_ms: 1,
-        }];
-        dialog.pairing_cursor = 0;
-        assert!(matches!(
-            dialog.pairing_selection(),
-            Some(PairingSelection::Pending { .. })
-        ));
-        dialog.move_selection(true);
-        assert!(matches!(
-            dialog.pairing_selection(),
-            Some(PairingSelection::Approved { .. })
-        ));
-        dialog.move_selection(true);
-        assert_eq!(
-            dialog.pairing_cursor, 1,
-            "cursor clamps at last pairing entry"
-        );
-        assert_eq!(dialog.pairing_total(), 2);
+    fn settings_page_count_and_tab_labels_include_channels() {
+        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 7);
+        assert_eq!(crate::settings::CHANNELS_SETTINGS_PAGE, 6);
+        let settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let text = render_channels(&settings, 0);
+        assert!(text.contains("渠道"));
+        assert!(text.contains("尚未配置渠道"));
+        assert!(text.contains("在设置中统一管理"));
     }
 
     #[test]
-    fn channels_key_flow_navigation_and_delete_confirm_without_client() {
-        let mut slot = Some(open_channels_dialog(None));
+    fn channels_advanced_toggle_expands_via_keyboard_and_hits_map_rows() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        open_new_edit_form(
+            &mut settings.channels,
+            PLATFORM_BLUEBUBBLES,
+            EditReturn::AddPlatform,
+        );
         let mut status = String::new();
-        // 新增 -> 平台选择 -> Esc 返回。
-        assert!(dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
-            &mut status,
-            None,
-        ));
-        assert_eq!(slot.as_ref().unwrap().mode, ChannelsMode::PlatformPick);
-        // 切到企业微信并 Enter 进入表单。
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        {
-            let d = slot.as_ref().unwrap();
-            assert_eq!(d.mode, ChannelsMode::EditForm);
-            assert_eq!(d.base_config.platform, PLATFORM_WECOM);
+        // Move cursor to AdvancedToggle (last common row).
+        while !matches!(
+            settings
+                .channels
+                .form_rows()
+                .get(settings.channels.field_cursor),
+            Some(FormRow::AdvancedToggle)
+        ) {
+            handle_channels_key(&mut settings, key(KeyCode::Down), None, &mut status);
         }
-        // 在 Secret 字段输入 'q' 不应触发扫码，而是作为普通字符输入。
-        {
-            let d = slot.as_mut().unwrap();
-            d.field_cursor = d.fields.iter().position(|f| f.key == "secret").unwrap();
+        assert!(!settings.channels.advanced_expanded);
+        handle_channels_key(&mut settings, key(KeyCode::Right), None, &mut status);
+        assert!(settings.channels.advanced_expanded);
+        let keys = settings.channels.visible_form_field_keys();
+        for expected in [
+            "allow_all_users",
+            "allowed_users",
+            "group_policy",
+            "require_mention",
+            "group_allowed_ids",
+            "webhook_base_url",
+            "webhook_listen",
+            "mention_patterns",
+        ] {
+            assert!(keys.contains(&expected), "missing advanced {expected}");
         }
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert_eq!(slot.as_ref().unwrap().mode, ChannelsMode::EditForm);
-        assert_eq!(
-            slot.as_ref()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.key == "secret")
-                .unwrap()
-                .value,
-            "q"
-        );
+        handle_channels_key(&mut settings, key(KeyCode::Left), None, &mut status);
+        assert!(!settings.channels.advanced_expanded);
 
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert_eq!(slot.as_ref().unwrap().mode, ChannelsMode::List);
-
-        // 无渠道时按 d 不进入确认删除；塞入假数据后验证非 y 键取消。
-        slot.as_mut().unwrap().items = vec![sample_info("wc-1", "wecom")];
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert_eq!(
-            slot.as_ref().unwrap().mode,
-            ChannelsMode::ConfirmDelete("wc-1".into())
-        );
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert_eq!(slot.as_ref().unwrap().mode, ChannelsMode::List);
-        assert!(slot.is_some());
-
-        // Tab 切换配对子页，再 Esc 两次关闭。
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert_eq!(slot.as_ref().unwrap().tab, ChannelsTab::Pairing);
-        dispatch_key(
-            Some(DialogId::Channels),
-            &mut slot,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut status,
-            None,
-        );
-        assert!(slot.is_none());
-        assert!(!dispatch_key(
-            Some(DialogId::Connect),
-            &mut slot,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut status,
-            None,
-        ));
-    }
-
-    #[test]
-    fn channels_dialog_renders_with_star_spinner_and_no_braille() {
-        use crate::view::render_channels_dialog;
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::layout::Rect;
-
-        let mut dialog = open_channels_dialog(None);
-        dialog.loading = true;
-        dialog.status = "正在加载渠道列表".to_owned();
-        let theme = crate::theme::Theme::dark();
-        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_channels_dialog(frame, Rect::new(0, 0, 110, 40), &dialog, None, &theme, 0);
-            })
-            .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
+        // List screen mouse hit maps to ChannelsSettingsRow.
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.items = vec![
+            sample_info("a", "wecom", "online"),
+            sample_info("b", "wecom", "stopped"),
+        ];
+        settings.channels.initialized = true;
+        let (compact, hits) = compact_text(&settings, 0);
+        assert!(!compact.contains("尚未配置渠道"));
+        let found = hits
+            .settings_channel_rows
             .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(compact.contains("渠道"), "{text}");
-        assert!(!compact.contains('⠋') && !compact.contains('⠙') && !compact.contains('⠹'));
-    }
-
-    #[test]
-    fn channels_slash_command_and_im_alias_are_registered() {
+            .find(|(_, row)| *row == ChannelsRow::Item(1))
+            .map(|(rect, _)| *rect)
+            .expect("row hit rect");
         assert_eq!(
-            crate::slash::resolve("channels").map(|spec| spec.name),
-            Some("channels")
+            hits.hit(found.x, found.y),
+            Some(Hit::ChannelsSettingsRow(ChannelsRow::Item(1)))
         );
-        assert_eq!(
-            crate::slash::resolve("im").map(|spec| spec.name),
-            Some("channels")
+        let mut status2 = String::new();
+        handle_channels_pointer(
+            &mut settings,
+            Some(&Hit::ChannelsSettingsRow(ChannelsRow::Item(1))),
+            None,
+            &mut status2,
         );
+        assert_eq!(settings.channels.screen, ChannelsScreen::Detail);
+        assert_eq!(settings.channels.selected, 1);
     }
 }

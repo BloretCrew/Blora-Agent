@@ -1345,3 +1345,62 @@ async fn weixin_mock_context_token_fallback_and_qr_states() {
 
     http_task.abort();
 }
+
+#[tokio::test]
+async fn web_settings_static_assets_are_served_and_linked_in_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scripted_runtime(
+        dir.path().join("state.sqlite"),
+        Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
+    let state = test_app_state(dir.path().to_path_buf(), runtime);
+    let app = crate::app_routes::build(state, None, None);
+
+    let js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ba-settings.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js.status(), StatusCode::OK);
+    let js_body = String::from_utf8(
+        to_bytes(js.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(js_body.contains("window.BloraSettings"));
+
+    let css = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ba-settings.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(css.status(), StatusCode::OK);
+
+    let index = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(index.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("/ba-settings.js"));
+    assert!(html.contains("/ba-settings.css"));
+    assert!(html.contains("id=\"baSettingsBtn\""));
+}

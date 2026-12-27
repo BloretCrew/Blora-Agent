@@ -154,7 +154,6 @@ pub(super) struct KeyboardModalPresence<'a> {
     pub add_provider_dialog: &'a mut Option<view::AddProviderDialog>,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<view::ConnectDialog>,
-    pub channels_dialog: &'a mut Option<crate::channels_wizard::ChannelsDialog>,
     pub provider_dialog: &'a mut Option<view::ProviderDialog>,
     pub context_dialog: &'a mut Option<view::ContextDialog>,
     pub mcp_dialog: &'a mut Option<view::McpDialog>,
@@ -195,16 +194,6 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
-    if top_dialog == Some(DialogId::Channels) && context.modal_presence.channels_dialog.is_some() {
-        crate::channels_wizard::dispatch_key(
-            top_dialog,
-            context.modal_presence.channels_dialog,
-            key,
-            context.values.status,
-            None,
-        );
-        return KeyboardOutcome::Consumed;
-    }
     if traffic_controls::dispatch_harness_key(
         top_dialog,
         key.code,
@@ -324,6 +313,27 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
     };
     if minimized.handle_key(top_dialog, key.code) {
         return KeyboardOutcome::Consumed;
+    }
+    if top_dialog == Some(DialogId::Settings)
+        && let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
+        && dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE
+    {
+        let outcome = crate::channels_wizard::handle_channels_key(
+            dialog,
+            key,
+            None,
+            context.values.status,
+        );
+        match outcome {
+            crate::channels_wizard::ChannelsInputOutcome::CloseSettings => {
+                *context.modal_presence.settings_dialog = None;
+                return KeyboardOutcome::Consumed;
+            }
+            crate::channels_wizard::ChannelsInputOutcome::Consumed => {
+                return KeyboardOutcome::Consumed;
+            }
+            crate::channels_wizard::ChannelsInputOutcome::PassThrough => {}
+        }
     }
     if context.values.coordinator.dispatch_edit_key(
         top_dialog,

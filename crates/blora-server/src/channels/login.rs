@@ -9,9 +9,7 @@ use super::platforms::feishu::api::{
 };
 use super::platforms::weixin::{QrPoll, fetch_qr_code, poll_qr_status};
 use super::ws_util::is_safe_base_url;
-use blora_types::channels::{
-    ChannelConfig, QrLoginStartResponse, QrLoginStatusResponse,
-};
+use blora_types::channels::{ChannelConfig, QrLoginStartResponse, QrLoginStatusResponse};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +26,16 @@ struct LoginSession {
 
 pub(crate) struct LoginManager {
     sessions: Arc<Mutex<HashMap<String, LoginSession>>>,
+}
+
+fn render_qr_svg(content: &str) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let code = qrcode::QrCode::new(content.as_bytes()).ok()?;
+    let mut renderer = code.render::<qrcode::render::svg::Color>();
+    renderer.min_dimensions(256, 256).quiet_zone(true);
+    Some(renderer.build())
 }
 
 fn now_ms() -> i64 {
@@ -64,13 +72,21 @@ impl LoginManager {
                 } else {
                     s.status.clone()
                 };
+                let show_qr = s.status != "confirmed" && s.status != "failed";
+                let qr_url = if show_qr {
+                    Some(s.qr_url.clone())
+                } else {
+                    None
+                };
+                let qr_svg = if show_qr {
+                    render_qr_svg(&s.qr_url)
+                } else {
+                    None
+                };
                 QrLoginStatusResponse {
                     status,
-                    qr_url: if s.status == "confirmed" {
-                        None
-                    } else {
-                        Some(s.qr_url.clone())
-                    },
+                    qr_url,
+                    qr_svg,
                     channel_id: s.result_channel_id.clone(),
                     message: s.message.clone(),
                 }
@@ -78,6 +94,7 @@ impl LoginManager {
             None => QrLoginStatusResponse {
                 status: "failed".to_owned(),
                 qr_url: None,
+                qr_svg: None,
                 channel_id: None,
                 message: Some("登录会话不存在或已过期，请重新发起".to_owned()),
             },
@@ -124,12 +141,15 @@ impl LoginManager {
             let started = Instant::now();
             let mut current_base = base_url.clone();
             let mut qr_token = first.qr_token;
-                let mut refreshes = 0u32;
+            let mut refreshes = 0u32;
 
             while started.elapsed() < Duration::from_secs(480) {
                 {
                     let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.get(&lid).is_some_and(|s| s.status == "confirmed" || s.status == "failed") {
+                    if map
+                        .get(&lid)
+                        .is_some_and(|s| s.status == "confirmed" || s.status == "failed")
+                    {
                         return;
                     }
                 }
@@ -251,14 +271,17 @@ impl LoginManager {
                 && s.status != "confirmed"
             {
                 s.status = "expired".to_owned();
-                s.message.get_or_insert_with(|| "扫码超时，请重新发起".to_owned());
+                s.message
+                    .get_or_insert_with(|| "扫码超时，请重新发起".to_owned());
             }
         });
 
+        let qr_svg = render_qr_svg(&first.qr_url);
         Ok(QrLoginStartResponse {
             login_id,
             qr_url: first.qr_url.clone(),
             expires_at_ms,
+            qr_svg,
         })
     }
 
@@ -305,8 +328,8 @@ impl LoginManager {
         let manager_ref = Arc::clone(manager);
 
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_secs(begin.expire_secs.min(900));
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(begin.expire_secs.min(900));
             loop {
                 if tokio::time::Instant::now() >= deadline {
                     break;
@@ -314,7 +337,10 @@ impl LoginManager {
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
                 {
                     let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.get(&lid).is_some_and(|s| s.status == "confirmed" || s.status == "failed") {
+                    if map
+                        .get(&lid)
+                        .is_some_and(|s| s.status == "confirmed" || s.status == "failed")
+                    {
                         return;
                     }
                 }
@@ -394,14 +420,17 @@ impl LoginManager {
                 && s.status != "confirmed"
             {
                 s.status = "expired".to_owned();
-                s.message.get_or_insert_with(|| "授权已过期，请重新发起".to_owned());
+                s.message
+                    .get_or_insert_with(|| "授权已过期，请重新发起".to_owned());
             }
         });
 
+        let qr_svg = render_qr_svg(&begin.verification_url);
         Ok(QrLoginStartResponse {
             login_id,
             qr_url: begin.verification_url,
             expires_at_ms,
+            qr_svg,
         })
     }
 
@@ -426,8 +455,21 @@ fn slugify(prefix: &str, raw: &str) -> String {
     if blora_types::channels::valid_channel_id(&id) {
         id
     } else {
-        format!("{prefix}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+        format!(
+            "{prefix}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        )
     }
 }
 
-
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn renders_local_svg_qr_code() {
+        let svg = super::render_qr_svg("https://accounts.feishu.cn/page?confirm=abc").unwrap();
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("viewBox="));
+        assert!(!svg.contains("<script"));
+        assert!(super::render_qr_svg("   ").is_none());
+    }
+}

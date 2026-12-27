@@ -57,11 +57,6 @@ pub(super) fn render_dialog(
             render_connect_dialog(frame, area, dialog, model.pointer, theme, model.tick)
         });
     }
-    if id == DialogId::Channels {
-        return model.channels_dialog.map(|dialog| {
-            super::render_channels_dialog(frame, area, dialog, model.pointer, theme, model.tick)
-        });
-    }
     if id == DialogId::Provider {
         return model.provider_dialog.map(|dialog| {
             render_provider_dialog(frame, area, dialog, model.pointer, theme, model.tick)

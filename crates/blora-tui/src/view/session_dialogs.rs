@@ -255,6 +255,7 @@ fn render_settings_body(
         "Daemon",
         "联网",
         "网络",
+        "渠道",
     ];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
@@ -298,6 +299,24 @@ fn render_settings_body(
             .style(Style::default().bg(fill)),
             rect,
         );
+    }
+    if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
+        crate::view::render_channels_settings(
+            frame,
+            body,
+            &dialog.channels,
+            model.pointer,
+            theme,
+            model.tick,
+            hits,
+        );
+        render_settings_hint(
+            frame,
+            hint,
+            crate::channels_wizard::channels_hint(dialog),
+            theme,
+        );
+        return;
     }
     let permission_name = i18n::permission_name(model.permission_mode);
     let permission_label = i18n::tr("dialog.permission", "权限模式");
@@ -588,11 +607,28 @@ fn render_settings_body(
     } else {
         "↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话"
     };
-    let hint_pad = usize::from(hint.width).saturating_sub(hint_text.width()) / 2;
-    frame.render_widget(
-        Paragraph::new(format!("{}{hint_text}", " ".repeat(hint_pad))).style(theme.mute()),
-        hint,
-    );
+    render_settings_hint(frame, hint, hint_text, theme);
+}
+
+fn render_settings_hint(frame: &mut Frame<'_>, hint: Rect, hint_text: &str, theme: &Theme) {
+    let hint_width = hint_text.width();
+    let hint_pad = usize::from(hint.width).saturating_sub(hint_width) / 2;
+    let line = if usize::from(hint.width) < hint_width {
+        let mut clipped = String::new();
+        let mut used = 0usize;
+        for ch in hint_text.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > usize::from(hint.width) {
+                break;
+            }
+            used += cw;
+            clipped.push(ch);
+        }
+        clipped
+    } else {
+        format!("{}{hint_text}", " ".repeat(hint_pad))
+    };
+    frame.render_widget(Paragraph::new(line).style(theme.mute()), hint);
 }
 
 /// Settings rendered as a page in the main conversation area instead of a modal.
@@ -639,8 +675,12 @@ pub fn render_settings_page(
         Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.mute()),
         rule,
     );
-    let rows = crate::settings::settings_page_len(dialog.page) as u16;
-    let body = Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1));
+    let body = if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
+        body
+    } else {
+        let rows = crate::settings::settings_page_len(dialog.page) as u16;
+        Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1))
+    };
     render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
     hits
 }

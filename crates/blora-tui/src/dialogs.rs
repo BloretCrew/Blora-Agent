@@ -14,7 +14,6 @@ pub enum DialogId {
     AddProvider,
     Theme,
     Connect,
-    Channels,
     Provider,
     Context,
     Settings,
@@ -38,7 +37,6 @@ pub(crate) struct DialogPresence {
     pub add_provider: bool,
     pub theme: bool,
     pub connect: bool,
-    pub channels: bool,
     pub provider: bool,
     pub context: bool,
     pub harness: bool,
@@ -61,7 +59,6 @@ impl DialogPresence {
             || self.mode
             || self.theme
             || self.connect
-            || self.channels
             || self.add_provider
             || self.provider
             || self.context
@@ -91,7 +88,6 @@ pub(crate) fn live_dialogs(presence: DialogPresence) -> Vec<DialogId> {
         (presence.add_provider, DialogId::AddProvider),
         (presence.theme, DialogId::Theme),
         (presence.connect, DialogId::Connect),
-        (presence.channels, DialogId::Channels),
         (presence.provider, DialogId::Provider),
         (presence.context, DialogId::Context),
         (presence.harness, DialogId::Harness),
@@ -339,7 +335,6 @@ mod tests {
                 add_provider: true,
                 theme: true,
                 connect: false,
-                channels: false,
                 provider: true,
                 context: true,
                 harness: true,

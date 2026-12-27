@@ -64,6 +64,8 @@ pub(super) fn build(
         .route("/js/liquid-optics.js", get(assets::liquid_optics_js))
         .route("/js/liquid-switch.js", get(assets::liquid_switch_js))
         .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
+        .route("/ba-settings.js", get(assets::ba_settings_js))
+        .route("/ba-settings.css", get(assets::ba_settings_css))
         .route("/ba-pty.js", get(assets::ba_pty_js))
         .route(
             "/blora-local-adapter.js",

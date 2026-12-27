@@ -4,7 +4,7 @@
 //! Borrowed input snapshot shared by the main-frame and dialog renderers.
 
 use super::{
-    AddProviderDialog, ChannelsDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog,
+    AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog,
     GitStatusInfo, HarnessDialog, McpDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog,
     ProjectPicker, ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog,
     ToolDetailDialog, ToolDialog,
@@ -39,7 +39,6 @@ pub struct FrameModel<'a> {
     pub add_provider_dialog: Option<&'a AddProviderDialog>,
     pub theme_dialog: Option<&'a ThemeDialog>,
     pub connect_dialog: Option<&'a ConnectDialog>,
-    pub channels_dialog: Option<&'a ChannelsDialog>,
     pub context_dialog: Option<&'a ContextDialog>,
     pub harness_dialog: Option<&'a HarnessDialog>,
     pub mcp_dialog: Option<&'a McpDialog>,

@@ -1181,7 +1181,6 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
-            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,

@@ -108,8 +108,8 @@ pub(super) enum SlashOutcome {
     ThemeDialog,
     /// Open the CrewRouter connector wizard.
     ConnectDialog,
-    /// Open the IM channel manager and pairing approval dialog.
-    ChannelsDialog,
+    /// Open settings on the IM channels page.
+    ChannelsSettings,
     /// Open the settings dialog.
     SettingsDialog,
     /// Open the centered session picker palette.
@@ -179,7 +179,6 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         logged_in,
         theme_dialog,
         connect_dialog,
-        channels_dialog,
         account_logged_in,
         account_username,
         account_needs_login,
@@ -231,9 +230,18 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
             *connect_dialog = Some(connect_wizard::open_connect_dialog(None));
             false
         }
-        SlashOutcome::ChannelsDialog => {
-            dialog_stack.activate(DialogId::Channels);
-            *channels_dialog = Some(crate::channels_wizard::open_channels_dialog(None));
+        SlashOutcome::ChannelsSettings => {
+            if right_panel.chat_focused()
+                && let Some(chat) = right_panel.chat.as_ref()
+            {
+                right_panel.control_owner = right_panel::ControlOwner::Side(chat.id.clone());
+            } else {
+                right_panel.control_owner = right_panel::ControlOwner::Main;
+            }
+            dialog_stack.activate(DialogId::Settings);
+            *settings_dialog = Some(view::SettingsDialog::new(
+                crate::settings::CHANNELS_SETTINGS_PAGE,
+            ));
             false
         }
         SlashOutcome::SettingsDialog => {
@@ -290,7 +298,6 @@ pub(super) struct SlashApplyContext<'a> {
     pub logged_in: bool,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<view::ConnectDialog>,
-    pub channels_dialog: &'a mut Option<crate::channels_wizard::ChannelsDialog>,
     pub account_logged_in: &'a mut bool,
     pub account_username: &'a mut String,
     pub account_needs_login: &'a mut bool,
@@ -373,7 +380,6 @@ mod harness_command_tests {
         let mut provider_dialog = None;
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut channels_dialog = None;
         let mut account_logged_in = false;
         let mut account_username = "you".to_owned();
         let mut account_needs_login = true;
@@ -396,7 +402,6 @@ mod harness_command_tests {
                     logged_in: false,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     account_logged_in: &mut account_logged_in,
                     account_username: &mut account_username,
                     account_needs_login: &mut account_needs_login,
@@ -422,7 +427,6 @@ mod harness_command_tests {
         let mut provider_dialog = None;
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut channels_dialog = None;
         let mut account_logged_in = false;
         let mut account_username = "you".to_owned();
         let mut account_needs_login = true;
@@ -446,7 +450,6 @@ mod harness_command_tests {
                     logged_in: false,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    channels_dialog: &mut channels_dialog,
                     account_logged_in: &mut account_logged_in,
                     account_username: &mut account_username,
                     account_needs_login: &mut account_needs_login,

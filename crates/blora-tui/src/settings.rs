@@ -13,8 +13,9 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 6;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 7;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
+pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DaemonAction {
@@ -125,6 +126,20 @@ impl InputAction {
         }
         if dialog.page == crate::network_settings::PAGE {
             return self.apply_network(dialog);
+        }
+        if dialog.page == CHANNELS_SETTINGS_PAGE {
+            return match self {
+                Self::NextPage => {
+                    dialog.next_page(SETTINGS_PAGE_COUNT);
+                    InputOutcome::Stay
+                }
+                Self::SelectPage(page) => {
+                    dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                    InputOutcome::Stay
+                }
+                Self::Cancel => InputOutcome::Close,
+                _ => InputOutcome::Stay,
+            };
         }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
@@ -679,6 +694,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
+        CHANNELS_SETTINGS_PAGE => 24,
         _ => 4,
     }
 }

@@ -661,6 +661,7 @@ pub struct SettingsDialog {
     pub network_status: Option<Result<serde_json::Value, String>>,
     /// Row waiting for a second Enter press before a destructive action runs.
     pub daemon_confirm: Option<usize>,
+    pub channels: crate::channels_wizard::ChannelsState,
 }
 
 impl Default for SettingsDialog {
@@ -683,6 +684,7 @@ impl SettingsDialog {
             network_editor: Default::default(),
             network_status: None,
             daemon_confirm: None,
+            channels: crate::channels_wizard::ChannelsState::new(),
         }
     }
 

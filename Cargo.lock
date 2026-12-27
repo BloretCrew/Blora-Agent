@@ -813,6 +813,7 @@ dependencies = [
  "chrono",
  "nix 0.29.0",
  "portable-pty",
+ "qrcode",
  "ring",
  "rustls",
  "rustls-pki-types",

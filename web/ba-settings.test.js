@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const mod = require('./ba-settings.js');
+
+const SAMPLE_ITEMS = [
+  {
+    config: {
+      id: 'fs-1',
+      platform: 'feishu',
+      name: '工作飞书',
+      enabled: true,
+      workspace: '/tmp/ws',
+      permissionMode: 'auto',
+      dmPolicy: 'pairing',
+      groupPolicy: 'mention',
+      allowAllUsers: false,
+      allowedUsers: [],
+      groupAllowedIds: [],
+      requireMention: true,
+      appId: 'cli_123',
+      appSecret: null,
+      domain: 'feishu',
+    },
+    appSecretPreview: 'abcd…wxyz',
+    state: 'online',
+  },
+  {
+    config: {
+      id: 'bb-1',
+      platform: 'bluebubbles',
+      name: '',
+      enabled: false,
+      permissionMode: 'default',
+      dmPolicy: 'pairing',
+      groupPolicy: 'disabled',
+      allowAllUsers: false,
+      allowedUsers: [],
+      groupAllowedIds: [],
+      requireMention: true,
+      serverUrl: 'http://127.0.0.1:1234',
+      password: null,
+      mentionPatterns: [],
+    },
+    passwordPreview: 'pw12…7890',
+    state: 'stopped',
+  },
+];
+
+test('star spinner matches TUI sequence and ping-pong motion', () => {
+  assert.deepEqual(mod.STAR_SEQUENCE, [
+    '✦', '✧', '✩', '✪', '✫', '✬', '✭', '✮', '✯', '✰',
+    '✴', '✵', '✶', '✷', '✸', '✹', '✺', '✻', '✼', '✽',
+  ]);
+  assert.equal(mod.starChar(0), '✦');
+  assert.equal(mod.starChar(19), '✽');
+  assert.equal(mod.starChar(20), '✼');
+  assert.equal(mod.starChar(38), '✦');
+  // No braille spinner symbols anywhere in module.
+  const fs = require('node:fs');
+  const src = fs.readFileSync(require('node:path').join(__dirname, 'ba-settings.js'), 'utf8');
+  assert.doesNotMatch(src, /[⠋-⣿]/u);
+});
+
+test('formFromStatus never prefills masked secrets and buildChannelPayload sends null to preserve', () => {
+  const form = mod.formFromStatus(SAMPLE_ITEMS[0]);
+  assert.equal(form.appSecret, '');
+  assert.equal(form.appId, 'cli_123');
+  assert.equal(form.allowedUsersText, '');
+  const payload = mod.buildChannelPayload(form);
+  assert.equal(payload.appSecret, null);
+  assert.equal(payload.id, 'fs-1');
+  assert.equal(payload.platform, 'feishu');
+  assert.equal(payload.groupPolicy, 'mention');
+  assert.ok(!JSON.stringify(payload).includes('abcd'));
+
+  // Changing password sets a non-empty new secret.
+  form.appSecret = 'new-secret-value';
+  assert.equal(mod.buildChannelPayload(form).appSecret, 'new-secret-value');
+});
+
+test('client validation enforces id charset and open requires allowAllUsers', () => {
+  const f = mod.emptyForm('wecom', 'bad id!');
+  assert.match(mod.validateFormClient(f), /渠道 ID/);
+  f.id = 'wecom-main';
+  f.dmPolicy = 'open';
+  assert.match(mod.validateFormClient(f), /允许所有用户/);
+  f.allowAllUsers = true;
+  assert.equal(mod.validateFormClient(f), null);
+});
+
+test('cleanSvg strips xml prolog and rejects script injection', () => {
+  const out = mod.cleanSvg('<?xml version="1.0"?><svg viewBox="0 0 10 10"><path d="M0 0"/></svg>');
+  assert.ok(out.startsWith('<svg'));
+  assert.equal(mod.cleanSvg('<svg><script>alert(1)</script></svg>'), '');
+  assert.equal(mod.cleanSvg(''), '');
+});
+
+test('renderers escape user content and keep values out of markup', () => {
+  const items = [{
+    config: {
+      ...SAMPLE_ITEMS[0].config,
+      id: 'xss-1',
+      name: '<img src=x onerror=alert(1)>',
+    },
+    state: 'error',
+    lastError: '<script>steal()</script>',
+  }];
+  const html = mod.renderListHtml({ items, loading: false, notice: null, pairing: { pending: [], approved: [] } });
+  assert.ok(!html.includes('<img src=x'));
+  assert.ok(!html.includes('<script>steal'));
+  assert.ok(html.includes('&lt;img'));
+  assert.ok(html.includes('异常'));
+
+  // QR view renders local SVG and does not leak qr_url into an attribute unescaped.
+  const qrHtml = mod.renderQrHtml({
+    qr: {
+      kind: 'weixin',
+      status: 'wait',
+      qrSvg: '<?xml version="1.0"?><svg viewBox="0 0 4 4"><path d="M0 0h1v1H0z"/></svg>',
+      qrUrl: 'https://liteapp.weixin.qq.com/q/abc?x="1"',
+    },
+  });
+  assert.ok(qrHtml.includes('<svg viewBox="0 0 4 4">'));
+  assert.ok(qrHtml.includes('&quot;1&quot;'));
+});
+
+test('pairing renderer lists pending and approved users with escaped ids', () => {
+  const html = mod.renderPairingHtml({
+    items: [{ config: { id: 'fs-1' } }],
+    notice: null,
+    pairing: {
+      pending: [{ channelId: 'fs-1', platform: 'feishu', userId: 'ou_u1', expiresAtMs: 1700000000000 }],
+      approved: [{ channelId: 'fs-1', platform: 'feishu', userId: 'ou_u2', approvedAtMs: 1700000000000 }],
+    },
+  });
+  assert.ok(html.includes('ou_u1'));
+  assert.ok(html.includes('ou_u2'));
+  assert.ok(html.includes('data-action="pairing-approve"'));
+  assert.ok(html.includes('data-action="pairing-revoke"'));
+  assert.ok(html.includes('data-action="approve-by-code"'));
+});
+
+// ---------------------------------------------------------------------------
+// Controller flow with a small fake blora-dialog root + mocked fetch
+// ---------------------------------------------------------------------------
+
+function makeFakeDialogEnv(routes) {
+  const handlers = {};
+  const bodyNode = { innerHTML: '' };
+  const badgeNode = { textContent: '', hidden: true };
+  const fieldInputs = []; // test can populate fake [data-field] inputs before save
+
+  const root = {
+    innerHTML: '',
+    addEventListener(type, fn) { (handlers[type] = handlers[type] || []).push(fn); },
+    removeEventListener() {},
+    contains() { return true; },
+    querySelector(sel) {
+      if (sel === '[data-settings-body]') return bodyNode;
+      if (sel === '[data-nav-pairing-count]') return badgeNode;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-field]') return fieldInputs;
+      return [];
+    },
+    hasAttribute() { return true; },
+    close() {
+      if (handlers['blora-close']) {
+        (handlers['blora-close'] || []).forEach(fn => fn({ target: root }));
+      }
+    },
+  };
+
+  let closedResolve;
+  const promise = new Promise(resolve => { closedResolve = resolve; });
+  const originalClose = root.close;
+  root.close = () => {
+    originalClose();
+    closedResolve(false);
+  };
+
+  global.window = {
+    Dialog: {
+      showModal(opts) {
+        assert.equal(opts.width, 980);
+        root.setAttribute = () => {};
+        return {
+          element: root,
+          close: (v) => { root.close(); closedResolve(v || 'api'); },
+          promise,
+        };
+      },
+      confirm: async () => true,
+    },
+    app: { _csrfHeaders: (extra) => Promise.resolve(extra || {}) },
+  };
+  global.document = { addEventListener() {} };
+  global.customElements = undefined;
+  global.window.customElements = undefined;
+
+  const calls = [];
+  global.fetch = async (path, opts = {}) => {
+    const method = opts.method || 'GET';
+    const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ path, method, body: parsedBody });
+    for (const r of routes) {
+      if (r.method === method && (r.match ? r.match(path) : path === r.path)) {
+        const data = typeof r.reply === 'function' ? r.reply(parsedBody, path) : r.reply;
+        const status = r.status || 200;
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          async text() { return JSON.stringify(data); },
+        };
+      }
+    }
+    return { ok: false, status: 404, async text() { return JSON.stringify({ error: 'not found: ' + path }); } };
+  };
+
+  return {
+    root,
+    bodyNode,
+    calls,
+    fieldInputs,
+    emitClick(action, extraDs = {}) {
+      const ds = { action, ...extraDs };
+      const btn = {
+        dataset: ds,
+        getAttribute(k) {
+          if (!k.startsWith('data-')) return null;
+          const key = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          return ds[key] !== undefined ? String(ds[key]) : null;
+        },
+        closest() { return btn; },
+        textContent: '',
+      };
+      assert.ok(handlers.click && handlers.click.length, 'click handler registered');
+      handlers.click.forEach(fn => fn({ target: btn, preventDefault() {} }));
+    },
+    emitInput(field, value) {
+      (handlers.input || []).forEach(fn => fn({ target: { getAttribute: k => (k === 'data-field' ? field : null), type: 'text', value } }));
+    },
+    setFieldInput(field, value, type = 'text', checked = false) {
+      fieldInputs.push({ type, value, checked, getAttribute: k => (k === 'data-field' ? field : null) });
+    },
+    cleanup() {
+      root.close();
+      delete global.window;
+      delete global.document;
+      delete global.fetch;
+    },
+  };
+}
+
+function loadFreshModule() {
+  const p = require.resolve('./ba-settings.js');
+  delete require.cache[p];
+  return require(p);
+}
+
+function baseRoutes(overrides = []) {
+  let list = JSON.parse(JSON.stringify(SAMPLE_ITEMS));
+  return [
+    {
+      method: 'GET', path: '/api/channels',
+      reply: () => ({ channels: list }),
+    },
+    {
+      method: 'GET', path: '/api/channels/pairing',
+      reply: { pending: [{ channelId: 'fs-1', platform: 'feishu', userId: 'ou_pending', expiresAtMs: 1800000000000 }], approved: [] },
+    },
+    {
+      method: 'PUT', match: p => p === '/api/channels/fs-1',
+      reply: body => { list[0] = { ...list[0], config: { ...body, appSecret: null } }; return list[0]; },
+    },
+    { method: 'POST', path: '/api/channels/fs-1/restart', reply: { ok: true } },
+    { method: 'POST', path: '/api/channels/pairing/approve', reply: { approved: true } },
+    ...overrides,
+  ];
+}
+
+async function flush(ms = 40) {
+  await new Promise(r => setTimeout(r, ms));
+}
+
+test('settings modal opens in channels section, lists items and never renders plaintext secret', async () => {
+  const env = makeFakeDialogEnv(baseRoutes());
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('channels');
+    await flush(60);
+    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道'));
+    assert.ok(env.bodyNode.innerHTML.includes('工作飞书'));
+    assert.ok(env.bodyNode.innerHTML.includes('运行中'));
+    assert.ok(env.bodyNode.innerHTML.includes('ba-settings-pill')); // pending count on pairing subtab
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('edit -> change secret -> save sends PUT preserving untouched values and returns to list', async () => {
+  const env = makeFakeDialogEnv(baseRoutes());
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('channels');
+    await flush(60);
+
+    env.emitClick('edit-channel', { id: 'fs-1' });
+    await flush(20);
+    assert.ok(env.bodyNode.innerHTML.includes('编辑渠道'));
+    assert.ok(env.bodyNode.innerHTML.includes('readonly'));
+    assert.ok(env.bodyNode.innerHTML.includes('abcd…wxyz')); // shown only in placeholder text
+    assert.ok(!env.bodyNode.innerHTML.includes('value="abcd…wxyz"')); // never prefilled as value
+
+    // Simulate changing App Secret input without touching other inputs.
+    env.emitInput('appSecret', 'brand-new-feishu-secret');
+    // Ensure syncFormFromDom sees all field controls matching current state.
+    const secretInput = { type: 'password', value: 'brand-new-feishu-secret', getAttribute: k => (k === 'data-field' ? 'appSecret' : null) };
+    env.fieldInputs.push(secretInput);
+
+    env.emitClick('save-form');
+    await flush(80);
+
+    const put = env.calls.find(c => c.method === 'PUT' && c.path === '/api/channels/fs-1');
+    assert.ok(put, 'expected PUT /api/channels/fs-1');
+    assert.equal(put.body.appSecret, 'brand-new-feishu-secret');
+    assert.equal(put.body.appId, 'cli_123');
+    assert.equal(put.body.dmPolicy, 'pairing');
+    assert.equal(put.body.permissionMode, 'auto');
+    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道')); // back to list
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('pairing approve button posts userId and refreshes pairing data', async () => {
+  const env = makeFakeDialogEnv(baseRoutes());
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('channels');
+    await flush(60);
+    env.emitClick('switch-sub', { sub: 'pairing' });
+    await flush(30);
+    assert.ok(env.bodyNode.innerHTML.includes('ou_pending'));
+
+    env.emitClick('pairing-approve', { channelId: 'fs-1', userId: 'ou_pending' });
+    await flush(40);
+    const approveCall = env.calls.find(c => c.method === 'POST' && c.path === '/api/channels/pairing/approve');
+    assert.ok(approveCall);
+    assert.deepEqual(approveCall.body, { channelId: 'fs-1', userId: 'ou_pending' });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('401 responses surface friendly access-token message', async () => {
+  const env = makeFakeDialogEnv([
+    { method: 'GET', path: '/api/channels', status: 401, reply: { error: 'unauthorized' } },
+    { method: 'GET', path: '/api/channels/pairing', status: 401, reply: { error: 'unauthorized' } },
+  ]);
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('channels');
+    await flush(60);
+    assert.ok(env.bodyNode.innerHTML.includes('访问令牌鉴权'));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('scan QR flow posts start and renders local SVG', async () => {
+  const svg = '<?xml version="1.0"?><svg viewBox="0 0 10 10"><path d="M0 0h2v2H0z"/></svg>';
+  const env = makeFakeDialogEnv(baseRoutes([
+    {
+      method: 'POST', path: '/api/channels/weixin/qr/start',
+      reply: { loginId: 'login-abc', qrUrl: 'https://liteapp.weixin.qq.com/q/xyz', expiresAtMs: Date.now() + 300000, qrSvg: svg },
+    },
+    {
+      method: 'GET', path: '/api/channels/weixin/qr/login-abc',
+      reply: { status: 'wait', qrUrl: 'https://liteapp.weixin.qq.com/q/xyz', qrSvg: svg },
+    },
+  ]));
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('channels');
+    await flush(60);
+    env.emitClick('start-qr', { kind: 'weixin' });
+    await flush(60);
+    assert.ok(env.bodyNode.innerHTML.includes('微信扫码登录'));
+    assert.ok(env.bodyNode.innerHTML.includes('<svg viewBox="0 0 10 10">'));
+    assert.ok(!env.bodyNode.innerHTML.includes('<?xml'));
+  } finally {
+    env.cleanup();
+  }
+});

@@ -1,0 +1,538 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Blora Web 设置中心与 IM 渠道图形配置样式（配合 BloraDesign3 色彩 token） */
+
+.ba-settings-shell {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  gap: 20px;
+  min-height: min(560px, 68vh);
+  max-height: min(74vh, 760px);
+}
+
+.ba-settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 14px;
+  border-right: 1px solid var(--blora-color-border, var(--border));
+}
+
+.ba-settings-nav__item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--blora-color-text, var(--foreground));
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.ba-settings-nav__item:hover {
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 70%, transparent);
+}
+
+.ba-settings-nav__item[data-active="true"] {
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, var(--blora-color-surface, var(--card)));
+  border-color: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 32%, transparent);
+  font-weight: 600;
+}
+
+.ba-settings-nav__icon {
+  font-size: 15px;
+  line-height: 1;
+}
+
+.ba-settings-count,
+.ba-settings-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--blora-color-primary, var(--primary));
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 14%, transparent);
+}
+
+.ba-settings-pill {
+  margin-left: 4px;
+}
+
+.ba-settings-nav__hint {
+  margin: 12px 4px 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ba-settings-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 6px;
+  padding-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ba-settings-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ba-settings-heading {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ba-settings-muted {
+  margin: 0;
+  font-size: 12px;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ba-settings-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--blora-color-border, var(--border));
+  padding-bottom: 8px;
+}
+
+.ba-settings-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ba-settings-subtab[data-active="true"] {
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 12%, transparent);
+  color: var(--blora-color-primary, var(--primary));
+  font-weight: 600;
+}
+
+.ba-settings-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border: 1px solid var(--blora-color-border, var(--border));
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 75%, transparent);
+}
+
+.ba-settings-notice[data-tone="success"] {
+  color: var(--blora-color-success, #278a52);
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.ba-settings-notice[data-tone="danger"] {
+  color: var(--blora-color-danger, #c33);
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.ba-settings-notice[data-tone="busy"] {
+  color: var(--blora-color-primary, var(--primary));
+}
+
+.ba-settings-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 12px;
+}
+
+.ba-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--blora-color-border, var(--border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+}
+
+.ba-settings-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ba-settings-platform {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ba-settings-platform strong {
+  font-size: 13.5px;
+}
+
+.ba-settings-plat-badge {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ba-settings-plat-badge--lg {
+  width: 42px;
+  height: 42px;
+  font-size: 16px;
+  border-radius: 12px;
+}
+
+.ba-settings-card__summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.ba-settings-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.ba-settings-danger-btn {
+  color: var(--blora-color-danger, #c33) !important;
+}
+
+.ba-settings-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.ba-settings-badge:not([data-busy="true"])::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ba-settings-badge[data-tone="ok"] { color: var(--blora-color-success, #278a52); }
+.ba-settings-badge[data-tone="danger"] { color: var(--blora-color-danger, #c33); }
+.ba-settings-badge[data-tone="busy"] { color: var(--blora-color-primary, var(--primary)); }
+
+.ba-settings-error-text {
+  font-size: 12px;
+  color: var(--blora-color-danger, #c33);
+  overflow-wrap: anywhere;
+}
+
+.ba-settings-empty,
+.ba-settings-empty-card {
+  padding: 28px 20px;
+  border: 1px dashed var(--blora-color-border, var(--border));
+  border-radius: 14px;
+  text-align: center;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-empty-card__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--blora-color-text, var(--foreground));
+  margin-bottom: 8px;
+}
+
+.ba-settings-empty-card p {
+  max-width: 480px;
+  margin: 0 auto 16px;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.ba-settings-add-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ba-settings-add-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 16px;
+  border: 1px solid var(--blora-color-border, var(--border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+}
+
+.ba-settings-add-card h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.ba-settings-add-card p {
+  margin: 0;
+  flex: 1;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-form-section {
+  gap: 10px;
+}
+
+.ba-settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+
+.ba-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ba-settings-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ba-settings-field input,
+.ba-settings-field select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ba-settings-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ba-settings-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ba-settings-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding-top: 20px;
+  font-size: 12.5px;
+}
+
+.ba-settings-check input {
+  width: auto;
+  margin: 0;
+}
+
+.ba-settings-inline-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--blora-color-primary, var(--primary)) 6%, transparent);
+}
+
+.ba-settings-advanced {
+  font-size: 12px;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+
+.ba-settings-advanced summary {
+  cursor: pointer;
+  user-select: none;
+  padding: 4px 0;
+}
+
+.ba-settings-sticky-bar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 2px 4px;
+  position: sticky;
+  bottom: 0;
+  background: linear-gradient(to top, var(--blora-color-surface, var(--card)) 65%, transparent);
+  border-radius: 10px;
+}
+
+.ba-settings-qr-layout {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+  padding: 18px;
+  border: 1px solid var(--blora-color-border, var(--border));
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--blora-color-surface, var(--card)) 65%, transparent);
+}
+
+.ba-settings-qr-box {
+  flex: none;
+  width: 248px;
+  height: 248px;
+  padding: 12px;
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ba-settings-qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ba-settings-qr-placeholder {
+  font-size: 36px;
+}
+
+.ba-settings-qr-info {
+  flex: 1;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.ba-settings-qr-link {
+  max-width: 100%;
+  max-height: 76px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  word-break: break-all;
+  background: color-mix(in srgb, var(--blora-color-border, var(--border)) 30%, transparent);
+}
+
+.ba-settings-pair-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ba-settings-pair-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--blora-color-border, var(--border));
+  font-size: 12.5px;
+}
+
+.ba-settings-pair-row:last-child {
+  border-bottom: none;
+}
+
+.ba-settings-code-bar {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(160px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.ba-settings-code-bar input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+@media (max-width: 760px) {
+  .ba-settings-shell {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .ba-settings-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: none;
+    border-bottom: 1px solid var(--blora-color-border, var(--border));
+    padding: 0 0 10px;
+  }
+  .ba-settings-nav__item {
+    width: auto;
+  }
+  .ba-settings-nav__hint {
+    display: none;
+  }
+  .ba-settings-form-grid,
+  .ba-settings-add-grid,
+  .ba-settings-pair-grid,
+  .ba-settings-code-bar {
+    grid-template-columns: 1fr;
+  }
+  .ba-settings-qr-box {
+    margin: 0 auto;
+  }
+}

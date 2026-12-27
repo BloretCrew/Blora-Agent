@@ -77,7 +77,7 @@ pub enum Hit {
     AddProviderFormat(i8),
     AddProviderAction(AddProviderAction),
     ConnectAction(ConnectAction),
-    ChannelsAction(ChannelsAction),
+    ChannelsSettingsRow(crate::channels_wizard::ChannelsRow),
     /// A scheme row inside the theme picker.
     ThemeRow(usize),
     /// Auto / light / dark section tab (`0` auto, `1` light, `2` dark).
@@ -106,26 +106,6 @@ pub enum AddProviderAction {
 pub enum ConnectAction {
     OverviewRow(usize),
     Next,
-    Back,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelsAction {
-    SelectTab(crate::channels_wizard::ChannelsTab),
-    ChannelRow(usize),
-    PlatformRow(usize),
-    FieldRow(usize),
-    PairingRow(usize),
-    StartStop,
-    Restart,
-    Refresh,
-    Add,
-    Edit,
-    Delete,
-    Save,
-    QrLogin,
-    Approve,
-    Revoke,
     Back,
 }
 

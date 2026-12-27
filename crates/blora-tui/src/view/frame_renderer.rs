@@ -90,6 +90,7 @@ pub(super) fn draw(
         // transcript/composer hits stay blocked.
         hits.settings_rows = page_hits.settings_rows;
         hits.settings_tabs = page_hits.settings_tabs;
+        hits.settings_channel_rows = page_hits.settings_channel_rows;
         hits.modal_area = page_hits.modal_area;
         hits.transcript = Rect::default();
         hits.composer = Rect::default();

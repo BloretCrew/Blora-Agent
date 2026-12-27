@@ -22,6 +22,8 @@
   const BA_SLASH_SPECS = [
     { name: 'help', aliases: ['?'], args: '[关键词]', desc: '列出斜杠命令，或按关键词筛选', group: '常用' },
     { name: 'connect', aliases: [], args: '[login|key|pair]', desc: '连接 CrewRouter（模型登录、API Key 接入与远程配对）', group: '常用' },
+    { name: 'settings', aliases: [], args: '', desc: '打开设置（含 IM 渠道图形配置）', group: '常用' },
+    { name: 'channels', aliases: ['im'], args: '', desc: '管理微信、飞书、企微、iMessage 渠道与配对（在设置中打开）', group: '常用' },
     { name: 'new', aliases: ['clear'], args: '', desc: '新开会话（/clear 同义）', group: '常用' },
     { name: 'model', aliases: ['m'], args: '[名称或 ID]', desc: '不带参数打开模型库，带参数直接切换模型', group: '常用' },
     { name: 'copy', aliases: [], args: '', desc: '复制最后一条助手回复到剪贴板', group: '常用' },
@@ -6122,6 +6124,10 @@
         if (command === 'help') return reply(this.formatSlashHelp(arg));
         if (command === 'connect') {
           await this.openConnectCenter(arg.toLowerCase());
+          return;
+        }
+        if (command === 'settings' || command === 'channels') {
+          await window.BloraSettings?.open(command === 'channels' ? 'channels' : (arg.trim().toLowerCase() || 'channels'));
           return;
         }
         if (command === 'status') {

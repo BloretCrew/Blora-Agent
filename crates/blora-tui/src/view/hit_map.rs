@@ -83,7 +83,7 @@ pub struct HitMap {
     pub add_provider_formats: Vec<(Rect, i8)>,
     pub add_provider_actions: Vec<(Rect, AddProviderAction)>,
     pub connect_actions: Vec<(Rect, ConnectAction)>,
-    pub channels_actions: Vec<(Rect, ChannelsAction)>,
+    pub settings_channel_rows: Vec<(Rect, crate::channels_wizard::ChannelsRow)>,
     pub exit_confirm_rows: Vec<(Rect, usize)>,
     /// Scheme rows of the theme picker.
     pub theme_rows: Vec<(Rect, usize)>,
@@ -282,9 +282,9 @@ impl HitMap {
                 return Some(Hit::ConnectAction(*action));
             }
         }
-        for (rect, action) in &self.channels_actions {
+        for (rect, row_hit) in &self.settings_channel_rows {
             if contains(*rect, col, row) {
-                return Some(Hit::ChannelsAction(*action));
+                return Some(Hit::ChannelsSettingsRow(*row_hit));
             }
         }
         for (rect, delta) in &self.add_provider_formats {

@@ -353,6 +353,9 @@ pub struct QrLoginStartResponse {
     pub login_id: String,
     pub qr_url: String,
     pub expires_at_ms: i64,
+    /// Inline SVG QR code rendered locally by the daemon (never sent to third-party QR services).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_svg: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,6 +364,8 @@ pub struct QrLoginStatusResponse {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_svg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

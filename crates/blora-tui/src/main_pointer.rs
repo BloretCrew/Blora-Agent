@@ -526,6 +526,19 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
     ) {
         return PointerOutcome::Consumed;
     }
+    if top_dialog == Some(crate::dialogs::DialogId::Settings)
+        && let Some(dialog) = context.settings_dialog.as_mut()
+    {
+        let outcome = crate::channels_wizard::handle_channels_pointer(
+            dialog,
+            context.hit.as_ref(),
+            None,
+            context.status,
+        );
+        if outcome == crate::channels_wizard::ChannelsInputOutcome::Consumed {
+            return PointerOutcome::Consumed;
+        }
+    }
     let was_focus = settings::focus_mode();
     let main_owner = context.right_panel.dialog_owner_is_main(top_dialog);
     let previous_settings_permission = if main_owner {

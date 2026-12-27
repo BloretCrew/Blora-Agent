@@ -785,23 +785,22 @@ impl FeishuAdapter {
                                     allow,
                                 });
                             }
-                        } else if htype == "event" || event_type == "im.message.receive_v1" {
-                            if event_type.is_empty() || event_type == "im.message.receive_v1" {
-                                let bot_id = bot_open_id_arc
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                if let Some(msg) =
-                                    parse_receive_event(&channel_id, &bot_id, &body_json)
+                        } else if (htype == "event" || event_type == "im.message.receive_v1")
+                            && (event_type.is_empty() || event_type == "im.message.receive_v1")
+                        {
+                            let bot_id = bot_open_id_arc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(msg) = parse_receive_event(&channel_id, &bot_id, &body_json)
+                            {
+                                // Note: event-level mention filtering by require_mention is done in dispatcher/authz too,
+                                // but adapter can pre-filter group non-mentions if needed. Pass mentioned_bot to dispatcher.
+                                if !(require_mention
+                                    && msg.chat_type == ChatType::Group
+                                    && !msg.mentioned_bot)
                                 {
-                                    // Note: event-level mention filtering by require_mention is done in dispatcher/authz too,
-                                    // but adapter can pre-filter group non-mentions if needed. Pass mentioned_bot to dispatcher.
-                                    if !(require_mention
-                                        && msg.chat_type == ChatType::Group
-                                        && !msg.mentioned_bot)
-                                    {
-                                        let _ = inbound.blocking_send(ChannelEvent::Message(msg));
-                                    }
+                                    let _ = inbound.blocking_send(ChannelEvent::Message(msg));
                                 }
                             }
                         }
