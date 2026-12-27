@@ -37,10 +37,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   daemon-platform:
     name: Daemon-related tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,24 +56,8 @@ jobs:
       - name: Run daemon and client package tests
         shell: bash
         run: |
-          set +e
-          cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui -p blora-desktop --no-default-features --no-fail-fast 2>&1 | tee test.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            summary=$(tr -d '\r' < test.log | awk '
-              /Running / { line=$0; sub(/^[ \t]+/, "", line); target=line }
-              /test result: FAILED/ { line=$0; sub(/^[ \t]+/, "", line); print target " => " line }
-            ' | head -15 | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
-            if [ -n "$summary" ]; then printf '::error::%s\n' "$summary"; fi
-            reasons=$(tr -d '\r' < test.log | awk '
-              /^---- .* stdout ----$/ { name=$2 }
-              /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
-              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra " (" name ")"; cnt[k]++; n=0 } }
-              END { for (k in cnt) printf "%04d\t%s\n", cnt[k], k }
-            ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
-            if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
-          fi
-          exit "$status"
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/ci_test_guard.py --log test.log --stall 150 --max-total 1200 --retry-serial-stall 90 --retry-serial-max 900 -- cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui -p blora-desktop --no-default-features --no-fail-fast
       - name: Verify cancellable foreground shell by platform
         run: cargo test --locked -p blora-exec cancellation --lib
       - name: Verify Windows foreground and background Job Object cleanup
@@ -87,24 +76,8 @@ jobs:
         if: runner.os == 'macOS' || runner.os == 'Linux'
         shell: bash
         run: |
-          set +e
-          cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored 2>&1 | tee test.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            summary=$(tr -d '\r' < test.log | awk '
-              /Running / { line=$0; sub(/^[ \t]+/, "", line); target=line }
-              /test result: FAILED/ { line=$0; sub(/^[ \t]+/, "", line); print target " => " line }
-            ' | head -15 | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
-            if [ -n "$summary" ]; then printf '::error::%s\n' "$summary"; fi
-            reasons=$(tr -d '\r' < test.log | awk '
-              /^---- .* stdout ----$/ { name=$2 }
-              /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
-              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra " (" name ")"; cnt[k]++; n=0 } }
-              END { for (k in cnt) printf "%04d\t%s\n", cnt[k], k }
-            ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
-            if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
-          fi
-          exit "$status"
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/ci_test_guard.py --log test.log --serial-only --stall 90 --max-total 420 -- cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored
       - name: Smoke-test Unix background daemon CLI lifecycle
         if: runner.os == 'macOS' || runner.os == 'Linux'
         shell: bash
