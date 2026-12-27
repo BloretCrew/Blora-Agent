@@ -553,7 +553,13 @@ impl RpcContext {
             .runtime
             .list_workspaces()
             .map_err(|e| ("internal_error", e.to_string()))?;
-        let default_path = self.app.workspace.display().to_string();
+        let default_path = self
+            .app
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| self.app.workspace.clone())
+            .display()
+            .to_string();
         if !records.iter().any(|record| record.path == default_path) {
             let now = chrono::Utc::now();
             records.push(blora_storage::WorkspaceRecord {

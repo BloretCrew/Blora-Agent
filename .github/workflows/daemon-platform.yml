@@ -63,8 +63,8 @@ jobs:
             reasons=$(tr -d '\r' < test.log | awk '
               /^---- .* stdout ----$/ { name=$2 }
               /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
-              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra; cnt[k]++; ex[k]=name; n=0 } }
-              END { for (k in cnt) printf "%04d\t%s (%s)\n", cnt[k], k, ex[k] }
+              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra " (" name ")"; cnt[k]++; n=0 } }
+              END { for (k in cnt) printf "%04d\t%s\n", cnt[k], k }
             ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
             if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
           fi
@@ -99,8 +99,8 @@ jobs:
             reasons=$(tr -d '\r' < test.log | awk '
               /^---- .* stdout ----$/ { name=$2 }
               /^thread .* panicked at/ { loc=$0; sub(/^.*panicked at /, "", loc); n=1; delete lines; next }
-              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra; cnt[k]++; ex[k]=name; n=0 } }
-              END { for (k in cnt) printf "%04d\t%s (%s)\n", cnt[k], k, ex[k] }
+              n>0 { lines[n]=$0; n++; if (n>4) { m=lines[1]; sub(/^[ \t]+/, "", m); l=lines[2]; sub(/^[ \t]+/, "", l); r=lines[3]; sub(/^[ \t]+/, "", r); extra=(l ~ /^left:/) ? (" [" l "; " r "]") : ""; k=loc ": " m extra " (" name ")"; cnt[k]++; n=0 } }
+              END { for (k in cnt) printf "%04d\t%s\n", cnt[k], k }
             ' | sort -r | head -10 | cut -f2- | sed 's/%/%25/g' | awk 'BEGIN{s=""} {s = s (s=="" ? "" : "%0A") $0} END{print s}')
             if [ -n "$reasons" ]; then printf '::error::%s\n' "$reasons"; fi
           fi

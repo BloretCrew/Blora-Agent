@@ -107,7 +107,12 @@ where
     let deadline = Instant::now() + request.timeout;
     listener.set_nonblocking(true).map_err(BloraError::exec)?;
     let stream = match accept_connection(&listener, &mut child, deadline) {
-        Ok(stream) => stream,
+        Ok(stream) => {
+            // Accepted sockets can inherit non-blocking mode (notably on Windows),
+            // which breaks the read/write timeout based framing below.
+            stream.set_nonblocking(false).map_err(BloraError::exec)?;
+            stream
+        }
         Err(err) => {
             let _ = child.kill();
             let _ = fs::remove_file(&script);

@@ -329,8 +329,40 @@ mod tests {
         use tower::ServiceExt;
 
         let directory = tempfile::tempdir().unwrap();
+        struct HoldProvider(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl blora_model::Provider for HoldProvider {
+            fn name(&self) -> &str {
+                "hold-provider"
+            }
+            fn complete(
+                &self,
+                _request: &blora_model::CompletionRequest,
+                cancel: &blora_types::CancelToken,
+                _on_event: &mut dyn FnMut(blora_model::StreamEvent) -> blora_types::Result<()>,
+            ) -> blora_types::Result<blora_model::Completion> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !self.0.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    if cancel.is_cancelled() {
+                        return Err(blora_types::BloraError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(blora_model::Completion {
+                    text: "held reply".to_owned(),
+                    finish_reason: "stop".to_owned(),
+                    ..blora_model::Completion::default()
+                })
+            }
+        }
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut config = blora_runtime::RuntimeConfig::legacy();
+        config.provider = blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+            HoldProvider(release.clone()),
+        ));
         let store = blora_storage::SqliteStore::open_in_memory().unwrap();
-        let runtime = std::sync::Arc::new(test_runtime(store));
+        let runtime = std::sync::Arc::new(blora_runtime::Runtime::with_config(store, config));
         let workspace = directory.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let make_session = || {
@@ -578,6 +610,7 @@ mod tests {
         .unwrap();
         assert_eq!(all_messages["messages"].as_array().unwrap().len(), 1);
         assert_eq!(all_messages["messages"][0]["id"], first["message"]["id"]);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[tokio::test]

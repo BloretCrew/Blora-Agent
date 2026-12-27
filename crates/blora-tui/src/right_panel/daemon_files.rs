@@ -6,6 +6,10 @@
 use super::*;
 
 impl RightPanel {
+    pub(crate) fn set_editor_message(&mut self, message: String) {
+        self.files.message = message;
+    }
+
     pub(crate) fn open_daemon_document(&mut self, path: PathBuf, contents: String) -> bool {
         if self.files.activate_path(&path) {
             self.active = Tab::Files;
@@ -17,6 +21,7 @@ impl RightPanel {
             self.files.preview_path = Some(path.clone());
             self.files.preview = None;
             self.files.editor = Some(editor::Editor::from_daemon(&path, contents));
+            self.files.message.clear();
             self.files.scroll = 0;
             self.files.horizontal = 0;
             self.files.register_active_document(path);

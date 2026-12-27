@@ -1287,9 +1287,9 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             std::fs::read_to_string(&edit_file).unwrap(),
             "outside change"
         );
-        for _ in 0..6 {
-            send_to_pty(&mut writer, b"\x7f");
-        }
+        send_to_pty(&mut writer, b"\x01");
+        send_to_pty(&mut writer, b"base-saved");
+        std::thread::sleep(Duration::from_millis(100));
         send_to_pty(&mut writer, b"\x1b");
         std::thread::sleep(Duration::from_millis(150));
         let nested = workspace.join("nested");
@@ -1317,7 +1317,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         send_to_pty(&mut writer, b"\x1b");
         wait_for("^S保存", &mut parser);
         send_to_pty(&mut writer, b"\x1b[17~");
-        wait_for("文件 /nested", &mut parser);
+        wait_for("‹ /nested", &mut parser);
         send_to_pty(&mut writer, b"\x7f");
         wait_for("nested/", &mut parser);
         send_to_pty(&mut writer, b"\x1b");
@@ -1339,7 +1339,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         send_to_pty(&mut writer, b"mselected daemon file\r\r");
         wait_for("确认操作？y 确认", &mut parser);
         send_to_pty(&mut writer, b"n");
-        wait_for("未执行 Git 操作", &mut parser);
+        wait_for("已取消", &mut parser);
         assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "pty git base");
         send_to_pty(&mut writer, b"\x1b[D");
         send_to_pty(&mut writer, b"\x1b[D");
@@ -1375,7 +1375,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             );
             std::thread::sleep(Duration::from_millis(50));
         };
-        wait_for(&new_id, &mut parser);
+        wait_for("▸ 未命名会话", &mut parser);
         send_to_pty(&mut writer, b"/quit\r");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

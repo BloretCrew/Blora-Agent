@@ -61,3 +61,8 @@ data/
 
 # Tauri 打包前暂存的 daemon 侧车二进制
 /crates/blora-desktop/bin/
+
+/materials/
+/target/
+/.blora/
+.blora/

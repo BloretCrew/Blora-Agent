@@ -2789,6 +2789,9 @@ impl Ui {
                 }
                 Ok(Reply::Status(message)) => {
                     changed = true;
+                    if right.editor_focused() {
+                        right.set_editor_message(message.clone());
+                    }
                     *status = message;
                     self.switching = false;
                 }
@@ -3029,6 +3032,7 @@ impl Ui {
                     changed = true;
                     if self.active.as_ref() == Some(&id) {
                         right.save_daemon_document(std::path::Path::new(&path), contents);
+                        right.set_editor_message(format!("已保存 {path}"));
                         self.revisions.insert(path.clone(), revision);
                         *status = format!("已保存 {path}");
                     }

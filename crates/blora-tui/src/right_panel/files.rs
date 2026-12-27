@@ -1121,7 +1121,11 @@ mod editor_tests {
     #[test]
     fn tree_expansion_preserves_document_and_cancels_stale_children() {
         let (root, mut files) = opened(b"hello");
-        let path = root.path().join("example.rs").canonicalize().unwrap();
+        let root_path = std::fs::canonicalize(root.path()).unwrap();
+        let path = root_path.join("example.rs");
+        files.root = root_path.clone();
+        files.directory = root_path.clone();
+        files.preview_path = Some(path.clone());
         files.register_active_document(path.clone());
         files.editor.as_mut().unwrap().insert("draft");
         files.scroll = 5;
@@ -1138,7 +1142,7 @@ mod editor_tests {
         let wait = |files: &mut Files| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while files.pending_tree.is_some() {
-                files.sync(root.path());
+                files.sync(&root_path);
                 assert!(
                     std::time::Instant::now() < deadline,
                     "tree reader timed out"
@@ -1171,7 +1175,7 @@ mod editor_tests {
         wait(&mut files);
         files.open_in_explorer(1);
         files.open_in_explorer(0);
-        files.sync(root.path());
+        files.sync(&root_path);
         assert_eq!(files.entries.len(), 1);
         assert!(files.pending_tree.is_none());
         assert_eq!(
