@@ -1,0 +1,559 @@
+'use strict';
+
+// 网关实现：streamOpenAIAsResponses, streamAnthropicAsResponses, proxyOpenAIForResponses, proxyAnthropicForResponses
+
+const Logger = require('../../logger');
+const { normalizeUsageTokens, mergeAnthropicUsageSnapshot, mergeOpenAIUsageSnapshot } = require('../../utils/token-normalize');
+const { scrubResponsesApiResult } = require('../../utils/inject-prompt-scrub');
+const { finalizeJsonSignature, finalizeStreamSignature } = require('../../utils/api-signature');
+const proxyPool = require('../../proxy-pool');
+const pluginHooks = require('../../plugins/hooks');
+const wireShapes = require('../../protocol/wire-shapes');
+const { getRequestMetrics, markActiveToken, forwardUpstreamHeaders } = require('../../utils/request-metrics');
+const { mediaPlaceholder } = require('../../protocol/helpers');
+const { cleanBaseUrl, upstreamUrl } = require('../../utils/url-validator');
+
+const { applyRouteParameters, routeServiceTier } = require('./route-parameters');
+const { buildUpstreamHeaders } = require('./auth');
+const { affinityKeyForRequest } = require('./cache-control');
+const { safeParseJson } = require('./errors');
+const { convertOpenAIContentToAnthropic, normalizeMessageRole } = require('./formats-messages');
+const { convertChatCompletionToResponse, convertAnthropicToResponses } = require('./formats-responses');
+const { discardEndpointErrorForFallback } = require('./key-fallback');
+const { createResponsesBridgeStream } = require('./responses-bridge-stream');
+const { UPSTREAM_TIMEOUT, fetchWithProxyRetry, forwardUpstreamRetryAfter, readUpstreamErrorBody, respondProxyError } = require('./upstream');
+
+// 流式代理 OpenAI 上游，输出 Responses API SSE 事件
+async function streamOpenAIAsResponses(reader, decoder, res, req, respId, model, body, { beforeSuccess, ...signatureMeta } = {}) {
+  let totalContent = '';
+  let lastUsage = null;
+  const startTime = Date.now();
+  let textStarted = false;
+  let textDone = false;
+  let textOutputIndex = 0;
+  let hasToolCalls = false;
+  let nextOutputIndex = 0;
+  let sawReasoning = false;
+  let reasoningDone = false;
+  let reasoningIndex = null;
+  let reasoningText = '';
+  let rawFinish = null;
+  const toolCalls = {};
+  const outputItems = [];
+
+  const { baseResponse, emit, read, dispose } = createResponsesBridgeStream(reader, decoder, res, req, respId, model, body, 'OpenAI');
+  const closeReasoning = async () => {
+    if (!sawReasoning || reasoningDone) return;
+    reasoningDone = true;
+    for (const event of wireShapes.reasoningDoneEvents(`rs_${respId}`, reasoningIndex, reasoningText)) await emit(event);
+    outputItems.push({ index: reasoningIndex, item: wireShapes.reasoningItem(`rs_${respId}`, reasoningText) });
+  };
+
+  const closeText = async () => {
+    if (!textStarted || textDone) return;
+    textDone = true;
+    const item = { id: `msg_${respId}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: totalContent, annotations: [] }] };
+    outputItems.push({ index: textOutputIndex, item });
+    await emit({ type: 'response.output_text.done', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, text: totalContent });
+    await emit({ type: 'response.content_part.done', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: totalContent, annotations: [] } });
+    await emit({ type: 'response.output_item.done', output_index: textOutputIndex, item });
+  };
+
+  const handleParsed = async (parsed) => {
+    if (parsed.error || parsed.type === 'error') {
+      const failure = new Error('Upstream stream reported an error');
+      failure.code = 'upstream_stream_error';
+      throw failure;
+    }
+    const choice = parsed.choices?.[0];
+    if (choice?.finish_reason) rawFinish = choice.finish_reason;
+    if (parsed.usage) mergeOpenAIUsageSnapshot(lastUsage ||= {}, parsed.usage);
+    const delta = choice?.delta;
+    if (!delta) return;
+    // OpenAI 兼容上游有时把 content 返回为多模态数组；目标 Responses 只能表达文本，
+    // 图片降级为占位符，避免把数组直接拼进 output_text。
+    const deltaContent = Array.isArray(delta.content)
+      ? delta.content.map(part => {
+        if (typeof part === 'string') return part;
+        if (part?.type === 'text') return part.text || '';
+        if (part?.type === 'image_url' || part?.type === 'image' || part?.type === 'media') {
+          return mediaPlaceholder(part.type === 'image_url' ? { type: 'image', source: part.image_url } : part);
+        }
+        return '';
+      }).join('')
+      : delta.content;
+    if (deltaContent || delta.reasoning_content || (Array.isArray(delta.tool_calls) && delta.tool_calls.length)) {
+      markActiveToken(req, deltaContent ? 'content' : (delta.reasoning_content ? 'reasoning' : 'tool'));
+    }
+
+    if (delta.reasoning_content) {
+      if (!sawReasoning) {
+        sawReasoning = true;
+        reasoningIndex = nextOutputIndex++;
+        await emit(wireShapes.reasoningAddedEvent(`rs_${respId}`, reasoningIndex));
+      }
+      if (!reasoningDone) {
+        reasoningText += delta.reasoning_content;
+        await emit(wireShapes.reasoningDeltaEvent(`rs_${respId}`, reasoningIndex, delta.reasoning_content));
+      }
+    }
+
+    if (deltaContent && !textDone) {
+      if (!textStarted) {
+        await closeReasoning();
+        textStarted = true;
+        textOutputIndex = sawReasoning ? nextOutputIndex++ : 0;
+        if (!sawReasoning) nextOutputIndex = Math.max(nextOutputIndex, textOutputIndex + 1);
+        await emit({ type: 'response.output_item.added', output_index: textOutputIndex, item: { id: `msg_${respId}`, type: 'message', status: 'in_progress', role: 'assistant', content: [] } });
+        await emit({ type: 'response.content_part.added', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+      }
+      totalContent += deltaContent;
+      let deltaText = deltaContent;
+      if (pluginHooks.hasSubscribers('gateway:responseChunk')) {
+        const out = await pluginHooks.maybeRewriteChunk(deltaText, { model, requestType: 'Responses/OpenAI', affinityKey: affinityKeyForRequest(req, req.body) });
+        if (out === null) return;
+        if (typeof out === 'string') {
+          totalContent = totalContent.slice(0, totalContent.length - deltaText.length) + out;
+          deltaText = out;
+        }
+      }
+      await emit({ type: 'response.output_text.delta', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, delta: deltaText });
+    }
+
+    if (delta.tool_calls) {
+      hasToolCalls = true;
+      await closeReasoning();
+      for (const tc of delta.tool_calls) {
+        const idx = tc.index ?? 0;
+        if (!toolCalls[idx]) toolCalls[idx] = { id: '', name: '', arguments: '' };
+        if (tc.id) toolCalls[idx].id = tc.id;
+        if (tc.function?.name) toolCalls[idx].name = wireShapes.mergeToolName(toolCalls[idx].name, tc.function.name);
+        if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
+      }
+    }
+  };
+
+  try {
+    const chunkCount = await read(handleParsed);
+
+    await closeReasoning();
+    const recordedContent = totalContent;
+    const normalized = normalizeUsageTokens(lastUsage, 'openai');
+    try {
+      await finalizeStreamSignature(req, {
+        model,
+        normalized,
+        ...signatureMeta
+      }, {
+        format: 'responses',
+        requestBody: body,
+        hasTextContent: totalContent.length > 0,
+        hasToolCalls,
+        finishReason: rawFinish,
+        emitText: async text => {
+          totalContent += text;
+          await emit({ type: 'response.output_text.delta', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, delta: text });
+        }
+      });
+    } catch (e) {
+      Logger.warn(`[Responses/OpenAI] 签名生成失败: ${e.message}`);
+    }
+    await closeText();
+
+    const toolCatalog = wireShapes.createResponsesToolCatalog(wireShapes.collectResponsesTools(body));
+    const toolCallIndices = Object.keys(toolCalls).map(Number).sort((a, b) => a - b);
+    const pendingTools = [];
+    for (const idx of toolCallIndices) {
+      const tc = toolCalls[idx];
+      if (!tc.name) continue;
+      pendingTools.push({ tc, idx });
+    }
+    const terminal = wireShapes.responsesTerminal(rawFinish, pendingTools.length > 0);
+    const truncated = terminal.status === 'incomplete';
+    for (const { tc, idx } of pendingTools) {
+      const outputIdx = nextOutputIndex++;
+      const built = wireShapes.responsesToolWire({
+        name: tc.name,
+        arguments: tc.arguments,
+        callId: tc.id,
+        respId,
+        index: idx,
+        truncated,
+        catalog: toolCatalog,
+        outputIndex: outputIdx
+      });
+      for (const event of built.events) await emit(event);
+      outputItems.push({ index: outputIdx, item: built.item });
+    }
+    const emittedTools = pendingTools.length;
+
+    const finalOutput = outputItems.sort((a, b) => a.index - b.index).map(entry => entry.item);
+    const completedResponse = {
+      ...baseResponse,
+      status: terminal.status,
+      incomplete_details: terminal.incomplete_details,
+      output: finalOutput,
+      usage: wireShapes.responsesUsage(lastUsage, normalized),
+      output_text: totalContent
+    };
+    const result = { ...normalized, content: recordedContent };
+    await beforeSuccess?.(result);
+    await emit({ type: terminal.event, response: completedResponse });
+
+    const latency = Date.now() - startTime;
+    Logger.info(`[Responses/OpenAI] 流式完成: model=${model}, latency=${latency}ms, content=${totalContent.length}, chunks=${chunkCount}, tools=${emittedTools}`);
+    return result;
+  } finally {
+    dispose();
+  }
+}
+
+// 流式代理 Anthropic 上游，输出 Responses API SSE 事件
+async function streamAnthropicAsResponses(reader, decoder, res, req, respId, model, body, { beforeSuccess, ...signatureMeta } = {}) {
+  let totalContent = '';
+  const anthropicUsage = {};
+  let currentBlockType = null;
+  const toolUseBlocks = [];
+  let currentToolIndex = -1;
+  const startTime = Date.now();
+  let textStarted = false;
+  let textDone = false;
+  let textOutputIndex = null;
+  let nextOutputIndex = 0;
+  let reasoningIndex = null;
+  let reasoningText = '';
+  let reasoningOpen = false;
+  let stopReason = null;
+  const outputItems = [];
+
+  const { baseResponse, emit, read, dispose } = createResponsesBridgeStream(reader, decoder, res, req, respId, model, body, 'Anthropic');
+  const closeText = async () => {
+    if (!textStarted || textDone) return;
+    textDone = true;
+    const item = { id: `msg_${respId}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: totalContent, annotations: [] }] };
+    outputItems.push({ index: textOutputIndex, item });
+    await emit({ type: 'response.output_text.done', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, text: totalContent });
+    await emit({ type: 'response.content_part.done', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: totalContent, annotations: [] } });
+    await emit({ type: 'response.output_item.done', output_index: textOutputIndex, item });
+  };
+
+  const handleParsed = async (parsed) => {
+    // 思考签名与 redacted_thinking 在 Responses 形状里没有对应表示，丢弃即可；
+    // thinking 明文仍会作为 reasoning summary 下发，不能因为签名中断整个流。
+    if (parsed.error || parsed.type === 'error') {
+      const failure = new Error('Upstream stream reported an error');
+      failure.code = 'upstream_stream_error';
+      throw failure;
+    }
+
+    if (parsed.type === 'content_block_start') {
+      currentBlockType = parsed.content_block?.type || null;
+      if (currentBlockType === 'tool_use') {
+        currentToolIndex = toolUseBlocks.length;
+        toolUseBlocks.push({ id: parsed.content_block.id, name: parsed.content_block.name, arguments: '' });
+        markActiveToken(req, 'tool');
+      } else if (currentBlockType === 'image') {
+        // Responses 的 assistant 输出没有标准图片内容，降级为文本占位符。
+        if (!textStarted) {
+          textStarted = true;
+          textOutputIndex = nextOutputIndex++;
+          await emit({ type: 'response.output_item.added', output_index: textOutputIndex, item: { id: `msg_${respId}`, type: 'message', status: 'in_progress', role: 'assistant', content: [] } });
+          await emit({ type: 'response.content_part.added', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+        }
+        const placeholder = mediaPlaceholder({ type: 'image', source: parsed.content_block?.source });
+        totalContent += placeholder;
+        await emit({ type: 'response.output_text.delta', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, delta: placeholder });
+      }
+    } else if (parsed.type === 'content_block_delta') {
+      if (currentBlockType === 'text' && parsed.delta?.text) {
+        markActiveToken(req, 'content');
+        if (!textStarted) {
+          textStarted = true;
+          textOutputIndex = nextOutputIndex++;
+          await emit({ type: 'response.output_item.added', output_index: textOutputIndex, item: { id: `msg_${respId}`, type: 'message', status: 'in_progress', role: 'assistant', content: [] } });
+          await emit({ type: 'response.content_part.added', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+        }
+        totalContent += parsed.delta.text;
+        let deltaTextA = parsed.delta.text;
+        if (pluginHooks.hasSubscribers('gateway:responseChunk')) {
+          const out = await pluginHooks.maybeRewriteChunk(deltaTextA, { model, requestType: 'Responses/Anthropic', affinityKey: affinityKeyForRequest(req, req.body) });
+          if (out === null) return;
+          if (typeof out === 'string') {
+            totalContent = totalContent.slice(0, totalContent.length - deltaTextA.length) + out;
+            deltaTextA = out;
+          }
+        }
+        await emit({ type: 'response.output_text.delta', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, delta: deltaTextA });
+      } else if (currentBlockType === 'thinking' && parsed.delta?.thinking) {
+        markActiveToken(req, 'reasoning');
+        if (reasoningIndex === null) {
+          reasoningIndex = nextOutputIndex++;
+          reasoningOpen = true;
+          await emit(wireShapes.reasoningAddedEvent(`rs_${respId}`, reasoningIndex));
+        }
+        reasoningText += parsed.delta.thinking;
+        await emit(wireShapes.reasoningDeltaEvent(`rs_${respId}`, reasoningIndex, parsed.delta.thinking));
+      } else if (currentBlockType === 'tool_use' && parsed.delta?.type === 'input_json_delta') {
+        if (currentToolIndex >= 0 && toolUseBlocks[currentToolIndex]) {
+          toolUseBlocks[currentToolIndex].arguments += parsed.delta.partial_json || '';
+        }
+        if (parsed.delta.partial_json) markActiveToken(req, 'tool');
+      }
+    } else if (parsed.type === 'content_block_stop') {
+      if (currentBlockType === 'thinking' && reasoningOpen) {
+        reasoningOpen = false;
+        for (const event of wireShapes.reasoningDoneEvents(`rs_${respId}`, reasoningIndex, reasoningText)) await emit(event);
+        outputItems.push({ index: reasoningIndex, item: wireShapes.reasoningItem(`rs_${respId}`, reasoningText) });
+      }
+      currentBlockType = null;
+    } else if (parsed.type === 'message_start') {
+      mergeAnthropicUsageSnapshot(anthropicUsage, parsed.message?.usage);
+    } else if (parsed.type === 'message_delta') {
+      mergeAnthropicUsageSnapshot(anthropicUsage, parsed.usage);
+      if (parsed.delta?.stop_reason) stopReason = parsed.delta.stop_reason;
+    }
+  };
+
+  try {
+    const chunkCount = await read(handleParsed);
+
+    if (reasoningOpen) {
+      reasoningOpen = false;
+      for (const event of wireShapes.reasoningDoneEvents(`rs_${respId}`, reasoningIndex, reasoningText)) await emit(event);
+      outputItems.push({ index: reasoningIndex, item: wireShapes.reasoningItem(`rs_${respId}`, reasoningText) });
+    }
+    const recordedContent = totalContent;
+    const normalized = normalizeUsageTokens(anthropicUsage, 'anthropic');
+    try {
+      await finalizeStreamSignature(req, {
+        model,
+        normalized,
+        ...signatureMeta
+      }, {
+        format: 'responses',
+        requestBody: body,
+        hasTextContent: totalContent.length > 0,
+        hasToolCalls: toolUseBlocks.length > 0,
+        finishReason: stopReason,
+        emitText: async text => {
+          totalContent += text;
+          await emit({ type: 'response.output_text.delta', item_id: `msg_${respId}`, output_index: textOutputIndex, content_index: 0, delta: text });
+        }
+      });
+    } catch (e) {
+      Logger.warn(`[Responses/Anthropic] 签名生成失败: ${e.message}`);
+    }
+    await closeText();
+
+    const toolCatalog = wireShapes.createResponsesToolCatalog(wireShapes.collectResponsesTools(body));
+    const pendingTools = toolUseBlocks.filter(tool => tool.name);
+    const terminal = wireShapes.responsesTerminal(stopReason, pendingTools.length > 0);
+    const truncated = terminal.status === 'incomplete';
+    for (let index = 0; index < pendingTools.length; index++) {
+      const tool = pendingTools[index];
+      const outputIdx = nextOutputIndex++;
+      const built = wireShapes.responsesToolWire({
+        name: tool.name,
+        arguments: tool.arguments,
+        callId: tool.id,
+        respId,
+        index,
+        truncated,
+        catalog: toolCatalog,
+        outputIndex: outputIdx
+      });
+      for (const event of built.events) await emit(event);
+      outputItems.push({ index: outputIdx, item: built.item });
+    }
+    const emittedTools = pendingTools.length;
+
+    const finalOutput = outputItems.sort((a, b) => a.index - b.index).map(entry => entry.item);
+    const completedResponse = {
+      ...baseResponse,
+      status: terminal.status,
+      incomplete_details: terminal.incomplete_details,
+      output: finalOutput,
+      usage: wireShapes.responsesUsage(anthropicUsage, normalized),
+      output_text: totalContent
+    };
+    const result = { ...normalized, content: recordedContent };
+    await beforeSuccess?.(result);
+    await emit({ type: terminal.event, response: completedResponse });
+
+    const latency = Date.now() - startTime;
+    Logger.info(`[Responses/Anthropic] 流式完成: model=${model}, latency=${latency}ms, content=${totalContent.length}, chunks=${chunkCount}, tools=${emittedTools}`);
+    return result;
+  } finally {
+    dispose();
+  }
+}
+
+async function proxyOpenAIForResponses(provider, model, chatBody, res, req, respId, body, options = {}) {
+  const baseUrl = cleanBaseUrl(provider.base_url);
+  const url = upstreamUrl(baseUrl, '/chat/completions');
+  const headers = buildUpstreamHeaders(provider, req, {
+    'Content-Type': 'application/json'
+  });
+  if (provider.api_key) headers['Authorization'] = `Bearer ${provider.api_key}`;
+
+  const startTime = Date.now();
+  if (model === 'gpt-6-luna' && chatBody.tools?.length) {
+    chatBody = { ...chatBody, reasoning_effort: 'none' };
+  }
+  return proxyJsonForResponses({
+    provider, model, res, req, startTime, format: 'openai', options,
+    upstreamRequest: { url, headers, body: chatBody, timeoutMs: UPSTREAM_TIMEOUT },
+    convert: data => convertChatCompletionToResponse(data, respId, body),
+  });
+}
+
+// 非流式代理 Anthropic 上游，返回 Responses API 格式
+async function proxyAnthropicForResponses(provider, model, chatBody, res, req, respId, body, options = {}) {
+  const baseUrl = cleanBaseUrl(provider.base_url);
+  const url = upstreamUrl(baseUrl, '/messages');
+  const headers = buildUpstreamHeaders(provider, req, {
+    'Content-Type': 'application/json',
+    'anthropic-version': '2023-06-01'
+  });
+  if (provider.api_key) headers['x-api-key'] = provider.api_key;
+
+  // 复用与 proxyAnthropic 一致的 OpenAI→Anthropic 消息转换（含 tool / image）
+  const systemParts = [];
+  const convertedMessages = [];
+  for (const m of (chatBody.messages || [])) {
+    const role = normalizeMessageRole(m.role);
+    if (role === 'system') {
+      if (typeof m.content === 'string') systemParts.push({ type: 'text', text: m.content });
+      else if (Array.isArray(m.content)) {
+        systemParts.push(...m.content.filter(b => b.type === 'text').map(b => ({ ...b })));
+      }
+      continue;
+    }
+    if (role === 'tool') {
+      convertedMessages.push({
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: m.tool_call_id,
+          content: typeof m.content === 'string' ? m.content : String(m.content || '')
+        }]
+      });
+    } else if (role === 'assistant' && m.tool_calls) {
+      const content = [];
+      if (m.content) {
+        const blocks = convertOpenAIContentToAnthropic(m.content);
+        if (typeof blocks === 'string' && blocks) content.push({ type: 'text', text: blocks });
+        else if (Array.isArray(blocks)) content.push(...blocks);
+      }
+      for (const tc of m.tool_calls) {
+        content.push({
+          type: 'tool_use',
+          id: tc.id,
+          name: tc.function?.name || '',
+          input: typeof tc.function?.arguments === 'string'
+            ? safeParseJson(tc.function.arguments, {})
+            : (tc.function?.arguments || {})
+        });
+      }
+      convertedMessages.push({ role: 'assistant', content });
+    } else {
+      convertedMessages.push({ role, content: convertOpenAIContentToAnthropic(m.content) });
+    }
+  }
+  const upstreamBody = {
+    model,
+    max_tokens: chatBody.max_tokens || chatBody.max_completion_tokens || 4096,
+    messages: convertedMessages,
+    stream: false
+  };
+  if (systemParts.length > 0) upstreamBody.system = systemParts.length === 1 && systemParts[0].cache_control === undefined ? systemParts[0].text : systemParts;
+  if (chatBody.temperature !== undefined) upstreamBody.temperature = chatBody.temperature;
+  if (chatBody.top_p !== undefined) upstreamBody.top_p = chatBody.top_p;
+  if (chatBody.stop) upstreamBody.stop_sequences = Array.isArray(chatBody.stop) ? chatBody.stop : [chatBody.stop];
+  if (chatBody.speed) upstreamBody.speed = chatBody.speed;
+  if (chatBody.tools) {
+    upstreamBody.tools = chatBody.tools.map(t => ({
+      name: t.function?.name || t.name,
+      description: t.function?.description || t.description,
+      input_schema: t.function?.parameters || t.input_schema || { type: 'object', properties: {} },
+      ...((t.cache_control ?? t.function?.cache_control) !== undefined ? { cache_control: t.cache_control ?? t.function?.cache_control } : {})
+    }));
+  }
+
+  return proxyJsonForResponses({
+    provider, model, res, req, startTime: Date.now(), format: 'anthropic', options,
+    serviceTier: chatBody.service_tier || (chatBody.speed === 'fast' ? 'fast' : null),
+    upstreamRequest: { url, headers, body: upstreamBody, timeoutMs: UPSTREAM_TIMEOUT },
+    convert: (data, normalized) => convertAnthropicToResponses(data, respId, body, model, normalized),
+  });
+}
+
+async function proxyJsonForResponses({ provider, model, res, req, startTime, format, options, serviceTier, upstreamRequest, convert }) {
+  const isAnthropic = format === 'anthropic';
+  const requestType = isAnthropic ? 'Responses/Anthropic' : 'Responses/OpenAI';
+  upstreamRequest.body = applyRouteParameters(upstreamRequest.body, upstreamRequest.headers, options.routeParameters, format, model);
+  if (options.routeParameters?.settings.fast) serviceTier = routeServiceTier(upstreamRequest.body, format);
+  const attempt = getRequestMetrics(req).beginAttempt({ stream: false, model, providerId: provider.id, format, serviceTier });
+  const affinityKey = affinityKeyForRequest(req, req.body);
+  const proxyRoute = await proxyPool.getProxyRoute(provider, affinityKey);
+  Logger.info(`[${requestType}] 非流式请求: provider=${provider.id}(${provider.name}), model=${model}, proxy=${proxyRoute.proxyInfo?.proxyUrl || 'none'}`);
+
+  const { response, currentProxyInfo } = await fetchWithProxyRetry(
+    upstreamRequest, provider, proxyRoute, requestType,
+    { requestContext: req._upstreamAttemptContext, model, requestType, affinityKey }
+  );
+  const latency = Date.now() - startTime;
+
+  if (!response.ok) {
+    if (options.hasMoreEndpoints) {
+      const fallback = await discardEndpointErrorForFallback(response, req, res, true);
+      if (fallback) return fallback;
+    }
+    forwardUpstreamRetryAfter(res, response.status, response);
+    const data = await readUpstreamErrorBody(response);
+    Logger.error(`[${requestType}] 上游错误: provider=${provider.id}, status=${response.status}, latency=${latency}ms`);
+    const errorBody = isAnthropic ? {
+      error: {
+        message: data.error?.message || (typeof data === 'string' ? data : JSON.stringify(data).slice(0, 500)),
+        type: 'server_error',
+        code: 'upstream_error'
+      }
+    } : data;
+    return respondProxyError(res, response.status, errorBody, { suppressErrorResponse: !!options.suppressErrorResponse });
+  }
+
+  const data = await response.json();
+  if (currentProxyInfo?.proxyId) proxyPool.markProxySuccess(provider.id, currentProxyInfo.proxyId, latency);
+  const normalized = normalizeUsageTokens(data.usage, format);
+  const result = convert(data, normalized);
+  if (req.apiUser?.injectPrompt) {
+    scrubResponsesApiResult(result, req.apiUser.injectPrompt);
+  }
+  const recordedContent = result.output_text || '';
+  if (!isAnthropic && data.service_tier) attempt.setServiceTier(data.service_tier);
+  forwardUpstreamHeaders(res, response.headers);
+  try {
+    await finalizeJsonSignature(req, res, 'responses', result, {
+      model, normalized, providerName: provider.name, provider
+    });
+  } catch (e) {
+    Logger.warn(`[${requestType}] 签名生成失败: ${e.message}`);
+  }
+  const metrics = attempt.finish({
+    promptTokens: normalized.promptTokens,
+    completionTokens: normalized.completionTokens,
+    completed: true
+  });
+  const usage = { ...normalized, content: recordedContent, metrics };
+  if (options.beforeSuccess) await options.beforeSuccess(usage);
+  res.json(result);
+  Logger.info(`[${requestType}] 非流式完成: provider=${provider.id}, model=${model}, latency=${latency}ms, prompt=${normalized.promptTokens}, completion=${normalized.completionTokens}`);
+  return usage;
+}
+
+module.exports = {
+  streamOpenAIAsResponses,
+  streamAnthropicAsResponses,
+  proxyOpenAIForResponses,
+  proxyAnthropicForResponses,
+};

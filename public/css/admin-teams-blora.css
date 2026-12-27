@@ -1,0 +1,249 @@
+/* Blora surface migration for admin Team management. */
+.blora-admin-teams-page {
+  --teams-border: 1px solid color-mix(in srgb, var(--border) 52%, transparent);
+  --teams-border-soft: 1px solid color-mix(in srgb, var(--border) 36%, transparent);
+}
+
+.blora-admin-teams-page .sf-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  vertical-align: middle;
+}
+
+.blora-admin-teams-page .admin-stat-card-icon .sf-icon {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.blora-admin-teams-page .section-actions .sf-icon,
+.blora-admin-teams-page .team-card-footer .sf-icon {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.blora-admin-teams-page .collapse-icon {
+  transition: transform var(--blora-duration-base) var(--blora-easing-standard);
+}
+
+.blora-admin-teams-page .content-section {
+  border: var(--teams-border);
+  border-radius: var(--blora-radius-xl);
+  background: var(--blora-color-surface-default);
+  box-shadow: var(--blora-shadow-1);
+  padding: var(--blora-space-6);
+}
+
+.blora-admin-teams-page .admin-stat-cards {
+  gap: var(--blora-space-3);
+}
+
+.blora-admin-teams-page .admin-stat-card,
+.blora-admin-teams-page .team-card {
+  border: var(--teams-border-soft);
+  border-radius: var(--blora-radius-xl);
+  background: var(--blora-color-surface-raised);
+  box-shadow: var(--blora-shadow-1);
+}
+
+.blora-admin-teams-page .team-card:hover {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  box-shadow: var(--blora-shadow-2);
+}
+
+.blora-admin-teams-page .section-actions .blora-button,
+.blora-admin-teams-page .team-card-footer .blora-button {
+  min-height: 2.5rem;
+  padding-inline: var(--blora-space-4);
+  border-radius: var(--blora-radius-md);
+  font-family: var(--blora-font-body);
+  font-size: var(--blora-text-sm);
+  font-weight: 600;
+}
+
+.blora-admin-teams-page .section-actions .blora-button svg,
+.blora-admin-teams-page .team-card-footer .blora-button svg {
+  flex: 0 0 auto;
+}
+
+.blora-admin-teams-page .team-card-header > .blora-badge {
+  flex: 0 0 auto;
+}
+
+.blora-admin-teams-page .admin-filter-bar,
+.blora-admin-teams-page .model-filter-bar {
+  gap: var(--blora-space-2);
+  padding: var(--blora-space-3);
+  border: var(--teams-border-soft);
+  border-radius: var(--blora-radius-lg);
+  background: var(--blora-color-surface-raised);
+}
+
+.blora-admin-teams-page .admin-filter-bar .input,
+.blora-admin-teams-page .model-filter-bar .model-search-input {
+  min-height: 2.5rem;
+  border-color: color-mix(in srgb, var(--border) 55%, transparent);
+  background: var(--blora-color-surface-default);
+}
+
+/* Team 模型筛选使用 Blora Select 自身样式，避免旧版 .select 全宽样式造成外层套娃。 */
+.blora-admin-teams-page #teamModelFilters > blora-select {
+  display: block;
+  flex: 1 1 12rem;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.blora-admin-teams-page #teamModelFilters > blora-select::part(trigger) {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 2.5rem;
+}
+
+.blora-admin-teams-page #teamModelFilters > .blora-button {
+  flex: 0 0 auto;
+  min-height: 2.5rem;
+}
+
+.blora-admin-teams-page #teamModelListCount {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.blora-admin-teams-page .team-detail-section-header {
+  align-items: flex-start;
+}
+
+.blora-admin-teams-page .team-detail-section-title {
+  flex: 0 0 auto;
+  min-height: 2.25rem;
+}
+
+.blora-admin-teams-page .team-detail-section-actions {
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.blora-admin-teams-page .team-detail-section-actions .blora-button {
+  min-height: 2.25rem;
+  padding-inline: var(--blora-space-3);
+}
+
+@media (max-width: 900px) {
+  .blora-admin-teams-page .team-detail-section-header {
+    align-items: stretch;
+  }
+
+  .blora-admin-teams-page .team-detail-section-actions {
+    justify-content: flex-start;
+    flex: 1 1 100%;
+    margin-inline-start: 0;
+  }
+
+  .blora-admin-teams-page .team-detail-section-actions .blora-button {
+    flex: 1 1 auto;
+  }
+
+  .blora-admin-teams-page #teamModelFilters > .model-search-box {
+    flex-basis: 100%;
+    min-width: 0 !important;
+  }
+}
+
+@media (max-width: 560px) {
+  .blora-admin-teams-page #teamModelFilters > blora-select,
+  .blora-admin-teams-page #teamModelFilters > .blora-button,
+  .blora-admin-teams-page #teamModelFilters > #teamModelListCount {
+    flex: 1 1 100%;
+    width: 100%;
+    margin-inline-start: 0;
+  }
+
+  .blora-admin-teams-page #teamModelFilters > #teamModelListCount {
+    text-align: start;
+  }
+}
+
+.blora-admin-teams-page .team-card-header h3,
+.blora-admin-teams-page .team-detail-section-title,
+.blora-admin-teams-page .team-detail-section h2 {
+  color: var(--blora-color-text-primary);
+  font-family: var(--blora-font-heading);
+}
+
+.blora-admin-teams-page .team-detail-section {
+  margin-top: var(--blora-space-4);
+  border: var(--teams-border-soft);
+  border-radius: var(--blora-radius-xl);
+  background: var(--blora-color-surface-raised);
+  box-shadow: none;
+  padding: var(--blora-space-5);
+}
+
+.blora-admin-teams-page .team-detail-section-body .users-table,
+.blora-admin-teams-page #teamModelsList {
+  border: var(--teams-border-soft);
+  border-radius: var(--blora-radius-lg);
+  background: var(--blora-color-surface-default);
+}
+
+@media (max-width: 640px) {
+  .blora-admin-teams-page #teamModelsList .model-library-provider-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--blora-space-2);
+    padding: var(--blora-space-3);
+  }
+
+  .blora-admin-teams-page #teamModelsList .model-library-provider-title {
+    flex: none;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .blora-admin-teams-page #teamModelsList .model-library-provider-title .collapse-icon {
+    flex: none;
+  }
+
+  .blora-admin-teams-page #teamModelsList .model-library-provider-title .model-provider-name {
+    min-width: 0;
+    max-width: calc(100% - 22px);
+    overflow-wrap: anywhere;
+  }
+
+  .blora-admin-teams-page #teamModelsList .model-library-provider-actions {
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: var(--blora-space-2);
+  }
+
+  .blora-admin-teams-page #teamModelsList .model-library-provider-actions .blora-button {
+    flex: none;
+  }
+
+  .blora-admin-teams-page #teamModelsList .provider-model-count {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .blora-admin-teams-page .content-section {
+    padding: var(--blora-space-4);
+  }
+
+  .blora-admin-teams-page .admin-filter-bar .input,
+  .blora-admin-teams-page .admin-filter-bar .blora-button {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+}
+
+.blora-admin-teams-page .admin-stat-card-icon img { filter: brightness(0) saturate(100%); opacity: .7; }
+
+.blora-admin-teams-page .team-card { display: flex; flex-direction: column; min-width: 0; }
+.blora-admin-teams-page .team-card-header { align-items: flex-start; gap: var(--blora-space-2); }
+.blora-admin-teams-page .team-card-header h3 { min-width: 0; overflow-wrap: anywhere; }
+.blora-admin-teams-page .team-description { overflow-wrap: anywhere; }
+.blora-admin-teams-page .team-card-footer { margin-top: auto; padding-top: var(--blora-space-3); gap: var(--blora-space-2); flex-wrap: wrap; }

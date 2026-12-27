@@ -1,0 +1,23 @@
+{
+  "name": "@bloret-crew/dsh-crewrouter",
+  "version": "0.1.0",
+  "private": false,
+  "description": "在 DeepSeek Harness 中安全使用 CrewRouter 用量、模型和会话能力。",
+  "license": "GPL-3.0",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE"],
+  "engines": { "node": ">=20", "dsh": ">=0.2.2-alpha.3" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": ">=0.2.2-alpha.3"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": { "optional": true }
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

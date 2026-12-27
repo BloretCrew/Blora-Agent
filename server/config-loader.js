@@ -1,0 +1,280 @@
+/**
+ * 统一配置加载器
+ *
+ * 优先级：环境变量 (CR_*) > config.json > 默认值
+ * 支持 Docker 部署场景下纯环境变量配置（无 config.json）
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+// 配置文件路径兼容：
+// - 开发：server/config-loader.js → 项目根 config.json
+// - 构建后：dist/server.js → dist/config.json（与 server.js 同级）
+function resolveConfigPath() {
+  const configuredPath = process.env.CR_CONFIG_PATH || process.env.CR_CONFIG;
+  if (configuredPath) return path.resolve(configuredPath);
+  const candidates = [
+    path.join(__dirname, 'config.json'),           // dist/ 同级
+    path.join(__dirname, '..', 'config.json'),     // 开发时 server/../config.json
+    path.join(process.cwd(), 'config.json'),       // 当前工作目录
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return candidates[0];
+}
+
+// 默认配置
+const DEFAULTS = {
+  runtime: 'server',
+  auth: { required: true, methods: ['password', 'feishu'] },
+  app: {
+    name: 'CrewRouter',
+    port: 20003,
+    host: 'localhost',
+    publicOrigin: '',
+    sessionSecret: 'change-me-in-production',
+    demo: false,
+  },
+  database: {
+    host: 'localhost',
+    port: 5432,
+    name: 'crewrouter',
+    user: 'crewrouter',
+    password: '',
+  },
+  // 登录状态上报（自建实例向官方上报匿名登录事件）
+  loginReport: {
+    enabled: true,
+    url: 'https://crewrouter.bloret.net/api/login-report',
+    token: '',
+    domain: '',
+  },
+  passport: {
+    appId: '',
+    appSecret: '',
+    redirectCallbackHost: '',
+  },
+  github: {
+    clientId: '',
+    clientSecret: '',
+    redirectUri: '',
+  },
+  githubActionsOidc: {
+    enabled: false,
+    userId: null,
+    eventName: 'push',
+    audience: '',
+    repositories: [],
+    refs: [],
+    workflows: [],
+    subjects: [],
+  },
+  // 统计信息上报（自建实例向官方上报匿名聚合使用统计）
+  statsReport: {
+    enabled: true,                 // 配置级总开关，显式 false 强制关闭
+    url: 'https://crewrouter.bloret.net/api/stats-report',
+    token: '',
+    domain: '',
+    interval: 3600,                // 上报间隔（秒），默认 1 小时
+    granularity: 'detailed',       // 'counts' | 'detailed'：是否含模型/供应商明细
+  },
+  demo: false,
+  gateway: {
+    fourth_cache_breakpoint: false,
+    masterKey: '',
+  },
+  benchmarkRankings: {
+    artificialAnalysisApiKey: '',
+    artificialAnalysisBaseUrl: 'https://artificialanalysis.ai',
+    lmarenaDataset: 'lmarena-ai/leaderboard-dataset',
+    lmarenaConfigs: ['webdev'],
+  },
+};
+
+// 读取 config.json（如果存在）
+function loadConfigFile() {
+  const configPath = resolveConfigPath();
+  try {
+    if (fs.existsSync(configPath)) {
+      const raw = fs.readFileSync(configPath, 'utf8');
+      console.log(`[config-loader] 已加载配置: ${configPath}`);
+      return JSON.parse(raw);
+    }
+  } catch (err) {
+    console.warn('[config-loader] 读取 config.json 失败:', err.message);
+  }
+  console.log('[config-loader] 未找到 config.json，使用默认值 + 环境变量');
+  return {};
+}
+
+// 环境变量映射表：ENV_NAME → config 路径
+const ENV_MAP = {
+  // app
+  CR_APP_NAME:           'app.name',
+  CR_APP_PORT:           'app.port',
+  CR_APP_HOST:           'app.host',
+  CR_APP_PUBLIC_ORIGIN:  'app.publicOrigin',
+  CR_RUNTIME:             'runtime',
+  CR_EDITION:             'edition',
+  CR_SESSION_SECRET:     'app.sessionSecret',
+  CR_AUTH_REQUIRED:       'auth.required',
+  CR_AUTH_METHODS:        'auth.methods',
+  CR_DEMO:               'demo',
+  CR_PROVIDER_KEY_ENCRYPTION_KEY: 'providerKeyEncryptionKey',
+  CRW_MASTER_KEY:          'gateway.masterKey',
+  CR_MASTER_KEY:           'gateway.masterKey',
+
+  // 外部模型榜单同步
+  CR_ARTIFICIAL_ANALYSIS_API_KEY: 'benchmarkRankings.artificialAnalysisApiKey',
+  ARTIFICIAL_ANALYSIS_API_KEY:    'benchmarkRankings.artificialAnalysisApiKey',
+  CR_ARTIFICIAL_ANALYSIS_BASE_URL: 'benchmarkRankings.artificialAnalysisBaseUrl',
+  CR_LMARENA_CONFIGS:              'benchmarkRankings.lmarenaConfigs',
+
+  // database
+  CR_DB_HOST:            'database.host',
+  CR_DB_PORT:            'database.port',
+  CR_DB_NAME:            'database.name',
+  CR_DB_USER:            'database.user',
+  CR_DB_PASSWORD:        'database.password',
+
+  // feishu
+  CR_FEISHU_APP_ID:      'feishu.appId',
+  CR_FEISHU_APP_SECRET:  'feishu.appSecret',
+  CR_FEISHU_TENANT_KEY:  'feishu.tenantKey',
+
+  // PassPort OAuth
+  CR_PASSPORT_APP_ID:            'passport.appId',
+  CR_PASSPORT_APP_SECRET:        'passport.appSecret',
+  CR_PASSPORT_REDIRECT_CALLBACK_HOST: 'passport.redirectCallbackHost',
+
+  // GitHub Actions OIDC federation
+  CR_GITHUB_ACTIONS_OIDC_ENABLED: 'githubActionsOidc.enabled',
+  CR_GITHUB_ACTIONS_OIDC_EVENT_NAME: 'githubActionsOidc.eventName',
+  CR_GITHUB_ACTIONS_OIDC_USER_ID: 'githubActionsOidc.userId',
+  CR_GITHUB_ACTIONS_OIDC_AUDIENCE: 'githubActionsOidc.audience',
+  CR_GITHUB_ACTIONS_OIDC_REPOSITORIES: 'githubActionsOidc.repositories',
+  CR_GITHUB_ACTIONS_OIDC_REFS: 'githubActionsOidc.refs',
+  CR_GITHUB_ACTIONS_OIDC_WORKFLOWS: 'githubActionsOidc.workflows',
+  CR_GITHUB_ACTIONS_OIDC_SUBJECTS: 'githubActionsOidc.subjects',
+
+  // github oauth
+  CR_GITHUB_CLIENT_ID:     'github.clientId',
+  CR_GITHUB_CLIENT_SECRET: 'github.clientSecret',
+  CR_GITHUB_REDIRECT_URI:  'github.redirectUri',
+
+  // email
+  CR_EMAIL_ADDRESS:      'email.address',
+  CR_EMAIL_PASSWORD:     'email.password',
+  CR_SMTP_HOST:          'email.SMTP.host',
+  CR_SMTP_PORT:          'email.SMTP.port',
+  CR_SMTP_SSL:           'email.SMTP.SSL',
+
+  // env (provider env vars)
+  CR_ANTHROPIC_BASE_URL:   'env.ANTHROPIC_BASE_URL',
+  CR_ANTHROPIC_AUTH_TOKEN: 'env.ANTHROPIC_AUTH_TOKEN',
+
+  // 登录状态上报
+  CR_LOGIN_REPORT_ENABLED: 'loginReport.enabled',
+  CR_LOGIN_REPORT_URL:     'loginReport.url',
+  CR_LOGIN_REPORT_TOKEN:   'loginReport.token',
+  CR_LOGIN_REPORT_DOMAIN:  'loginReport.domain',
+
+  // 统计信息上报
+  CR_STATS_REPORT_ENABLED:     'statsReport.enabled',
+  CR_STATS_REPORT_URL:         'statsReport.url',
+  CR_STATS_REPORT_TOKEN:       'statsReport.token',
+  CR_STATS_REPORT_DOMAIN:      'statsReport.domain',
+  CR_STATS_REPORT_INTERVAL:    'statsReport.interval',
+  CR_STATS_REPORT_GRANULARITY: 'statsReport.granularity',
+};
+
+// 深度合并对象（source 覆盖 target）
+function deepMerge(target, source) {
+  const result = { ...target };
+  for (const key of Object.keys(source)) {
+    if (
+      source[key] &&
+      typeof source[key] === 'object' &&
+      !Array.isArray(source[key]) &&
+      target[key] &&
+      typeof target[key] === 'object' &&
+      !Array.isArray(target[key])
+    ) {
+      result[key] = deepMerge(target[key], source[key]);
+    } else if (source[key] !== undefined) {
+      result[key] = source[key];
+    }
+  }
+  return result;
+}
+
+// 根据路径设置值："a.b.c" → obj.a.b.c = value
+function setByPath(obj, dotPath, value) {
+  const parts = dotPath.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') {
+      cur[parts[i]] = {};
+    }
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+// 类型转换：字符串环境变量 → 合适的 JS 类型
+function coerceValue(value, targetType) {
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (targetType === 'number' || (typeof targetType === 'number')) {
+    const n = Number(value);
+    if (!isNaN(n)) return n;
+  }
+  // 尝试数字转换（端口号等）
+  if (/^\d+$/.test(value)) return parseInt(value, 10);
+  return value;
+}
+
+// 构建环境变量覆盖层
+function buildEnvOverlay() {
+  const overlay = {};
+  for (const [envKey, configPath] of Object.entries(ENV_MAP)) {
+    const envValue = process.env[envKey];
+    const isPassportCredential = configPath === 'passport.appId' || configPath === 'passport.appSecret';
+    if (envValue !== undefined && (envValue !== '' || isPassportCredential)) {
+      // OAuth credentials are strings even when they contain only digits.
+      // An explicit empty credential also disables a value from the config file.
+      const value = isPassportCredential ? envValue : coerceValue(envValue);
+      setByPath(overlay, configPath, value);
+    }
+  }
+  return overlay;
+}
+
+// 加载最终配置
+function loadConfig() {
+  const fileConfig = loadConfigFile();
+  const withDefaults = deepMerge(DEFAULTS, fileConfig);
+  const envOverlay = buildEnvOverlay();
+  const final = deepMerge(withDefaults, envOverlay);
+
+  // Missing or malformed PassPort configuration must remain unconfigured.
+  // Never restore shared application credentials, including for explicit null.
+  if (!final.passport || typeof final.passport !== 'object' || Array.isArray(final.passport)) {
+    final.passport = { ...DEFAULTS.passport };
+  }
+
+  // 确保嵌套对象有默认值
+  if (!final.database) final.database = DEFAULTS.database;
+  if (!final.app) final.app = DEFAULTS.app;
+
+  return final;
+}
+
+const config = loadConfig();
+
+// 冻结配置防止运行时修改
+Object.freeze(config);
+
+module.exports = config;

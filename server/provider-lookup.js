@@ -1,0 +1,201 @@
+const Logger = require('./logger');
+const proxyPool = require('./proxy-pool');
+
+const MODELS_DEV_URL = 'https://models.dev/api.json';
+let providersCache = null;
+let cacheTime = 0;
+const CACHE_TTL = 3600000; // 1小时
+
+// 缓存统计
+const cacheStats = {
+  hits: 0,
+  misses: 0,
+  lastHitTime: null,
+  lastMissTime: null,
+  totalRequests: 0
+};
+
+function getCacheStatus() {
+  const now = Date.now();
+  const isValid = providersCache && (now - cacheTime) < CACHE_TTL;
+  const remainingTTL = isValid ? Math.max(0, CACHE_TTL - (now - cacheTime)) : 0;
+  
+  return {
+    isValid,
+    remainingTTL,
+    lastFetchTime: cacheTime ? new Date(cacheTime).toISOString() : null,
+    providerCount: providersCache ? Object.keys(providersCache).length : 0,
+    stats: {
+      hits: cacheStats.hits,
+      misses: cacheStats.misses,
+      hitRate: cacheStats.totalRequests > 0 
+        ? ((cacheStats.hits / cacheStats.totalRequests) * 100).toFixed(2) + '%'
+        : '0%',
+      totalRequests: cacheStats.totalRequests,
+      lastHitTime: cacheStats.lastHitTime ? new Date(cacheStats.lastHitTime).toISOString() : null,
+      lastMissTime: cacheStats.lastMissTime ? new Date(cacheStats.lastMissTime).toISOString() : null
+    }
+  };
+}
+
+function resetCacheStats() {
+  cacheStats.hits = 0;
+  cacheStats.misses = 0;
+  cacheStats.lastHitTime = null;
+  cacheStats.lastMissTime = null;
+  cacheStats.totalRequests = 0;
+}
+
+async function fetchProvidersIndex() {
+  const now = Date.now();
+  cacheStats.totalRequests++;
+  
+  if (providersCache && (now - cacheTime) < CACHE_TTL) {
+    cacheStats.hits++;
+    cacheStats.lastHitTime = now;
+    return providersCache;
+  }
+
+  cacheStats.misses++;
+  cacheStats.lastMissTime = now;
+
+  try {
+    const res = await proxyPool.pinnedFetch(MODELS_DEV_URL, { signal: AbortSignal.timeout(15000), redirect: 'manual' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    providersCache = data;
+    cacheTime = now;
+    Logger.info(`[ProviderLookup] 从 models.dev 加载了 ${Object.keys(data).length} 个供应商`);
+    return data;
+  } catch (error) {
+    Logger.warn(`[ProviderLookup] 获取 models.dev 数据失败: ${error.message}`);
+    return providersCache || {};
+  }
+}
+
+function inferFormat(npm, providerId) {  if (!npm) {
+    if (providerId.includes('anthropic')) return 'anthropic';
+    return 'openai';
+  }
+  if (npm.includes('anthropic')) return 'anthropic';
+  return 'openai';
+}
+
+async function lookupProvider(providerId) {
+  const index = await fetchProvidersIndex();
+  const entry = index[providerId];
+  if (!entry) return null;
+
+  return {
+    id: entry.id,
+    name: entry.name,
+    base_url: entry.api || '',
+    format: inferFormat(entry.npm, entry.id),
+    npm: entry.npm,
+    env: entry.env || [],
+    doc: entry.doc || ''
+  };
+}
+
+async function searchProviders(keyword) {
+  const index = await fetchProvidersIndex();
+  const results = [];
+  const kw = keyword.toLowerCase();
+
+  for (const [id, entry] of Object.entries(index)) {
+    if (id.includes(kw) || entry.name.toLowerCase().includes(kw)) {
+      results.push({
+        id: entry.id,
+        name: entry.name,
+        base_url: entry.api || '',
+        format: inferFormat(entry.npm, entry.id),
+        npm: entry.npm
+      });
+    }
+  }
+
+  return results.slice(0, 20);
+}
+
+// ========== 模型级元数据匹配（供自动同步使用，纯函数便于离线测试） ==========
+// models.dev 的 cost 单位为「每百万 token」，本地价格字段为「每千 token」。
+
+function toPerThousandPrice(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round((n / 1000) * 1e6) / 1e6;
+}
+
+function pricesFromModelsDevCost(cost) {
+  if (!cost || typeof cost !== 'object') return null;
+  const input = toPerThousandPrice(cost.input);
+  const output = toPerThousandPrice(cost.output);
+  const cachedOutput = toPerThousandPrice(cost.cache_read);
+  if (input == null && output == null && cachedOutput == null) return null;
+  const prices = {};
+  if (input != null) prices.input = input;
+  if (output != null) prices.output = output;
+  if (cachedOutput != null) prices.cached_output = cachedOutput;
+  return prices;
+}
+
+function findModelEntry(models, modelId) {
+  if (!models || typeof models !== 'object') return null;
+  if (models[modelId]) return models[modelId];
+  const target = String(modelId);
+  for (const model of Object.values(models)) {
+    if (!model || typeof model !== 'object') continue;
+    const canonical = typeof model.canonical_model_id === 'string' ? model.canonical_model_id : '';
+    if (!canonical) continue;
+    if (canonical === target || canonical.endsWith(`/${target}`)) return model;
+  }
+  return null;
+}
+
+// 匹配优先级：供应商登记的 models.dev id 精确匹配 → 全局模型 id 唯一匹配。
+// 全局匹配到多个供应商视为置信度不足，返回 null（只同步目录、跳过元数据）。
+function resolveModelMetadata(index, provider, modelId) {
+  if (!index || typeof index !== 'object' || !modelId) return null;
+  const registered = String(provider?.models_dev_provider_id || '').trim();
+  if (registered && index[registered]) {
+    const model = findModelEntry(index[registered].models, modelId);
+    if (model) return { provider_id: registered, model, confidence: 'registered' };
+  }
+  const matches = [];
+  for (const [providerId, entry] of Object.entries(index)) {
+    const model = findModelEntry(entry?.models, modelId);
+    if (model) {
+      matches.push({ provider_id: providerId, model, confidence: 'global' });
+      if (matches.length > 1) return null;
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// 参考价始终刷新；实际价仅在本地为 0/空时回填，管理员已设价格不被覆盖。
+function buildModelPriceUpdate(current, modelEntry) {
+  const prices = pricesFromModelsDevCost(modelEntry?.cost);
+  if (!prices) return null;
+  const update = {};
+  if (prices.input != null) update.reference_input_price_per_1k_tokens = prices.input;
+  if (prices.output != null) update.reference_output_price_per_1k_tokens = prices.output;
+  if (prices.cached_output != null) update.reference_cached_output_price_per_1k_tokens = prices.cached_output;
+  const actualPairs = [
+    ['input', 'input_price_per_1k_tokens'],
+    ['output', 'output_price_per_1k_tokens'],
+    ['cached_output', 'cached_output_price_per_1k_tokens'],
+  ];
+  for (const [priceKey, column] of actualPairs) {
+    if (prices[priceKey] == null) continue;
+    const currentValue = Number(current?.[column]);
+    if (!Number.isFinite(currentValue) || currentValue === 0) update[column] = prices[priceKey];
+  }
+  return Object.keys(update).length ? update : null;
+}
+
+async function lookupModelMetadata(provider, modelId) {
+  const index = await fetchProvidersIndex();
+  return resolveModelMetadata(index, provider, modelId);
+}
+
+module.exports = { lookupProvider, searchProviders, fetchProvidersIndex, getCacheStatus, resetCacheStats, resolveModelMetadata, buildModelPriceUpdate, pricesFromModelsDevCost, lookupModelMetadata };

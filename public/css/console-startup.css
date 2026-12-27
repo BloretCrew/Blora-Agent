@@ -1,0 +1,48 @@
+/* Critical console shell. Kept outside the skin stylesheet so the first paint
+ * never shows a half-built sidebar. Reserve layer order before vendor CSS. */
+@layer legacy-reset, legacy, blora;
+.cr-console-loading { display: none; }
+:root:is([data-console-boot="loading"], [data-console-boot="waiting"]) body { overflow: hidden; }
+:root:is([data-console-boot="loading"], [data-console-boot="waiting"]) body > :not(.cr-console-loading, script, style, link, noscript) {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+:root:is([data-console-boot="loading"], [data-console-boot="waiting"]) .cr-console-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  background: var(--wp-bg, #dfe7ec);
+  color: var(--text, #1b2435);
+}
+:root:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"]) .cr-console-loading {
+  background: var(--wp-bg, #13181d);
+  color: #eef2f5;
+}
+.cr-console-loading__spinner {
+  display: block;
+  box-sizing: border-box;
+  flex: none;
+  inline-size: 26px !important;
+  block-size: 26px !important;
+  min-inline-size: 26px; min-block-size: 26px;
+  max-inline-size: 26px; max-block-size: 26px;
+  border-radius: 50%;
+  border: 2.5px solid color-mix(in oklch, currentColor 18%, transparent);
+  border-top-color: color-mix(in oklch, currentColor 72%, transparent);
+  animation: cr-console-spin .8s linear infinite;
+}
+.cr-console-loading__retry {
+  display: none;
+  margin: 18px 0 0;
+  color: inherit;
+  font: 13px/1.4 system-ui, sans-serif;
+  text-decoration: underline;
+}
+:root[data-console-boot="waiting"] .cr-console-loading__retry { display: block; text-align: center; }
+@keyframes cr-console-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .cr-console-loading__spinner { animation-duration: 2.4s; }
+}

@@ -1,0 +1,416 @@
+/**
+ * Fusion Processor - 多模型审议系统
+ *
+ * 核心流程：
+ * 1. 并行调用多个 Panel 模型
+ * 2. Judge 模型分析各 Panel 输出的共识、矛盾、盲点、独特洞见
+ * 3. 外层模型基于 Judge 分析生成最终高质量回答
+ */
+
+const { runPanels } = require('./panel-runner');
+const { runJudge } = require('./judge-analyzer');
+const { synthesize } = require('./synthesizer');
+const { createFusionClientStream } = require('./client-stream');
+const { billingModel, summarizeFusionUsage } = require('./billing');
+const { callBufferedModel } = require('./model-upstream');
+const Logger = require('../logger');
+const { readProviderCandidates } = require('../utils/provider-candidates');
+const { pool } = require('../models/database');
+const { getFusionProviderFormat } = require('./upstream-transport');
+const { selectHealthyWeighted } = require('../utils/provider-selector');
+const {
+  buildChatCompletionChunk,
+  getOrCreateStreamMeta
+} = require('../utils/openai-response-normalize');
+
+// 获取 Fusion 配置
+async function getFusionConfig(configName = 'general') {
+  try {
+    const result = await pool.query(
+      'SELECT * FROM fusion_configs WHERE name = $1 AND enabled = TRUE',
+      [configName]
+    );
+    if (result.rows[0]) return result.rows[0];
+
+    // 回退到默认配置
+    const defaultResult = await pool.query(
+      'SELECT * FROM fusion_configs WHERE is_default = TRUE AND enabled = TRUE LIMIT 1'
+    );
+    return defaultResult.rows[0] || null;
+  } catch (err) {
+    Logger.error(`[Fusion] 获取配置失败: ${err.message}`);
+    return null;
+  }
+}
+
+// 获取模型配置
+async function getModelConfig(modelId, userId) {
+  try {
+    const access = require('../utils/resolved-model-access');
+    return await (userId === undefined
+      ? access.resolveModelConfig(pool, modelId, { allowUpstream: true })
+      : access.resolveAuthorizedModelConfig(pool, userId, modelId, { allowUpstream: true }));
+  } catch (err) {
+    Logger.error(`[Fusion] 获取模型配置失败: ${err.message}`);
+    return null;
+  }
+}
+
+// 获取供应商配置
+async function assertModelAccessForUser(modelIds, userId) {
+  const ids = [...new Set((modelIds || []).map(id => String(id || '').trim()).filter(Boolean))];
+  if (!userId) {
+    const error = new Error('Fusion 请求缺少用户身份');
+    error.code = 'model_access_denied';
+    throw error;
+  }
+  if (!ids.length) return;
+  const allowed = await require('../utils/resolved-model-access').getAuthorizedModelInputs(pool, userId, ids, { allowUpstream: true });
+  const forbidden = ids.find(id => !allowed.has(String(id)));
+  if (forbidden) {
+    const error = new Error(`用户无权使用 Fusion 模型: ${forbidden}`);
+    error.code = 'model_access_denied';
+    throw error;
+  }
+}
+
+async function getProviderForRequest(providerId, { selectGroup = true } = {}) {
+  try {
+    const snapshot = await readProviderCandidates(pool, providerId, { selectGroup });
+    if (!snapshot) return null;
+    const { provider, candidates } = snapshot;
+    if (candidates.length === 1) return provider;
+    const group = provider.grp;
+    const selected = selectHealthyWeighted(candidates, `provider:${group}`);
+    Logger.info(`[Fusion] 负载均衡: 供应商组 "${group}" 从 ${candidates.length} 个中选择 ${selected.id}`);
+    return selected;
+  } catch (err) {
+    Logger.error(`[Fusion] 获取供应商失败: ${err.message}`);
+    return null;
+  }
+}
+
+// 调用单个模型（非流式）
+async function callModel(modelId, messages, options = {}) {
+  const {
+    temperature = 0.7, max_tokens = 4096, tools, tool_choice, response_format,
+    requestContext, signal = requestContext?.signal
+  } = options;
+  signal?.throwIfAborted();
+  const modelConfig = await getModelConfig(modelId, options.requestUserId ?? null);
+  signal?.throwIfAborted();
+  if (!modelConfig) {
+    throw new Error(`模型 ${modelId} 未找到或未启用`);
+  }
+
+  const provider = await getProviderForRequest(modelConfig.provider);
+  signal?.throwIfAborted();
+  if (!provider) {
+    throw new Error(`模型 ${modelId} 的供应商未配置`);
+  }
+
+  const upstreamModelId = modelConfig.upstream_model_id || modelConfig.id;
+
+  // 构建请求体
+  const requestBody = {
+    model: upstreamModelId,
+    messages,
+    temperature,
+    max_tokens,
+    stream: false
+  };
+  if (tools) requestBody.tools = tools;
+  if (tool_choice) requestBody.tool_choice = tool_choice;
+  if (response_format) requestBody.response_format = response_format;
+
+  const result = await callBufferedModel({ ...provider, _quotaModel: modelConfig }, requestBody, requestContext, signal);
+  return { ...result, [billingModel]: modelConfig };
+}
+
+// 发送 Anthropic 流式响应头：发送 message_start 并开启 index 0 的 text block
+// 状态消息和最终回答共用这一个 block，与 OpenAI 格式行为保持一致
+async function sendAnthropicStreamHeader(write) {
+  const messageStart = JSON.stringify({
+    type: 'message_start',
+    message: {
+      id: `msg_fusion_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      type: 'message',
+      role: 'assistant',
+      content: [],
+      model: 'fusion',
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 }
+    }
+  });
+  await write(`event: message_start\ndata: ${messageStart}\n\n`);
+
+  const contentBlockStart = JSON.stringify({
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'text', text: '' }
+  });
+  await write(`event: content_block_start\ndata: ${contentBlockStart}\n\n`);
+}
+
+// 发送 SSE 状态消息（Anthropic 格式作为 index 0 的 text_delta）
+// OpenAI 格式必须带完整 chat.completion.chunk envelope（id/object/created/model），否则严格 SDK 会反序列化失败
+function formatFusionStatus(res, message, format) {
+  if (format === 'anthropic') {
+    return `event: content_block_delta\ndata: ${JSON.stringify({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text: message }
+    })}\n\n`;
+  }
+  const meta = getOrCreateStreamMeta(res, { model: 'fusion', prefix: 'chatcmpl-fusion' });
+  const chunk = buildChatCompletionChunk({
+    id: meta.id,
+    created: meta.created,
+    model: meta.model,
+    delta: { content: message }
+  });
+  return `data: ${JSON.stringify(chunk)}\n\n`;
+}
+
+// 处理 Fusion 请求
+async function processFusion(body, req, options = {}) {
+  const response = options.stream ? options.res : null;
+  const signal = options.signal || options.requestContext?.signal || req?._requestLifecycle?.signal;
+  const clientStream = response && createFusionClientStream(response, req, signal);
+  try {
+    return await runFusion(body, req, options, clientStream, clientStream?.signal || signal);
+  } finally {
+    clientStream?.dispose();
+  }
+}
+
+async function runFusion(body, req, options, clientStream, signal) {
+  const startTime = Date.now();
+  const { messages, temperature, max_tokens, fusion_preset, tools, tool_choice, response_format } = body;
+  const { res, format = 'openai' } = options;
+  const requestUserId = options.requestUserId || req?.apiUser?.userId || req?.apiUser?.user_id;
+  await assertModelAccessForUser([], requestUserId);
+  const requestContext = options.requestContext || { upstreamAttempts: 0 };
+  requestContext.purpose = 'fusion';
+  const throwIfAborted = clientStream?.assertConnected || (() => signal?.throwIfAborted());
+  const write = clientStream?.write;
+  const sendStatus = message => write(formatFusionStatus(res, message, format));
+  const budgetedCallModel = (modelId, messages, callOptions = {}) => {
+    throwIfAborted();
+    return callModel(modelId, messages, { ...callOptions, requestContext, signal: callOptions.signal || signal, requestUserId });
+  };
+
+  Logger.info(`[Fusion] 开始处理: preset=${fusion_preset || 'default'}, messages=${messages?.length}, format=${format}, stream=${options.stream}, hasRes=${!!res}`);
+
+  // 1. 获取 Fusion 配置（优先使用 API Key 级别配置，其次使用 preset）
+  let fusionConfig;
+  const apiKeyCfg = options.apiKeyFusionConfig;
+  const synthesisPromptEnabled = apiKeyCfg?.synthesis_prompt_enabled !== false;
+  requestContext.fusionSynthesisPromptEnabled = synthesisPromptEnabled;
+
+  if (apiKeyCfg && apiKeyCfg.panel_models && apiKeyCfg.panel_models.length > 0 && apiKeyCfg.judge_model_id && apiKeyCfg.outer_model_id) {
+    // 使用 API Key 级别的配置
+    fusionConfig = {
+      name: 'api-key-custom',
+      panel_models: apiKeyCfg.panel_models,
+      judge_model_id: apiKeyCfg.judge_model_id,
+      outer_model_id: apiKeyCfg.outer_model_id,
+      max_panel_count: 8,
+      temperature: 0.7,
+      max_tokens: 4096
+    };
+    Logger.info(`[Fusion] 使用 API Key 自定义配置: panel=${fusionConfig.panel_models.length} 个模型`);
+  } else {
+    // 回退到 preset
+    fusionConfig = await getFusionConfig(fusion_preset || 'general');
+    if (!fusionConfig) {
+      throw new Error('Fusion 配置未找到或未启用。请在 API Key 设置中配置 Fusion 模型。');
+    }
+    Logger.info(`[Fusion] 使用预设配置: ${fusionConfig.name}`);
+  }
+
+  await assertModelAccessForUser([
+    ...(fusionConfig.panel_models || []),
+    fusionConfig.judge_model_id,
+    fusionConfig.outer_model_id
+  ], requestUserId);
+
+  Logger.info(`[Fusion] 配置详情: panel=${fusionConfig.panel_models.join(', ')}, judge=${fusionConfig.judge_model_id}, outer=${fusionConfig.outer_model_id}`);
+
+  // 流式模式下，先校验外层合成模型配置，避免发送 SSE 头后才发现错误
+  let synthesisTarget;
+  if (options.stream && res) {
+    const outerModelConfig = await getModelConfig(fusionConfig.outer_model_id, requestUserId ?? null);
+    throwIfAborted();
+    if (!outerModelConfig) {
+      throw new Error(`Fusion 外层合成模型 ${fusionConfig.outer_model_id} 未找到或未启用`);
+    }
+    const outerProvider = await getProviderForRequest(outerModelConfig.provider);
+    throwIfAborted();
+    if (!outerProvider) {
+      throw new Error(`Fusion 外层合成模型 ${fusionConfig.outer_model_id} 的供应商未配置`);
+    }
+    synthesisTarget = {
+      model: {
+        id: outerModelConfig.id,
+        upstream_model_id: outerModelConfig.upstream_model_id,
+        provider: outerModelConfig.provider
+      },
+      provider: {
+        id: outerProvider.id,
+        grp: outerProvider.grp,
+        base_url: outerProvider.base_url,
+        format: getFusionProviderFormat(outerProvider)
+      }
+    };
+    Logger.info(`[Fusion] 外层模型校验通过: ${fusionConfig.outer_model_id}, provider=${outerProvider.id}`);
+  }
+
+  // 2. 如果是流式模式，发送 SSE 头和初始状态
+  if (options.stream && res) {
+    throwIfAborted();
+    Logger.info(`[Fusion] 设置 SSE 头...`);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-store');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no'); // 禁用 Nginx 缓冲
+    res.flushHeaders();
+    Logger.info(`[Fusion] SSE 头已设置, headersSent=${res.headersSent}`);
+
+    // 如果是 Anthropic 格式，发送 message_start 并开启 index 0 的 text block
+    if (format === 'anthropic') {
+      Logger.info(`[Fusion] 发送 Anthropic 流式响应头...`);
+      await sendAnthropicStreamHeader(write);
+    } else {
+      // OpenAI 流式：预生成 stream meta，并发送 role 首包（兼容严格 SDK）
+      const meta = getOrCreateStreamMeta(res, { model: 'fusion', prefix: 'chatcmpl-fusion' });
+      Logger.info(`[Fusion] OpenAI 流式 envelope: id=${meta.id}, model=${meta.model}`);
+      const roleChunk = buildChatCompletionChunk({
+        id: meta.id,
+        created: meta.created,
+        model: meta.model,
+        delta: { role: 'assistant', content: '' }
+      });
+      await write(`data: ${JSON.stringify(roleChunk)}\n\n`);
+    }
+
+    // 发送初始状态消息
+    Logger.info(`[Fusion] 发送初始状态消息...`);
+    await sendStatus('\n**🔍 Fusion 正在进行问题评估...**\n\n');
+    Logger.info(`[Fusion] 初始状态消息已发送`);
+
+    // 发送配置信息
+    await sendStatus(`📋 **配置**: ${fusionConfig.name} | **Panel**: ${fusionConfig.panel_models.join(', ')}\n\n`);
+  } else {
+    Logger.info(`[Fusion] 非流式模式或无 res 对象`);
+  }
+
+  // 3. 并行执行 Panel 模型
+  if (options.stream && res) {
+    await sendStatus(`🔄 **正在并行调用 ${fusionConfig.panel_models.length} 个 Panel 模型...**\n`);
+  }
+
+  // 限制 max_tokens 避免超出模型限制（大多数模型上限 4096-8192）
+  const safeMaxTokens = Math.min(max_tokens || 4096, 4096);
+
+  throwIfAborted();
+  const panelResults = await runPanels(fusionConfig, messages, {
+    temperature: temperature || fusionConfig.temperature,
+    max_tokens: safeMaxTokens,
+    tools,
+    tool_choice,
+    response_format,
+    callModel: budgetedCallModel,
+    signal
+  });
+
+  throwIfAborted();
+  const panelSuccess = panelResults.filter(r => r.success).length;
+  Logger.info(`[Fusion] Panel 完成: ${panelSuccess}/${panelResults.length} 成功`);
+
+  // 4. 发送 Panel 完成状态
+  if (options.stream && res) {
+    const panelSummary = panelResults.map(r =>
+      `  - ${r.model_id}: ${r.success ? '✅' : '❌'} (${r.latency}ms, ${r.content?.length || 0} chars)`
+    ).join('\n');
+    await sendStatus(`\n✅ **Panel 完成**: ${panelSuccess}/${panelResults.length} 成功\n${panelSummary}\n\n`);
+  }
+
+  // 5. Judge 分析
+  if (options.stream && res) {
+    await sendStatus(`🔍 **正在使用 ${fusionConfig.judge_model_id} 进行 Judge 分析...**\n`);
+  }
+
+  throwIfAborted();
+  const judgeResult = await runJudge(fusionConfig, messages, panelResults, {
+    callModel: budgetedCallModel,
+    signal
+  });
+  throwIfAborted();
+
+  Logger.info(`[Fusion] Judge 完成: 共识=${judgeResult.consensus?.length || 0}, 矛盾=${judgeResult.contradictions?.length || 0}, 盲点=${judgeResult.blind_spots?.length || 0}`);
+
+  // 6. 发送 Judge 完成状态
+  if (options.stream && res) {
+    await sendStatus(`\n✅ **Judge 分析完成**: 共识=${judgeResult.consensus?.length || 0}, 矛盾=${judgeResult.contradictions?.length || 0}, 盲点=${judgeResult.blind_spots?.length || 0}\n\n`);
+  }
+
+  // 7. 最终合成
+  if (options.stream && res) {
+    await sendStatus(`✨ **正在使用 ${fusionConfig.outer_model_id} 生成最终回答...**\n\n---\n\n`);
+  }
+
+  throwIfAborted();
+  const completeResult = finalResult => {
+    const totalLatency = Date.now() - startTime;
+    const billing = summarizeFusionUsage(panelResults, judgeResult, finalResult);
+    return {
+      ...finalResult,
+      fusion: {
+        config: fusionConfig.name,
+        panel_count: panelResults.length,
+        panel_success: panelSuccess,
+        judge_consensus: judgeResult.consensus?.length || 0,
+        judge_contradictions: judgeResult.contradictions?.length || 0,
+        total_latency: totalLatency
+      },
+      totalTokens: billing.totalTokens,
+      billing,
+      panelResults,
+      judgeResult
+    };
+  };
+  let completedResult;
+  const finalResult = await synthesize(fusionConfig, messages, judgeResult, panelResults, {
+    temperature: temperature || fusionConfig.temperature,
+    max_tokens: safeMaxTokens,
+    stream: options.stream,
+    res: options.res,
+    format,
+    callModel: budgetedCallModel,
+    getModelConfig: modelId => getModelConfig(modelId, requestUserId ?? null),
+    getProviderForRequest,
+    tools,
+    tool_choice,
+    response_format,
+    synthesisPromptEnabled,
+    synthesisTarget,
+    clientStream,
+    requestContext,
+    beforeSuccess: options.beforeStreamSuccess && (async result => {
+      completedResult = completeResult(result);
+      await options.beforeStreamSuccess(completedResult);
+    }),
+    signal
+  });
+  return completedResult || completeResult(finalResult);
+}
+
+module.exports = {
+  processFusion,
+  getFusionConfig,
+  getModelConfig,
+  getProviderForRequest,
+  callModel
+};

@@ -1,0 +1,217 @@
+.usage-page {
+  min-height: 100vh;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.usage-shell {
+  width: min(100% - 32px, 960px);
+  margin: 0 auto;
+  padding: 28px 0 48px;
+}
+
+.usage-header,
+.usage-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.usage-header { margin-bottom: 20px; }
+
+.usage-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.usage-back-link:hover { color: var(--foreground); }
+.usage-back-link > span:first-child { font-size: 24px; line-height: 1; }
+
+.usage-language-select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+}
+
+.usage-card {
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+
+.usage-eyebrow {
+  margin: 0 0 6px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.usage-title-row h1 {
+  margin: 0;
+  font-size: clamp(24px, 4vw, 32px);
+  line-height: 1.2;
+}
+
+.usage-state { min-height: 180px; }
+.usage-state[data-blora-state="loading"] { display: grid; place-items: center; }
+.usage-state[data-blora-state="error"],
+.usage-state[data-blora-state="empty"] {
+  display: grid;
+  place-items: center;
+  min-height: 180px;
+  color: var(--muted-foreground);
+  text-align: center;
+}
+
+.usage-state .usage-error { color: var(--destructive); }
+.usage-table-wrap { overflow-x: auto; margin-top: 28px; }
+.usage-detail-table { width: 100%; min-width: 680px; border-collapse: collapse; }
+.usage-detail-table th,
+.usage-detail-table td {
+  padding: 14px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.usage-detail-table th {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.usage-detail-table td { font-size: 14px; }
+.usage-detail-table td:nth-child(2),
+.usage-detail-table td:nth-child(3),
+.usage-detail-table td:nth-child(4) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-detail-table th:nth-child(2),
+.usage-detail-table th:nth-child(3),
+.usage-detail-table th:nth-child(4) { text-align: right; }
+.usage-model-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.usage-model-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 260px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .usage-shell { width: min(100% - 20px, 960px); padding-top: 16px; }
+  .usage-card { padding: 20px 16px; border-radius: 16px; }
+  .usage-header { margin-bottom: 14px; }
+  .usage-title-row { align-items: flex-start; }
+  .usage-detail-table th, .usage-detail-table td { padding: 11px 8px; }
+}
+
+/* =========================================================================
+   密钥用量页 · Liquid Glass（独立页面 /usage）
+   body 加 lg-scope 取得令牌与组件皮肤；本文件负责页面材质。
+   ========================================================================= */
+
+body.blora-page.lg-scope.usage-page { background: var(--lg-bg); }
+body.blora-page.lg-scope.usage-page::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--lg-wallpaper);
+  opacity: 1;
+  pointer-events: none;
+}
+
+.usage-shell { width: min(100% - 32px, 960px); padding: 28px 0 48px; }
+
+/* 返回链接：强调色文字 + 小箭头 */
+.usage-back-link { gap: 4px; color: var(--lg-accent-ink); font-size: 13px; font-weight: 500; }
+.usage-back-link:hover { color: var(--lg-accent); }
+.usage-back-link > span:first-child { font-size: 20px; }
+
+/* 语言选择：胶囊 */
+.usage-language-select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: var(--lg-radius-pill);
+  background-color: var(--lg-surface);
+  color: var(--lg-fg);
+  font-family: var(--lg-font);
+  font-size: 12px;
+  box-shadow: 0 0 0 1px var(--lg-glass-edge);
+  cursor: pointer;
+}
+
+/* 主卡：玻璃面板 */
+.usage-card {
+  isolation: isolate;
+  padding: 26px 28px;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+}
+.usage-eyebrow { color: var(--lg-fg-secondary); font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.usage-title-row { gap: 12px; }
+.usage-title-row h1 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: clamp(24px, 4vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+/* 卡内表格 / 统计块与全局玻璃表格保持一致 */
+.usage-card :is(.stats-table, table) { border-collapse: separate; border-spacing: 0; }
+.usage-card :is(.stats-table, table) th {
+  border-bottom: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.usage-card :is(.stats-table, table) td { border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); }
+.usage-card :is(.stats-table, table) tr:last-child td { border-bottom: 0; }
+.usage-card code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font-mono);
+  font-size: 12px;
+}
+.usage-state { color: var(--lg-fg-secondary); }
+
+@media (max-width: 640px) {
+  .usage-shell {
+    width: min(100% - 20px, 960px);
+    padding-top: max(16px, env(safe-area-inset-top, 0px));
+    padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
+  }
+  .usage-card { padding: 20px 16px; border-radius: 22px; }
+  .usage-header { margin-bottom: 14px; flex-wrap: wrap; }
+}
+@media (max-width: 390px) {
+  .usage-shell { width: min(100% - 16px, 960px); }
+  .usage-card { padding: 16px 14px; border-radius: 22px; }
+  .usage-title-row h1 { font-size: 22px; }
+}

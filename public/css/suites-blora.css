@@ -1,0 +1,304 @@
+/* =========================================================================
+   套件 · Liquid Glass 概览与详情子页（与用户设置页一致的 Apple 分组风格）
+   ========================================================================= */
+
+#suitesPage :is(.suites-overview, .suites-detail)[hidden] {
+  display: none !important;
+}
+
+.lg-page.blora-suites-page .suites-overview {
+  padding: 24px;
+  border-radius: 20px;
+  background: var(--sheet);
+  box-shadow: var(--lg-shadow-card);
+}
+
+.lg-page.blora-suites-page .suites-title {
+  margin: 0 0 4px;
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.lg-page.blora-suites-page .suites-subtitle {
+  margin: 0 0 18px;
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+}
+
+/* ---------- 全部套件网格（无分页，直接展示全部） ---------- */
+.lg-page.blora-suites-page .suites-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .lg-page.blora-suites-page .suites-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+.lg-page.blora-suites-page .suite-item-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 16px 18px;
+  border: 1px solid var(--lg-divider);
+  border-radius: var(--lg-radius-group, 16px);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--lg-dur-fast, 0.14s) var(--lg-ease, ease),
+              border-color var(--lg-dur-fast, 0.14s) var(--lg-ease, ease),
+              transform var(--lg-dur-fast, 0.14s) var(--lg-ease, ease);
+}
+
+.lg-page.blora-suites-page .suite-item-card:hover {
+  background: var(--lg-card-bg-hover, rgba(127, 127, 127, 0.12));
+  border-color: var(--lg-glass-border-strong, var(--lg-glass-border));
+}
+
+.lg-page.blora-suites-page .suite-item-card:active {
+  transform: scale(0.995);
+}
+
+.lg-page.blora-suites-page .suite-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 40px;
+  block-size: 40px;
+  border-radius: 11px;
+  border: 1px solid var(--lg-glass-border);
+  background: var(--lg-surface, rgba(127, 127, 127, 0.1));
+  color: var(--lg-fg);
+  flex-shrink: 0;
+}
+
+.lg-page.blora-suites-page .suite-item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.lg-page.blora-suites-page .suite-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.lg-page.blora-suites-page .suite-item-head strong {
+  color: var(--lg-fg);
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.lg-page.blora-suites-page .suite-item-tag {
+  color: var(--lg-fg-tertiary, var(--lg-fg-secondary));
+  font-size: 11.5px;
+}
+
+.lg-page.blora-suites-page .suite-item-body small {
+  display: block;
+  margin-top: 3px;
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.lg-page.blora-suites-page .suite-item-arrow {
+  color: var(--lg-fg-tertiary, var(--lg-fg-secondary));
+  font-size: 20px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+/* ---------- 快捷复制条（MCP 端点直接可见） ---------- */
+.lg-page.blora-suites-page .suites-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 13px 16px;
+  border: 1px solid var(--lg-divider);
+  border-radius: var(--lg-radius-group, 16px);
+  background: var(--lg-group-bg);
+}
+
+.lg-page.blora-suites-page .suites-quick-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.lg-page.blora-suites-page .suites-quick-label {
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.lg-page.blora-suites-page .suites-quick-code {
+  color: var(--lg-fg);
+  font-size: 12.5px;
+  word-break: break-all;
+}
+
+/* ---------- 详情子页 ---------- */
+.lg-page.blora-suites-page .suites-detail {
+  padding: 24px;
+  border-radius: 20px;
+  background: var(--sheet);
+  box-shadow: var(--lg-shadow-card);
+}
+
+.lg-page.blora-suites-page .suites-detail-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.lg-page.blora-suites-page .suites-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px 5px 8px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: var(--lg-radius-pill, 999px);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lg-page.blora-suites-page .suites-back-btn:hover {
+  background: var(--lg-card-bg-hover, rgba(127, 127, 127, 0.14));
+}
+
+.lg-page.blora-suites-page .suites-detail-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.lg-page.blora-suites-page .suites-detail-title {
+  margin: 0;
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.lg-page.blora-suites-page .suites-detail-desc {
+  margin: 4px 0 0;
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+}
+
+.lg-page.blora-suites-page .suites-group {
+  border: 1px solid var(--lg-divider);
+  border-radius: var(--lg-radius-group, 16px);
+  background: var(--lg-group-bg);
+  overflow: hidden;
+  margin-bottom: 14px;
+}
+
+.lg-page.blora-suites-page .suites-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-top: 1px solid var(--lg-divider);
+}
+
+.lg-page.blora-suites-page .suites-group-row:first-child {
+  border-top: 0;
+}
+
+.lg-page.blora-suites-page .suites-row-key {
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.lg-page.blora-suites-page .suites-row-val {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.lg-page.blora-suites-page .suites-row-val code {
+  color: var(--lg-fg);
+  font-size: 12.5px;
+  word-break: break-all;
+}
+
+.lg-page.blora-suites-page .suites-client-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 12px 16px 0;
+}
+
+.lg-page.blora-suites-page .suites-client-tab {
+  padding: 5px 12px;
+  border-radius: var(--lg-radius-pill, 999px);
+  border: 1px solid var(--lg-divider);
+  background: transparent;
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lg-page.blora-suites-page .suites-client-tab.active {
+  background: var(--lg-fg);
+  border-color: var(--lg-fg);
+  color: var(--sheet, #111);
+  font-weight: 600;
+}
+
+.lg-page.blora-suites-page .suites-code-wrap {
+  padding: 12px 16px 16px;
+}
+
+.lg-page.blora-suites-page .suites-code-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+}
+
+.lg-page.blora-suites-page .suites-code-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--lg-divider);
+  background: rgba(127, 127, 127, 0.08);
+  color: var(--lg-fg);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.lg-page.blora-suites-page .suites-note-list {
+  margin: 0;
+  padding: 13px 16px 13px 32px;
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+}
