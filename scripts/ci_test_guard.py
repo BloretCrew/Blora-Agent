@@ -28,7 +28,7 @@ def emit_error(title: str, body: str) -> None:
     body = strip_ansi(body)[:1400]
     body = "".join(c for c in body if c == "\n" or (c.isprintable() and c not in "\r\t"))
     esc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:1800]
-    safe_title = title.replace("%", "%25").replace("\n", " ")
+    safe_title = title.replace("%", "%25").replace(":", "-").replace("\n", " ")
     print(f"::error title={safe_title}::{esc}", flush=True)
 
 
@@ -136,7 +136,11 @@ def summarize(log_paths, stall_notes):
             if s.startswith("test result: FAILED"):
                 failures_by_bin.append(f"{target} => {s}")
         names_here = re.findall(r"^---- (\S+) stdout ----", text, re.M)
-        names_here += re.findall(r"test (\S+) \.\.\. FAILED\b", text)
+        names_here += re.findall(r"^test (\S+) \.\.\. FAILED\b", text, re.M)
+        last_failures = text.rfind("\nfailures:\n")
+        if last_failures != -1:
+            tail = text[last_failures:].split("\ntest result:")[0]
+            names_here += re.findall(r"^ {4}(\S+)\s*$", tail, re.M)
         for name in names_here:
             if name not in failed_names:
                 failed_names.append(name)
@@ -154,7 +158,12 @@ def summarize(log_paths, stall_notes):
                 if cut != -1:
                     chunk = chunk[:cut]
                 lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
-                detail_by_name[name] = "\n".join(lines[:10])[:900]
+                start = 0
+                for i, ln in enumerate(lines):
+                    if "panicked at" in ln:
+                        start = i
+                        break
+                detail_by_name[name] = "\n".join(lines[start:start + 10])[:900]
     if failures_by_bin:
         emit_error("failed test binaries", "\n".join(failures_by_bin[:15]))
     if failed_names:
