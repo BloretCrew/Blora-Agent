@@ -55,10 +55,16 @@ jobs:
           cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui -p blora-desktop --no-default-features --no-fail-fast 2>&1 | tee test.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            {
-              grep -E '^(error(\[[A-Za-z0-9]+\])?: |failures:|test .* FAILED$|    [a-zA-Z0-9_:]+$)' test.log | head -60
-              tail -30 test.log
-            } | sed 's/^/::error::/' || true
+            awk '
+              /^---- .* stdout ----$/ { name=$2 }
+              /^thread .* panicked at/ { if ((getline msg) > 0) { sub(/^[ \t]+/, "", msg); key=name ": " msg; count[key]++ } }
+              END { for (k in count) printf "%4d  %s\n", count[k], k }
+            ' test.log | sort -rn | head -10 | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+            if ! grep -q 'panicked at' test.log; then
+              grep -E '^error' test.log | head -5 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            fi
           fi
           exit "$status"
       - name: Verify cancellable foreground shell by platform
@@ -83,10 +89,14 @@ jobs:
           cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored 2>&1 | tee pty-test.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            {
-              grep -E '^(failures:|test .* FAILED$|    [a-zA-Z0-9_:]+$)' pty-test.log | head -40
-              tail -20 pty-test.log
-            } | sed 's/^/::error::/' || true
+            awk '
+              /^---- .* stdout ----$/ { name=$2 }
+              /^thread .* panicked at/ { if ((getline msg) > 0) { sub(/^[ \t]+/, "", msg); key=name ": " msg; count[key]++ } }
+              END { for (k in count) printf "%4d  %s\n", count[k], k }
+            ' pty-test.log | sort -rn | head -10 | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+            grep -E '^failures:$|^    [a-zA-Z0-9_:]+$' pty-test.log | tail -12
           fi
           exit "$status"
       - name: Smoke-test Unix background daemon CLI lifecycle

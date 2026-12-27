@@ -494,12 +494,15 @@ impl SqliteStore {
              FROM team_tasks JOIN teams ON teams.id=team_tasks.team_id
              JOIN agents ON agents.id=team_tasks.dispatch_agent_id
              JOIN sessions ON sessions.id=agents.parent_session_id
-             WHERE teams.workspace_path=?1 AND sessions.workspace_path=teams.workspace_path
+             WHERE sessions.workspace_path=teams.workspace_path
                AND team_tasks.dispatch_agent_id IS NOT NULL AND team_tasks.status IN ('in_progress','review')",
             )
             .map_err(BloraError::storage)?;
+        // Match by canonical path in Rust below rather than exact string equality
+        // in SQL: callers pass canonicalized paths while rows may store symlinked
+        // (macOS /var) or non-verbatim (Windows) path spellings.
         let rows = stmt
-            .query_map([workspace], |row| {
+            .query_map(rusqlite::params![], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -2359,6 +2362,99 @@ mod tests {
             .set_team_task_status(&task, "done", None, None, None, None)
             .unwrap();
         assert!(store.team_agent_ids("/tmp").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn team_agent_ids_matches_symlinked_workspace_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-workspace");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link-workspace");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real_str = real.to_string_lossy().into_owned();
+        let link_str = link.to_string_lossy().into_owned();
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: link_str.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let team = blora_types::TeamId::generate();
+        store
+            .insert_team(&TeamRecord {
+                owner_session_id: None,
+                id: team.clone(),
+                workspace_path: link_str.clone(),
+                name: "team".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let agent = AgentId::generate();
+        let child = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: link_str.clone(),
+                mode: Mode::Code,
+                parent_session_id: Some(session.clone()),
+            })
+            .unwrap();
+        store
+            .insert_agent(&crate::AgentRecord {
+                id: agent.clone(),
+                parent_session_id: session,
+                child_session_id: child,
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task = blora_types::TeamTaskId::generate();
+        store
+            .insert_team_task(&TeamTaskRecord {
+                dispatch_agent_id: None,
+                attempt: 0,
+                max_attempts: 3,
+                id: task.clone(),
+                team_id: team.clone(),
+                column_id: None,
+                title: "task".to_owned(),
+                description: None,
+                status: "ready".to_owned(),
+                priority: 0,
+                assignee_agent_id: None,
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .unwrap();
+        store
+            .set_team_task_status(&task, "in_progress", None, None, None, None)
+            .unwrap();
+        store.record_team_task_dispatch(&task, &agent).unwrap();
+
+        // Canonical path (/private/var on macOS, canonical tempdir here) must
+        // still match rows stored under the uncanonicalized symlink path.
+        assert_eq!(store.team_agent_ids(&real_str).unwrap(), [(team, agent)]);
     }
 
     #[test]
