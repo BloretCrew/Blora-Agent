@@ -1506,6 +1506,21 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
     }
 }
 
+fn agent_403_timed<T: Send + 'static>(
+    label: &str,
+    secs: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(value) => value,
+        Err(_) => panic!("[agent_403] {label} timed out after {secs}s"),
+    }
+}
+
 fn agent_403_pty() {
     let (heartbeat_stop, heartbeat_rx) = mpsc::channel::<()>();
     let heartbeat = std::thread::spawn(move || {
@@ -1618,20 +1633,27 @@ fn agent_403_pty() {
     let session_id = created["id"].as_str().unwrap().to_owned();
     eprintln!("[agent_403] session created: {session_id}");
     eprintln!("[agent_403] connecting DaemonClient");
-    let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
-        endpoint.parse().unwrap(),
-        Some(token.clone()),
-    )
-    .unwrap();
+    let init_ep = endpoint.parse().unwrap();
+    let init_tok = token.clone();
+    let client = agent_403_timed("initial connect_with_token", 20, move || {
+        blora_tui::daemon_client::DaemonClient::connect_with_token(init_ep, Some(init_tok)).unwrap()
+    });
+    let list_details = |c: &blora_tui::daemon_client::DaemonClient| {
+        let c = c.clone();
+        let sid = session_id.clone();
+        agent_403_timed("list_agent_details", 20, move || c.list_agent_details(&sid))
+    };
     eprintln!("[agent_403] submitting run");
-    client
-        .submit_run(&session_id, "req_agent_403", "delegate a PTY test")
-        .unwrap();
+    let submit_client = client.clone();
+    let submit_sid = session_id.clone();
+    agent_403_timed("submit_run", 20, move || {
+        submit_client.submit_run(&submit_sid, "req_agent_403", "delegate a PTY test")
+    })
+    .unwrap();
     eprintln!("[agent_403] run submitted");
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = loop {
-        if let Some(agent) = client
-            .list_agent_details(&session_id)
+        if let Some(agent) = list_details(&client)
             .unwrap()
             .into_iter()
             .find(|agent| agent.status == "completed")
@@ -1700,13 +1722,30 @@ fn agent_403_pty() {
     std::fs::write(&discovery, serde_json::to_vec(&proxied).unwrap()).unwrap();
     proxy.deny_details();
     eprintln!("[agent_403] probing proxy health (expected 403 on details)");
-    let probe = blora_tui::daemon_client::DaemonClient::connect_with_token(
-        proxy.address,
-        Some(token.clone()),
-    );
+    let probe_addr = proxy.address;
+    let probe_tok = token.clone();
+    let probe_sid = session_id.clone();
+    let probe = agent_403_timed("probe 403 check", 25, move || {
+        eprintln!("[agent_403] probe: connect_with_token via proxy");
+        let client = match blora_tui::daemon_client::DaemonClient::connect_with_token(
+            probe_addr,
+            Some(probe_tok),
+        ) {
+            Ok(client) => client,
+            Err(e) => return Err(e),
+        };
+        eprintln!("[agent_403] probe: connected; calling list_agent_details");
+        let r = client.list_agent_details(&probe_sid);
+        eprintln!(
+            "[agent_403] probe: list_agent_details finished ok={}",
+            r.is_ok()
+        );
+        r
+    });
+    eprintln!("[agent_403] probe timed closure returned");
     assert!(
         matches!(
-            probe.and_then(|client| client.list_agent_details(&session_id)),
+            probe,
             Err(blora_tui::daemon_client::DaemonClientError::Http { status: 403, .. })
         ),
         "the 403 proxy must reject the session agent details request"
@@ -1814,8 +1853,7 @@ fn agent_403_pty() {
     eprintln!("[agent_403] resume submitted");
     assert_eq!(proxy.resume_requests(), 1);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !client
-        .list_agent_details(&session_id)
+    while !list_details(&client)
         .unwrap()
         .iter()
         .any(|agent| agent.status == "completed")

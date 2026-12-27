@@ -61,7 +61,7 @@ jobs:
         run: |
           if ! BLORA_BIN="$PWD/target/debug/blora" sh scripts/check-sdk-node.sh > node-sdk.log 2>&1; then
             cat node-sdk.log
-            python3 -c 't=open("node-sdk.log", errors="replace").read()[-1200:]; t="".join(c for c in t if c.isprintable() or c=="\n"); print("::error title=Node SDK failed::" + t.replace("%", "%25").replace("\n", "%0A"))'
+            python3 -c 't=open("node-sdk.log",errors="replace").read(); i=t.find("not ok "); e=t.find("\n# Subtest:",i+10) if i!=-1 else -1; t=(t[i:(e if e!=-1 else len(t))][:1300] if i!=-1 else t[-1200:]); t="".join(c for c in t if c.isprintable() or c=="\n"); print("::error title=Node SDK failed::"+t.replace("%","%25").replace("\n","%0A"))'
             exit 1
           fi
           cat node-sdk.log

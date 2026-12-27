@@ -113,25 +113,25 @@ jobs:
             cargo build --locked -p blora-cli
             if ($LASTEXITCODE -ne 0) { throw 'Windows CLI build failed' }
             $blora = (Resolve-Path 'target/debug/blora.exe').Path
-            $home = Join-Path $env:TEMP "blora-daemon-ci-$([guid]::NewGuid().ToString('N'))"
+            $daemonHome = Join-Path $env:TEMP "blora-daemon-ci-$([guid]::NewGuid().ToString('N'))"
             try {
-              & $blora --home $home daemon start --background --bind 127.0.0.1:0
+              & $blora --home $daemonHome daemon start --background --bind 127.0.0.1:0
               if ($LASTEXITCODE -ne 0) { throw 'Windows background daemon did not start' }
-              & $blora --home $home daemon status
+              & $blora --home $daemonHome daemon status
               if ($LASTEXITCODE -ne 0) { throw 'Windows daemon is not reachable after launcher exit' }
-              & $blora --home $home desktop status
+              & $blora --home $daemonHome desktop status
               if ($LASTEXITCODE -ne 0) { throw 'Windows desktop status command failed' }
-              & $blora --home $home daemon stop
+              & $blora --home $daemonHome daemon stop
               if ($LASTEXITCODE -ne 0) { throw 'Windows daemon did not stop' }
-              if (Test-Path (Join-Path $home 'daemon.json')) { throw 'Stale daemon discovery' }
-              if (Test-Path (Join-Path $home 'daemon.control')) { throw 'Stale daemon token' }
-              & $blora --home $home session list
+              if (Test-Path (Join-Path $daemonHome 'daemon.json')) { throw 'Stale daemon discovery' }
+              if (Test-Path (Join-Path $daemonHome 'daemon.control')) { throw 'Stale daemon token' }
+              & $blora --home $daemonHome session list
               if ($LASTEXITCODE -ne 0) { throw 'Windows daemon did not release the home lock' }
             } finally {
-              if (Test-Path (Join-Path $home 'daemon.json')) {
-                & $blora --home $home daemon stop --stop-running
+              if (Test-Path (Join-Path $daemonHome 'daemon.json')) {
+                & $blora --home $daemonHome daemon stop --stop-running
               }
-              if (Test-Path $home) { Remove-Item -Recurse -Force $home }
+              if (Test-Path $daemonHome) { Remove-Item -Recurse -Force $daemonHome }
             }
           } catch {
             $line = $_.InvocationInfo.ScriptLineNumber
