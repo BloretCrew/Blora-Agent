@@ -10,6 +10,7 @@ mod assets;
 mod attachments;
 mod auth_api;
 mod auth_policy;
+mod channels;
 mod client_state_api;
 mod connector;
 mod daemon_api;
@@ -229,7 +230,7 @@ fn app(state: AppState) -> Router {
 
 #[cfg(test)]
 fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
-    app_routes::build(state, instance_id)
+    app_routes::build(state, instance_id, None)
 }
 
 pub(crate) use auth_policy::{

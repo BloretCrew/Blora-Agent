@@ -5,15 +5,19 @@
 
 use super::*;
 use crate::{
-    AppState, agents_api, assets, attachments, auth_api, auth_policy, client_state_api, connector,
+    AppState, agents_api, assets, attachments, auth_api, auth_policy, channels, client_state_api, connector,
     daemon_api, github_oidc_api, marketplace_api, network_api, process_api, run_controls,
     session_clients, session_collection, session_controls, session_events, session_lifecycle_api,
     session_runs, system_api, tasks_api, teams_api, usage_api, websocket, workbench,
 };
 use axum::Router;
 
-pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
-    Router::new()
+pub(super) fn build(
+    state: AppState,
+    instance_id: Option<String>,
+    channels_mgr: Option<std::sync::Arc<channels::ChannelManager>>,
+) -> Router {
+    let mut router = Router::new()
         .merge(workbench::routes())
         .merge(connector::routes())
         .route(
@@ -156,7 +160,11 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(marketplace_api::marketplace).post(marketplace_api::install_market_plugin),
         )
         .route("/ws", get(websocket::upgrade))
-        .merge(terminal_routes())
+        .merge(terminal_routes());
+    if let Some(mgr) = channels_mgr {
+        router = router.merge(channels::routes(mgr));
+    }
+    router
         .layer(CorsLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

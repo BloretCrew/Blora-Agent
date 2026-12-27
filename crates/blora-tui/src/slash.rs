@@ -323,6 +323,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "system",
     ),
     cmd(
+        "channels",
+        &["im"],
+        "",
+        "管理微信 / 飞书 / 企微 / iMessage 渠道与配对审批",
+        "system",
+    ),
+    cmd(
         "settings",
         &[],
         "[key=value]",

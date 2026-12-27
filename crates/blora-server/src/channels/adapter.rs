@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! Platform adapter contract shared by all IM integrations.
+
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatType {
+    Dm,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatTarget {
+    pub chat_id: String,
+    pub thread_id: Option<String>,
+    /// Last inbound message id (or req_id) usable for threaded reply.
+    pub reply_anchor_message_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InboundMessage {
+    pub channel_id: String,
+    pub platform: String,
+    pub chat_id: String,
+    pub chat_type: ChatType,
+    pub thread_id: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub message_id: String,
+    pub text: String,
+    pub reply_to_message_id: Option<String>,
+    pub mentioned_bot: bool,
+}
+
+impl InboundMessage {
+    pub fn target(&self) -> ChatTarget {
+        let anchor = self
+            .reply_to_message_id
+            .clone()
+            .or_else(|| Some(self.message_id.clone()));
+        ChatTarget {
+            chat_id: self.chat_id.clone(),
+            thread_id: self.thread_id.clone(),
+            reply_anchor_message_id: anchor,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ChannelEvent {
+    Message(InboundMessage),
+    ApprovalDecision {
+        channel_id: String,
+        approval_id: String,
+        user_id: String,
+        allow: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SendReceipt {
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterError {
+    pub message: String,
+    pub retryable: bool,
+    pub session_expired: bool,
+}
+
+impl std::fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl AdapterError {
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            session_expired: false,
+        }
+    }
+
+    pub fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            session_expired: false,
+        }
+    }
+
+    pub fn expired(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            session_expired: true,
+        }
+    }
+
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::fatal(message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelState {
+    Stopped,
+    Starting,
+    Online,
+    Reconnecting,
+    Error,
+}
+
+impl ChannelState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Online => "online",
+            Self::Reconnecting => "reconnecting",
+            Self::Error => "error",
+        }
+    }
+}
+
+pub struct AdapterRunContext {
+    pub channel_id: String,
+    pub daemon_base: String,
+    pub inbound: mpsc::Sender<ChannelEvent>,
+    pub stop: watch::Receiver<bool>,
+    pub status: Arc<dyn Fn(ChannelState, Option<String>) + Send + Sync>,
+}
+
+impl Clone for AdapterRunContext {
+    fn clone(&self) -> Self {
+        Self {
+            channel_id: self.channel_id.clone(),
+            daemon_base: self.daemon_base.clone(),
+            inbound: self.inbound.clone(),
+            stop: self.stop.clone(),
+            status: self.status.clone(),
+        }
+    }
+}
+
+impl AdapterRunContext {
+    pub fn set_status(&self, state: ChannelState, error: Option<String>) {
+        (self.status)(state, error);
+    }
+}
+
+pub struct ApprovalPrompt {
+    pub approval_id: String,
+    pub capability: String,
+    pub summary: String,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Unified platform adapter. Implementations must be `Send + Sync` with interior mutability.
+pub trait ChannelAdapter: Send + Sync {
+    fn max_message_length(&self) -> usize {
+        4000
+    }
+
+    fn supports_editing(&self) -> bool {
+        false
+    }
+
+    fn split_paragraphs(&self) -> bool {
+        false
+    }
+
+    fn strip_markdown(&self) -> bool {
+        false
+    }
+
+    fn run<'a>(
+        &'a self,
+        ctx: AdapterRunContext,
+    ) -> BoxFuture<'a, Result<(), AdapterError>>;
+
+    fn send_text<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        text: &'a str,
+        reply_to: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>>;
+
+    fn edit_text<'a>(
+        &'a self,
+        _target: &'a ChatTarget,
+        _message_id: &'a str,
+        _text: &'a str,
+        _finalize: bool,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::unsupported("message editing not supported")) })
+    }
+
+    fn send_typing<'a>(&'a self, _target: &'a ChatTarget, _typing: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn send_approval_prompt<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        prompt: &'a ApprovalPrompt,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        Box::pin(async move {
+            let text = format!(
+                "🔐 工具调用审批（{id_short}）\n能力：{cap}\n内容：{summary}\n\n回复 /approve 批准，或 /deny 拒绝（多个待审批时可用 /approve {id_full}）。",
+                id_short = short_id(&prompt.approval_id),
+                id_full = prompt.approval_id,
+                cap = prompt.capability,
+                summary = truncate(&prompt.summary, 600),
+            );
+            self.send_text(target, &text, None).await
+        })
+    }
+
+    /// Stop long-lived resources / unregister webhooks before shutdown.
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+pub fn short_id(id: &str) -> String {
+    if id.len() <= 10 {
+        id.to_owned()
+    } else {
+        id.chars().take(8).collect()
+    }
+}
+
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Split text into UTF-8-safe chunks of at most `max_chars` characters, preferring paragraph/newline breaks.
+pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 {
+        return vec![text.to_owned()];
+    }
+    if text.chars().count() <= max_chars {
+        return if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![text.to_owned()]
+        };
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.chars().count() > max_chars {
+        let byte_limit: usize = rest.chars().take(max_chars).map(char::len_utf8).sum();
+        let slice = &rest[..byte_limit];
+        let cut_at = slice
+            .rfind("\n\n")
+            .map(|pos| pos + 2)
+            .or_else(|| slice.rfind('\n').map(|pos| pos + 1))
+            .filter(|pos| *pos > byte_limit / 4)
+            .unwrap_or(byte_limit);
+        let piece = rest[..cut_at].trim_end();
+        if !piece.is_empty() {
+            out.push(piece.to_owned());
+        }
+        rest = rest[cut_at..].trim_start_matches('\n');
+    }
+    let tail = rest.trim_end();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_text_respects_char_limit_and_paragraphs() {
+        let s = format!("{}\n\n{}", "甲".repeat(40), "乙".repeat(40));
+        let parts = chunk_text(&s, 50);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.chars().count() <= 50));
+    }
+}

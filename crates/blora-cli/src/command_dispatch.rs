@@ -25,7 +25,8 @@ pub(crate) fn dispatch(
         | Commands::Plugin { .. }
         | Commands::Memory { .. }
         | Commands::Github { .. }
-        | Commands::Connect { .. } => unreachable!(),
+        | Commands::Connect { .. }
+        | Commands::Channels { .. } => unreachable!(),
         Commands::Task { command } => task_commands::dispatch(&runtime, command)?,
         Commands::Agent { .. } => {
             unreachable!("agent commands are dispatched via DaemonClient")

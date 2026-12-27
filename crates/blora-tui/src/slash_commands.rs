@@ -246,6 +246,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         "keymap" => panel("keymap", slash::keymap_text()),
         "theme" => apply_theme(args),
         "connect" => SlashOutcome::ConnectDialog,
+        "channels" => SlashOutcome::ChannelsDialog,
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
         "settings" => {
             let previous_permission = *permission_mode;

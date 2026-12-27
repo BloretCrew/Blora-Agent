@@ -119,7 +119,7 @@ pub fn access_token_path(home: &Path) -> PathBuf {
     home.join(ACCESS_TOKEN_FILE)
 }
 
-fn reject_symlink_or_nonfile(path: &Path, label: &str) -> io::Result<bool> {
+pub(crate) fn reject_symlink_or_nonfile(path: &Path, label: &str) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             Err(io::Error::new(
@@ -240,7 +240,7 @@ pub fn daemon_access_token_preview(token: &str) -> String {
     format!("{prefix}…{suffix}")
 }
 
-fn write_private_atomic(home: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_atomic(home: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let temporary = home.join(format!(
         ".{}.{}.tmp",

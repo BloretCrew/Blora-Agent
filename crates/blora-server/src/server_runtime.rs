@@ -144,6 +144,12 @@ where
         }
     });
     let runtime_for_shutdown = runtime.clone();
+    let channels_root = blora_types::channels::ChannelStore::default_root(connector_home.as_deref());
+    let channels_base = if bind.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", bind.port())
+    } else {
+        format!("http://{bind}")
+    };
     let state = AppState {
         runtime,
         workspace,
@@ -174,6 +180,26 @@ where
         })),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
+    let channels_mgr = crate::channels::ChannelManager::new(
+        channels_root,
+        state.workspace.clone(),
+        channels_base,
+    );
+    let channels_mgr_start = channels_mgr.clone();
+    let state_for_channels = state.clone();
+    let channels_start_task = tokio::spawn(async move {
+        channels_mgr_start.start_all(state_for_channels).await;
+    });
+    let channels_mgr_stop = channels_mgr.clone();
+    let mut channels_stop_rx = shutdown_rx.clone();
+    let channels_stop_watcher = tokio::spawn(async move {
+        loop {
+            if *channels_stop_rx.borrow() || channels_stop_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        channels_mgr_stop.stop_all().await;
+    });
     tracing::info!(
         "listening on {}",
         listener.local_addr().map_err(|err| err.to_string())?
@@ -202,7 +228,7 @@ where
             _ = async { let _ = shutdown_rx.wait_for(|stopping| *stopping).await; } => {},
         }
     };
-    let router = app_routes::build(state.clone(), instance_id);
+    let router = app_routes::build(state.clone(), instance_id, Some(channels_mgr.clone()));
     let result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -214,6 +240,9 @@ where
     let _ = pump.await;
     state.connector.stop_active();
     let _ = connector_task.await;
+    channels_stop_watcher.abort();
+    channels_mgr.stop_all().await;
+    let _ = channels_start_task.await;
     if !daemon_mode {
         runtime_for_shutdown.request_subagent_shutdown();
         let stopped = tokio::time::timeout(Duration::from_secs(30), async {

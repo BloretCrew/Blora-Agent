@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! IM channel management, pairing, and onboarding endpoints on the daemon.
+
+use super::{DaemonClient, DaemonClientError, encode_query_component};
+use blora_types::channels::{
+    ChannelConfig, ChannelStatusInfo, PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
+};
+use serde_json::Value;
+
+fn require_channels_capability(client: &DaemonClient) -> Result<(), DaemonClientError> {
+    if client.supports("channels.manage") {
+        Ok(())
+    } else {
+        Err(DaemonClientError::UnsupportedCapability {
+            capability: "channels.manage",
+        })
+    }
+}
+
+impl DaemonClient {
+    pub fn channels_list(&self) -> Result<Vec<ChannelStatusInfo>, DaemonClientError> {
+        require_channels_capability(self)?;
+        let value: Value = self.get_json("/api/channels")?;
+        if let Some(items) = value.get("channels").and_then(Value::as_array) {
+            Ok(items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect())
+        } else {
+            serde_json::from_value(value).map_err(|err| DaemonClientError::Decode(err.to_string()))
+        }
+    }
+
+    pub fn channel_create(
+        &self,
+        cfg: &ChannelConfig,
+    ) -> Result<ChannelStatusInfo, DaemonClientError> {
+        require_channels_capability(self)?;
+        let body = serde_json::to_value(cfg).unwrap_or(Value::Null);
+        self.post_json("/api/channels", &body)
+    }
+
+    pub fn channel_update(
+        &self,
+        id: &str,
+        cfg: &ChannelConfig,
+    ) -> Result<ChannelStatusInfo, DaemonClientError> {
+        require_channels_capability(self)?;
+        let body = serde_json::to_value(cfg).unwrap_or(Value::Null);
+        self.put_json(&format!("/api/channels/{}", encode_query_component(id)), &body)
+    }
+
+    pub fn channel_delete(&self, id: &str) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.delete_json(&format!("/api/channels/{}", encode_query_component(id)))
+    }
+
+    pub fn channel_action(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<ChannelStatusInfo, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_empty_json(&format!(
+            "/api/channels/{}/{}",
+            encode_query_component(id),
+            encode_query_component(action)
+        ))
+    }
+
+    pub fn weixin_qr_start(
+        &self,
+        channel_id: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<QrLoginStartResponse, DaemonClientError> {
+        if !self.supports("channels.weixin_qr") {
+            return Err(DaemonClientError::UnsupportedCapability {
+                capability: "channels.weixin_qr",
+            });
+        }
+        self.post_json(
+            "/api/channels/weixin/qr/start",
+            &serde_json::json!({ "channelId": channel_id, "baseUrl": base_url }),
+        )
+    }
+
+    pub fn weixin_qr_status(
+        &self,
+        login_id: &str,
+    ) -> Result<QrLoginStatusResponse, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/channels/weixin/qr/{}",
+            encode_query_component(login_id)
+        ))
+    }
+
+    pub fn feishu_onboard_start(
+        &self,
+        channel_id: Option<&str>,
+        accounts_base_url: Option<&str>,
+    ) -> Result<QrLoginStartResponse, DaemonClientError> {
+        self.post_json(
+            "/api/channels/feishu/onboard/start",
+            &serde_json::json!({ "channelId": channel_id, "accountsBaseUrl": accounts_base_url }),
+        )
+    }
+
+    pub fn feishu_onboard_status(
+        &self,
+        login_id: &str,
+    ) -> Result<QrLoginStatusResponse, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/channels/feishu/onboard/{}",
+            encode_query_component(login_id)
+        ))
+    }
+
+    pub fn channels_pairing_list(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<PairingSnapshot, DaemonClientError> {
+        require_channels_capability(self)?;
+        let path = match channel_id {
+            Some(id) => format!(
+                "/api/channels/pairing?channelId={}",
+                encode_query_component(id)
+            ),
+            None => "/api/channels/pairing".to_owned(),
+        };
+        self.get_json(&path)
+    }
+
+    pub fn channels_pairing_approve(
+        &self,
+        channel_id: &str,
+        code_or_user: &str,
+    ) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/pairing/approve",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "codeOrUser": code_or_user,
+            }),
+        )
+    }
+
+    pub fn channels_pairing_revoke(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+    ) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/pairing/revoke",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "userId": user_id,
+            }),
+        )
+    }
+}

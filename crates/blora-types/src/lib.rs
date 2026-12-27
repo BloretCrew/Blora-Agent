@@ -5,6 +5,7 @@
 
 mod actor;
 mod cancel;
+pub mod channels;
 pub mod daemon_network;
 mod error;
 mod harness;

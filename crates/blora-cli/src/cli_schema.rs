@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use blora_runtime::PermissionMode;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::startup::parse_permission;
 use crate::{
@@ -222,6 +222,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ConnectCommands,
     },
+    /// 管理 IM 渠道（微信、飞书、企业微信、iMessage）与配对审批。
+    Channels {
+        #[command(subcommand)]
+        command: ChannelsCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -337,9 +342,131 @@ pub(crate) enum ConnectCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum ChannelsCommands {
+    /// 列出渠道配置与运行状态（daemon 未运行时显示本地配置）。
+    List,
+    /// 同 list，查看渠道运行状态。
+    Status,
+    /// 新增渠道；weixin 默认进入扫码登录，feishu 可加 --qr 扫码建应用。
+    Add(Box<AddChannelArgs>),
+    /// 微信扫码登录（新建或给指定渠道 id 重新扫码）。
+    QrWeixin {
+        /// 渠道 id（省略时自动分配，已存在同名则新建后缀 id）。
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// 启动渠道。
+    Start { id: String },
+    /// 停止渠道。
+    Stop { id: String },
+    /// 重启渠道。
+    Restart { id: String },
+    /// 启用并启动渠道。
+    Enable { id: String },
+    /// 停用并停止渠道。
+    Disable { id: String },
+    /// 删除渠道（需加 --yes 确认）。
+    Remove {
+        id: String,
+        /// 确认删除。
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 管理私聊配对码审批与已授权用户。
+    Pairing {
+        #[command(subcommand)]
+        command: PairingCommands,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AddChannelArgs {
+    /// 平台类型。
+    #[arg(value_parser = ["weixin", "feishu", "wecom", "bluebubbles"])]
+    pub(crate) platform: String,
+    /// 自定义渠道 id（字母、数字、-、_）。
+    #[arg(long)]
+    pub(crate) id: Option<String>,
+    /// 渠道显示名称。
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+    /// 绑定工作区路径。
+    #[arg(long)]
+    pub(crate) workspace: Option<String>,
+    /// 私聊策略：pairing / allowlist / open / disabled（默认 pairing）。
+    #[arg(long)]
+    pub(crate) dm_policy: Option<String>,
+    /// 群聊策略：disabled / mention / allowlist / open / pairing（默认 disabled）。
+    #[arg(long)]
+    pub(crate) group_policy: Option<String>,
+    /// 允许的用户 ID，可重复传入或用逗号分隔。
+    #[arg(long)]
+    pub(crate) allowed_user: Vec<String>,
+    /// 允许所有用户私聊（谨慎开启）。
+    #[arg(long)]
+    pub(crate) allow_all_users: bool,
+    /// 飞书 App ID（也可用环境变量 BLORA_FEISHU_APP_ID / FEISHU_APP_ID）。
+    #[arg(long)]
+    pub(crate) app_id: Option<String>,
+    /// 飞书 App Secret（也可用环境变量 BLORA_FEISHU_APP_SECRET / FEISHU_APP_SECRET）。
+    #[arg(long)]
+    pub(crate) app_secret: Option<String>,
+    /// 飞书域名：feishu 或 lark（默认 feishu）。
+    #[arg(long)]
+    pub(crate) domain: Option<String>,
+    /// 飞书扫码免填 App ID 一键创建并授权应用（需要 daemon 运行）。
+    #[arg(long)]
+    pub(crate) qr: bool,
+    /// 企业微信 AI Bot 的 botId（也可用 BLORA_WECOM_BOT_ID）。
+    #[arg(long)]
+    pub(crate) bot_id: Option<String>,
+    /// 企业微信 AI Bot 的 secret（也可用 BLORA_WECOM_SECRET）。
+    #[arg(long)]
+    pub(crate) secret: Option<String>,
+    /// BlueBubbles 服务器地址（也可用 BLORA_BLUEBUBBLES_SERVER_URL）。
+    #[arg(long)]
+    pub(crate) server_url: Option<String>,
+    /// BlueBubbles 密码（也可用 BLORA_BLUEBUBBLES_PASSWORD）。
+    #[arg(long)]
+    pub(crate) password: Option<String>,
+    /// BlueBubbles 回调公网/可达基础地址（用于接收消息 webhook）。
+    #[arg(long)]
+    pub(crate) webhook_base_url: Option<String>,
+    /// BlueBubbles webhook 本地监听地址，格式 host:port。
+    #[arg(long)]
+    pub(crate) webhook_listen: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PairingCommands {
+    /// 查看待批准配对请求与已批准用户。
+    List {
+        /// 只查看指定渠道 id 的配对记录。
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// 批准配对：传入 8 位配对码或待批准的用户 ID。
+    Approve {
+        /// 渠道 id。
+        channel_id: String,
+        /// 8 位配对码或用户 ID。
+        code_or_user: String,
+    },
+    /// 撤销某用户的渠道访问授权。
+    Revoke {
+        /// 渠道 id。
+        channel_id: String,
+        /// 用户 ID。
+        user_id: String,
+    },
+}
+
 #[cfg(test)]
 mod connect_tests {
-    use super::{Cli, Commands, ConnectCommands};
+    use super::{
+        AddChannelArgs, ChannelsCommands, Cli, Commands, ConnectCommands, PairingCommands,
+    };
     use clap::Parser;
 
     #[test]
@@ -410,5 +537,88 @@ mod connect_tests {
         let cli = Cli::try_parse_from(["blora"]).unwrap();
         assert_eq!(cli.recap_option(), None);
         assert!(Cli::try_parse_from(["blora", "--recap", "--no-recap"]).is_err());
+    }
+
+    #[test]
+    fn parses_channels_add_and_login() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "channels",
+            "add",
+            "feishu",
+            "--app-id",
+            "cli_xxx",
+            "--app-secret",
+            "secret-yyy",
+            "--domain",
+            "lark",
+            "--allowed-user",
+            "ou_a,ou_b",
+            "--allowed-user",
+            "ou_c",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Add(boxed_args),
+        }) = cli.command
+        else {
+            panic!("expected channels add feishu");
+        };
+        let AddChannelArgs {
+            platform,
+            app_id,
+            app_secret,
+            domain,
+            allowed_user,
+            ..
+        } = *boxed_args;
+        assert_eq!(platform, "feishu");
+        assert_eq!(app_id.as_deref(), Some("cli_xxx"));
+        assert_eq!(app_secret.as_deref(), Some("secret-yyy"));
+        assert_eq!(domain.as_deref(), Some("lark"));
+        assert_eq!(allowed_user, vec!["ou_a,ou_b", "ou_c"]);
+
+        let cli =
+            Cli::try_parse_from(["blora", "channels", "qr-weixin", "--id", "wx-home"]).unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::QrWeixin { id },
+        }) = cli.command
+        else {
+            panic!("expected channels qr-weixin");
+        };
+        assert_eq!(id.as_deref(), Some("wx-home"));
+
+        assert!(Cli::try_parse_from(["blora", "channels", "add", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_channels_pairing_and_lifecycle() {
+        let cli =
+            Cli::try_parse_from(["blora", "channels", "pairing", "approve", "c1", "ABCDEFGH"])
+                .unwrap();
+        let Some(Commands::Channels {
+            command:
+                ChannelsCommands::Pairing {
+                    command:
+                        PairingCommands::Approve {
+                            channel_id,
+                            code_or_user,
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected channels pairing approve");
+        };
+        assert_eq!(channel_id, "c1");
+        assert_eq!(code_or_user, "ABCDEFGH");
+
+        let cli = Cli::try_parse_from(["blora", "channels", "remove", "c1"]).unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Remove { yes, .. },
+        }) = cli.command
+        else {
+            panic!("expected channels remove");
+        };
+        assert!(!yes);
     }
 }

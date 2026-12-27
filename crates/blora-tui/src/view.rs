@@ -64,6 +64,7 @@ mod session_dialogs;
 mod session_picker;
 pub(super) use session_picker::{render_folder_picker, render_project_picker};
 mod connect_dialog;
+mod channels_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
 pub(super) use session_dialogs::{
@@ -79,6 +80,10 @@ pub(crate) use crate::git_status::{git_graph_commit_hash, git_primary_action};
 pub(super) use connect_dialog::render_connect_dialog;
 pub use connect_dialog::{
     ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectSection, ConnectWizardStep,
+};
+#[allow(unused_imports)]
+pub use channels_dialog::{
+    ChannelsDialog, ChannelsMode, ChannelsTab, FormField, render_channels_dialog,
 };
 pub(super) use dialog_render::{
     paint_dialog_frame, render_add_provider_dialog, render_git_dialog, render_passport_dialog,
@@ -163,7 +168,7 @@ pub fn draw(
     frame_renderer::draw(frame, model, transcript_cache)
 }
 
-pub use hit::{AddProviderAction, ConnectAction, HintAction, Hit};
+pub use hit::{AddProviderAction, ChannelsAction, ConnectAction, HintAction, Hit};
 pub(super) use modal_layer::render_layer;
 
 #[cfg(test)]
@@ -355,6 +360,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -504,6 +510,7 @@ mod tests {
                 add_provider_dialog: None,
                 theme_dialog: None,
                 connect_dialog: None,
+                channels_dialog: None,
                 context_dialog: None,
                 settings_dialog: None,
                 harness_dialog: None,
@@ -591,6 +598,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -724,6 +732,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -1462,6 +1471,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -1734,6 +1744,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -3917,6 +3928,7 @@ mod tests {
             add_provider_dialog: None,
             theme_dialog: None,
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -4399,6 +4411,7 @@ mod dialog_layer_tests {
             add_provider_dialog: None,
             theme_dialog: Some(&theme_dlg),
             connect_dialog: None,
+            channels_dialog: None,
             context_dialog: None,
             settings_dialog: Some(&settings),
             harness_dialog: None,

@@ -7,7 +7,7 @@ use crate::cli_schema::{Cli, Commands};
 use crate::session_commands::SessionCommands;
 use crate::state_commands::{open_store, resolve_home};
 use crate::{
-    acp, agent_commands, command_dispatch, connect_commands, daemon, daemon_commands,
+    acp, agent_commands, channels_commands, command_dispatch, connect_commands, daemon, daemon_commands,
     daemon_session_commands, desktop_commands, github, memory_commands, permission_commands,
     plugin_commands, run_commands, session_commands, state_commands, tui_commands, usage_commands,
     user_commands, web_service,
@@ -89,6 +89,9 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Connect { command }) => {
             connect_commands::dispatch(cli.home.as_deref(), &command)
+        }
+        Some(Commands::Channels { command }) => {
+            channels_commands::dispatch(cli.home.as_deref(), &command)
         }
         Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;

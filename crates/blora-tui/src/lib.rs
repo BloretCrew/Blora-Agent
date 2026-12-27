@@ -79,6 +79,7 @@ mod slash_support;
 pub(crate) use slash_commands::split_slash;
 use slash_commands::{SlashContext, slash};
 mod connect_wizard;
+mod channels_wizard;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
@@ -141,6 +142,7 @@ fn run_main(
     let mut add_provider_dialog: Option<view::AddProviderDialog> = None;
     let mut theme_dialog: Option<view::ThemeDialog> = None;
     let mut connect_dialog: Option<view::ConnectDialog> = None;
+    let mut channels_dialog: Option<view::ChannelsDialog> = None;
     let mut settings_dialog: Option<view::SettingsDialog> = None;
     let mut harness_dialog: Option<view::HarnessDialog> = None;
     let mut mcp_dialog: Option<view::McpDialog> = None;
@@ -161,6 +163,7 @@ fn run_main(
     provider_jobs.attach_daemon(client.clone());
     provider_jobs.set_wake(background_wake_sender.clone());
     connect_wizard::set_connector_wake(background_wake_sender.clone());
+    channels_wizard::set_channels_wake(background_wake_sender.clone());
     // CrewRouter account state drives the default provider and identity label.
     let preferences: &dyn display_preferences::DisplayPreferencesBackend =
         match (runtime, client.as_ref()) {
@@ -436,6 +439,15 @@ fn run_main(
                 status = message;
                 needs_redraw = true;
             }
+            let channels_service =
+                channels_wizard::service_channels_dialog(channels_dialog.as_mut(), client.as_ref());
+            if channels_service.changed {
+                needs_redraw = true;
+            }
+            if let Some(message) = channels_service.status {
+                status = message;
+                needs_redraw = true;
+            }
             if let Some(saved) = provider_drain.saved {
                 let workspace_key = sessions
                     .get(index)
@@ -490,6 +502,7 @@ fn run_main(
                 add_provider: add_provider_dialog.is_some(),
                 theme: theme_dialog.is_some(),
                 connect: connect_dialog.is_some(),
+                channels: channels_dialog.is_some(),
                 provider: provider_dialog.is_some(),
                 context: context_dialog.is_some(),
                 harness: harness_dialog.is_some(),
@@ -884,6 +897,9 @@ fn run_main(
                 || connect_dialog
                     .as_ref()
                     .is_some_and(|dialog| dialog.animating())
+                || channels_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.animating())
                 || session_picker
                     .as_ref()
                     .is_some_and(|picker| picker.searching);
@@ -936,6 +952,7 @@ fn run_main(
                                 add_provider_dialog: add_provider_dialog.as_ref(),
                                 theme_dialog: theme_dialog.as_ref(),
                                 connect_dialog: connect_dialog.as_ref(),
+                                channels_dialog: channels_dialog.as_ref(),
                                 settings_dialog: settings_dialog.as_ref(),
                                 harness_dialog: harness_dialog.as_ref(),
                                 mcp_dialog: mcp_dialog.as_ref(),
@@ -1226,6 +1243,7 @@ fn run_main(
                                 scope,
                                 theme_dialog: &mut theme_dialog,
                                 connect_dialog: &mut connect_dialog,
+                                channels_dialog: &mut channels_dialog,
                                 permission_dialog: &mut permission_dialog,
                                 display_preferences: preferences,
                                 harness_dialog: &mut harness_dialog,
@@ -1330,7 +1348,12 @@ fn run_main(
                 let mut pending_submit = None;
                 match event {
                     Event::Paste(text) => {
-                        route_paste(
+                        if top_dialog == Some(DialogId::Channels) {
+                            if let Some(dialog) = channels_dialog.as_mut() {
+                                channels_wizard::paste_text(dialog, &text);
+                            }
+                        } else {
+                            route_paste(
                             top_dialog,
                             &text,
                             PasteTargets {
@@ -1347,6 +1370,7 @@ fn run_main(
                             &session_coordinator,
                             &sessions,
                         );
+                        }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         let panel_owns_backtab = right_panel.backtab_owned_by_panel();
@@ -1447,6 +1471,7 @@ fn run_main(
                                 add_provider_dialog: &mut add_provider_dialog,
                                 theme_dialog: &mut theme_dialog,
                                 connect_dialog: &mut connect_dialog,
+                                channels_dialog: &mut channels_dialog,
                                 provider_dialog: &mut provider_dialog,
                                 context_dialog: &mut context_dialog,
                                 mcp_dialog: &mut mcp_dialog,
@@ -1495,6 +1520,15 @@ fn run_main(
                             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                                 use input_routing::{WheelAction, WheelDialogs, route_wheel};
 
+                                if top_dialog == Some(DialogId::Channels) {
+                                    if let Some(dialog) = channels_dialog.as_mut() {
+                                        channels_wizard::scroll_channels_dialog(
+                                            dialog,
+                                            mouse.kind == MouseEventKind::ScrollUp,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 match route_wheel(
                                     top_dialog,
                                     &hits,
@@ -1620,6 +1654,17 @@ fn run_main(
                             }
                             MouseEventKind::Down(MouseButton::Left) => {
                                 let hit = hits.hit(mouse.column, mouse.row);
+                                if top_dialog == Some(DialogId::Channels)
+                                    && channels_wizard::dispatch_pointer(
+                                        top_dialog,
+                                        &mut channels_dialog,
+                                        hit.as_ref(),
+                                        &mut status,
+                                        client.as_ref(),
+                                    )
+                                {
+                                    continue;
+                                }
                                 match main_pointer::dispatch(main_pointer::PointerContext {
                                     runtime,
                                     scope,
@@ -1810,6 +1855,7 @@ fn run_main(
                                     logged_in,
                                     theme_dialog: &mut theme_dialog,
                                     connect_dialog: &mut connect_dialog,
+                                    channels_dialog: &mut channels_dialog,
                                     account_logged_in: &mut account_logged_in,
                                     account_username: &mut account_username,
                                     account_needs_login: &mut account_needs_login,

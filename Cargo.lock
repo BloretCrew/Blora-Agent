@@ -518,6 +518,7 @@ dependencies = [
  "clap",
  "dirs 6.0.0",
  "fs4",
+ "qrcode",
  "serde",
  "serde_json",
  "tempfile",
@@ -812,6 +813,7 @@ dependencies = [
  "chrono",
  "nix 0.29.0",
  "portable-pty",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -907,6 +909,7 @@ dependencies = [
  "memchr",
  "nix 0.29.0",
  "portable-pty",
+ "qrcode",
  "ratatui",
  "regex",
  "serde",
@@ -927,6 +930,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "uuid",
@@ -1633,7 +1637,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3978,6 +3982,15 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+dependencies = [
+ "image",
+]
 
 [[package]]
 name = "quick-error"

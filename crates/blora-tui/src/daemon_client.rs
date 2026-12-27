@@ -9,6 +9,7 @@ use serde_json::Value;
 
 mod account_api;
 mod agent_api;
+mod channels_api;
 mod connection;
 mod connector_api;
 mod dto;

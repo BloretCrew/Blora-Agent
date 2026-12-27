@@ -5,6 +5,7 @@
 
 mod acp;
 mod agent_commands;
+mod channels_commands;
 mod cli_schema;
 mod command_dispatch;
 mod connect_commands;
