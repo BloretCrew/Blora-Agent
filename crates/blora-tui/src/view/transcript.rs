@@ -2958,6 +2958,9 @@ mod tests {
                 guide: Some("写<@openid>提及".to_owned()),
                 dm_authorized: false,
                 is_owner: false,
+                sender_role: None,
+                chat_name: None,
+                chat_member_count: None,
             };
             proj.transcript.push(blora_session::TranscriptItem::User {
                 text: blora_types::im_sender::encode_prompt(&meta, body),

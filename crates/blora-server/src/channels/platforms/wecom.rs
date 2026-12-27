@@ -134,6 +134,9 @@ pub(crate) fn parse_wecom_frame(
             Some(req_id)
         },
         mentioned_bot,
+        sender_role: None,
+        chat_name: None,
+        chat_member_count: None,
     })
 }
 

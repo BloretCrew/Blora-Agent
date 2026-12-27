@@ -143,6 +143,9 @@ pub(crate) fn parse_webhook(
         text,
         reply_to_message_id: None,
         mentioned_bot,
+        sender_role: None,
+        chat_name: None,
+        chat_member_count: None,
     })
 }
 

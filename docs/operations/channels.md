@@ -239,12 +239,13 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - **QQ 单聊（C2C）**：响应 `C2C_MESSAGE_CREATE`，走标准 `dmPolicy`（默认 `pairing`，陌生人收到 8 位配对码，管理员用 `blora channels pairing approve` 或 Web/TUI 批准）。会话运行模式为 `Mode::Agent`。
    - **ID 说明**：QQ 官方 OpenAPI 返回的是 OpenID 而不是 QQ 号——群 ID 是 `group_openid`（32 位左右的字符串），发言人在群内标识是 `member_openid`，私聊用户标识是 `user_openid`，白名单与群白名单均填对应 OpenID。群内会话按 `(group_openid, member_openid)` 隔离成员上下文。
    - 消息去重按 `id` + `message_scene.ext` 中的 `msg_idx` 去重，并自动过滤机器人自己（`author.bot = true`）与「戳一戳」（`message_type = 104`）消息。
+   - **群资料与群状态事件**：群聊首次收到消息时调用 `GET /v2/groups/{group_openid}/info`（缓存 10 分钟）取 `group_name` 与 `group_member_num`，连同发送者 `author.member_role`（`member`/`admin`/`owner`）写入 `<im-meta>` 与会话 IM 上下文。网关在 `1<<25` 下推送的 `GROUP_ADD_ROBOT` / `GROUP_DEL_ROBOT`、`GROUP_BOT_RECV_SCOPE_CHANGE`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE`、`GROUP_MEMBER_ROLE_CHANGE`、`FRIEND_ADD` / `FRIEND_DEL`（含 `scene` / `scene_param`）、`C2C_MSG_RECEIVE` / `C2C_MSG_REJECT`、`SUBSCRIBE_MESSAGE_STATUS` 会按结构化字段记录日志（旧事件 `GROUP_MSG_RECEIVE` / `GROUP_MSG_REJECT` 官方已下线并合并到 `GROUP_BOT_RECV_SCOPE_CHANGE`）。
 4. **回复方式与官方限制**：
    - **发消息地址**：群聊 `POST /v2/groups/{group_openid}/messages`，私聊 `POST /v2/users/{user_openid}/messages`；使用纯文本 `msg_type: 0`（不依赖 Markdown 模板审核权限），单条按段落切分（单段 ≤1600 字，避免触发 `40054007` 超长限制）。
    - **被动回复优先**：携带用户消息 `msg_id` 并自动递增 `msg_seq`（官方限制：单聊每条消息 60 分钟内最多被动回复 4 次、群聊默认 5 次，本框架保留 1 次余量给后续交互）。当遇到 `msg_id` 过期/无效/被动回复次数耗尽（`40034005`、`304103`、`40034128`、`40034024` 等），或长任务跑完后 `msg_seq` 已用满，**自动去掉 `msg_id` 转为官方主动消息发送兜底**。
    - **主动消息注意**：主动消息受 QQ 官方频控（如单关系维度 20 条/分钟、1000 条/天）与用户「允许接收主动消息」开关限制；若用户关闭推送返回 `40054013`（用户拒收）或群未开启主动发言开关返回 `40034105`，不会无限重试。部分场景禁发 URL（`40054010`）时会自动剔除裸链接重试一次。
    - **不支持编辑/群聊流式**：QQ 群消息不支持流式参数与消息原地编辑，因此默认等 Agent 完整生成后再分段发送；私聊任务执行期间会节流发送官方「输入中」状态（`msg_type = 6` `input_notify`）。需要工具审批时回复 `/approve` 或 `/deny`。
-   - **富上下文入站**：用户发来的图片/文件附件 URL（自动补全 `https:` 前缀）与文件名、MIME 类型，以及语音消息的 `asr_refer_text` 转写文本、引用消息（`message_type=103`）正文都会整理进提示文本交给 Agent，Agent 可按需在工作区下载或分析。
+   - **富上下文入站**：用户发来的图片/视频/文件附件 URL（自动补全 `https:` 前缀）、文件名、MIME 类型、宽高与大小，以及语音消息的 `asr_refer_text` 转写文本、`voice_wav_url` 转码地址、结构化卡片（`ark_data` 的类型/标题/描述/链接/来源/标签/昵称/地址）、引用消息（`message_type=103`，含嵌套 `msg_elements`）正文都会整理进提示文本交给 Agent，Agent 可按需在工作区下载或分析。
 5. **常见报错排查**：
    - `code=100016`（获取凭证失败）：AppID 或 AppSecret 填错，或复制时带了空格/换行。
    - `code=100007` / `10004`：AppID 无效或机器人已被封禁/删除。

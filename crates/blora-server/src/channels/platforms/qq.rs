@@ -73,6 +73,95 @@ fn extract_msg_idx(d: &Value) -> String {
     String::new()
 }
 
+fn json_scalar_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(json_scalar_text).collect();
+            (!parts.is_empty()).then(|| parts.join("、"))
+        }
+        _ => None,
+    }
+}
+
+/// Render a QQ ARK card (`ark_data`) into a compact structured block so the agent
+/// can see card type/title/description/link/address instead of only `prompt`.
+fn format_ark_data(ark: &Value) -> Option<String> {
+    if !ark.is_object() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(kind) = nonempty_str(ark, "ark_type").or_else(|| nonempty_str(ark, "ark_name")) {
+        parts.push(format!("类型={}", truncate(kind, 40)));
+    }
+    if let Some(prompt) = nonempty_str(ark, "prompt") {
+        parts.push(format!("提示={}", truncate(prompt, 300)));
+    }
+    if let Some(fields) = ark.get("fields").and_then(Value::as_object) {
+        for (label, keys) in [
+            ("标题", &["title"][..]),
+            ("描述", &["desc"][..]),
+            ("链接", &["jump_url"][..]),
+            ("来源", &["source"][..]),
+            ("标签", &["tag", "tags"][..]),
+            ("昵称", &["nickname"][..]),
+            ("地址", &["address"][..]),
+        ] {
+            for key in keys {
+                if let Some(value) = fields.get(*key).and_then(json_scalar_text) {
+                    parts.push(format!("{label}={}", truncate(&value, 300)));
+                    break;
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[卡片] {}", parts.join("；")))
+    }
+}
+
+fn collect_quoted_text(elements: &[Value], out: &mut Vec<String>, depth: usize) {
+    if depth >= 4 {
+        return;
+    }
+    for element in elements {
+        if let Some(content) = nonempty_str(element, "content") {
+            out.push(truncate(content, 600));
+        }
+        if let Some(ark) = element.get("ark_data").and_then(format_ark_data) {
+            out.push(truncate(&ark, 600));
+        }
+        if let Some(nested) = element.get("msg_elements").and_then(Value::as_array) {
+            collect_quoted_text(nested, out, depth + 1);
+        }
+    }
+}
+
+fn format_attachment_meta(att: &Value, ctype: &str) -> String {
+    let mut parts = vec![ctype.to_owned()];
+    if let (Some(w), Some(h)) = (
+        att.get("width").and_then(Value::as_u64),
+        att.get("height").and_then(Value::as_u64),
+    ) && w > 0
+        && h > 0
+    {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(size) = att.get("size").and_then(Value::as_u64)
+        && size > 0
+    {
+        parts.push(format!("{size}B"));
+    }
+    parts.join(", ")
+}
+
 fn strip_leading_mentions(text: &str) -> String {
     let mut s = text.trim();
     loop {
@@ -352,29 +441,25 @@ pub(crate) fn parse_qq_message_event(
     let user_name = nonempty_str(&author, "member_nickname")
         .or_else(|| nonempty_str(&author, "username"))
         .map(str::to_owned);
+    let sender_role = nonempty_str(&author, "member_role").map(str::to_owned);
 
     let mention_names = mention_display_map(d);
     let expanded = expand_user_mentions(nonempty_str(d, "content").unwrap_or(""), &mention_names);
     let mut text = strip_leading_mentions(&expanded);
-
+    let mut ark_block = d.get("ark_data").and_then(format_ark_data);
     if text.is_empty()
-        && let Some(prompt) = d.pointer("/ark_data/prompt").and_then(Value::as_str)
+        && let Some(ark) = ark_block.take()
     {
-        text = prompt.trim().to_owned();
+        text = ark;
     }
 
-    // 引用消息（message_type=103）把引用正文补充给 Agent 作为上下文。
+    // 引用消息（message_type=103）把引用正文补充给 Agent 作为上下文，支持嵌套元素。
     if let Some(elements) = d.get("msg_elements").and_then(Value::as_array)
         && !elements.is_empty()
     {
-        let quoted: Vec<String> = elements
-            .iter()
-            .filter_map(|e| e.get("content").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(3)
-            .map(|s| truncate(s, 600))
-            .collect();
+        let mut quoted: Vec<String> = Vec::new();
+        collect_quoted_text(elements, &mut quoted, 0);
+        let quoted: Vec<String> = quoted.into_iter().take(6).collect();
         if !quoted.is_empty() {
             let quote_block = format!("[引用消息内容]\n{}\n", quoted.join("\n---\n"));
             text = if text.is_empty() {
@@ -400,11 +485,28 @@ pub(crate) fn parse_qq_message_event(
                 };
                 let fname = nonempty_str(att, "filename").unwrap_or("attachment");
                 let ctype = nonempty_str(att, "content_type").unwrap_or("file");
+                let meta = format_attachment_meta(att, ctype);
                 text.push_str(&format!(
-                    "\n[附件 {fname} ({ctype})] {}",
+                    "\n[附件 {fname} ({meta})] {}",
                     truncate(&url, 500)
                 ));
             }
+            if let Some(raw_wav) = nonempty_str(att, "voice_wav_url") {
+                let wav = if let Some(rest) = raw_wav.strip_prefix("//") {
+                    format!("https://{rest}")
+                } else {
+                    raw_wav.to_owned()
+                };
+                text.push_str(&format!("\n[语音 WAV] {}", truncate(&wav, 500)));
+            }
+        }
+    }
+
+    if let Some(ark) = ark_block {
+        if text.is_empty() {
+            text = ark;
+        } else {
+            text.push_str(&format!("\n{ark}"));
         }
     }
 
@@ -437,6 +539,9 @@ pub(crate) fn parse_qq_message_event(
             text,
             reply_to_message_id: Some(message_id),
             mentioned_bot: true,
+            sender_role,
+            chat_name: None,
+            chat_member_count: None,
         },
         kind,
         dedup_key,
@@ -697,6 +802,74 @@ impl QqApi {
 }
 
 // ---------------------------------------------------------------------------
+// Group metadata lookup (GET /v2/groups/{group_openid}/info)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QqGroupInfo {
+    name: Option<String>,
+    member_count: Option<u32>,
+}
+
+fn parse_group_info(v: &Value) -> Option<QqGroupInfo> {
+    let name = nonempty_str(v, "group_name").map(str::to_owned);
+    let member_count = v
+        .get("group_member_num")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    (name.is_some() || member_count.is_some()).then_some(QqGroupInfo {
+        name,
+        member_count,
+    })
+}
+
+fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Option<QqGroupInfo> {
+    {
+        let cache = shared
+            .group_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((info, at)) = cache.get(group_openid) {
+            let ttl = if info.is_some() {
+                Duration::from_secs(10 * 60)
+            } else {
+                Duration::from_secs(2 * 60)
+            };
+            if at.elapsed() < ttl {
+                return info.clone();
+            }
+        }
+    }
+    let path = format!("/v2/groups/{}/info", url_segment(group_openid));
+    let resolved = match api.authorized_call("GET", &path, None) {
+        Ok(v) => {
+            let info = parse_group_info(&v);
+            if info.is_none() {
+                tracing::debug!(
+                    group_openid,
+                    data = %v,
+                    "QQ 群信息接口未返回群名/成员数"
+                );
+            }
+            info
+        }
+        Err(err) => {
+            tracing::debug!(group_openid, error = %err, "QQ 群信息查询失败（继续处理消息）");
+            None
+        }
+    };
+    let mut cache = shared
+        .group_info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 2048 {
+        cache.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(10 * 60));
+    }
+    cache.insert(group_openid.to_owned(), (resolved.clone(), Instant::now()));
+    resolved
+}
+
+// ---------------------------------------------------------------------------
 // Outbound target & passive reply tracking
 // ---------------------------------------------------------------------------
 
@@ -720,6 +893,8 @@ struct QqShared {
     session: Mutex<Option<(String, i64)>>,
     /// Cached user nicknames: user_openid -> (resolved name, looked-up at).
     names: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// Cached group metadata: group_openid -> (info, looked-up at).
+    group_info: Mutex<HashMap<String, (Option<QqGroupInfo>, Instant)>>,
 }
 
 impl QqShared {
@@ -1016,14 +1191,26 @@ fn run_ws_session_blocking(
                             | "C2C_MESSAGE_CREATE"
                             | "AT_MESSAGE_CREATE"
                             | "DIRECT_MESSAGE_CREATE" => {
-                                if let Some(parsed) = parse_qq_message_event(&ctx.channel_id, t, &d)
+                                if let Some(mut parsed) =
+                                    parse_qq_message_event(&ctx.channel_id, t, &d)
                                     && shared.remember_seen(&parsed.dedup_key)
                                 {
+                                    if parsed.message.chat_type == ChatType::Group
+                                        && parsed.kind == QqChatKind::Group
+                                        && let Some(info) =
+                                            fetch_group_info(api, shared, &parsed.message.chat_id)
+                                    {
+                                        parsed.message.chat_name = info.name;
+                                        parsed.message.chat_member_count = info.member_count;
+                                    }
                                     tracing::info!(
                                         channel_id = %ctx.channel_id,
                                         event = t,
                                         chat_id = %parsed.message.chat_id,
+                                        chat_name = parsed.message.chat_name.as_deref().unwrap_or(""),
+                                        chat_member_count = parsed.message.chat_member_count,
                                         user_id = %parsed.message.user_id,
+                                        sender_role = parsed.message.sender_role.as_deref().unwrap_or(""),
                                         author_id = %d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or(""),
                                         user_openid = %d.pointer("/author/user_openid").and_then(|v| v.as_str()).unwrap_or(""),
                                         union_openid = %d.pointer("/author/union_openid").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1042,14 +1229,96 @@ fn run_ws_session_blocking(
                                     );
                                 }
                             }
-                            "GROUP_ADD_ROBOT" | "GROUP_DEL_ROBOT" | "GROUP_MSG_RECEIVE"
-                            | "GROUP_MSG_REJECT" | "C2C_MSG_RECEIVE" | "C2C_MSG_REJECT"
-                            | "FRIEND_ADD" | "FRIEND_DEL" => {
+                            "GROUP_ADD_ROBOT" | "GROUP_DEL_ROBOT" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
+                                    union_group_openid = nonempty_str(&d, "union_group_openid").unwrap_or(""),
+                                    timestamp = nonempty_str(&d, "timestamp").unwrap_or(""),
+                                    "QQ 机器人进出群事件"
+                                );
+                            }
+                            "GROUP_BOT_RECV_SCOPE_CHANGE" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
+                                    recv_msg_setting = nonempty_str(&d, "recv_msg_setting").unwrap_or(""),
+                                    previous_recv_msg_setting = nonempty_str(&d, "previous_recv_msg_setting").unwrap_or(""),
+                                    "QQ 群接收消息范围变更事件"
+                                );
+                            }
+                            "GROUP_BOT_PROACTIVE_MSG_CHANGE" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
+                                    allow_proactive_msg = d.get("allow_proactive_msg").and_then(serde_json::Value::as_bool),
+                                    previous_allow_proactive_msg = d.get("previous_allow_proactive_msg").and_then(serde_json::Value::as_bool),
+                                    "QQ 群主动消息开关变更事件"
+                                );
+                            }
+                            "GROUP_BOT_PERMISSION_CHANGE" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
+                                    changes = %d.get("changes").cloned().unwrap_or(serde_json::Value::Null),
+                                    "QQ 机器人群管理权限变更事件"
+                                );
+                            }
+                            "GROUP_MEMBER_ROLE_CHANGE" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
+                                    member_role = nonempty_str(&d, "member_role").unwrap_or(""),
+                                    previous_member_role = nonempty_str(&d, "previous_member_role").unwrap_or(""),
+                                    admin_permissions = %d.get("admin_permissions").cloned().unwrap_or(serde_json::Value::Null),
+                                    "QQ 机器人群内角色变更事件"
+                                );
+                            }
+                            "FRIEND_ADD" | "FRIEND_DEL" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    openid = nonempty_str(&d, "openid").unwrap_or(""),
+                                    scene = d.get("scene").and_then(json_scalar_text).unwrap_or_default(),
+                                    scene_param = nonempty_str(&d, "scene_param").unwrap_or(""),
+                                    union_openid = d.pointer("/author/union_openid").and_then(serde_json::Value::as_str).unwrap_or(""),
+                                    timestamp = nonempty_str(&d, "timestamp").unwrap_or(""),
+                                    "QQ 用户好友关系变更事件"
+                                );
+                            }
+                            "C2C_MSG_RECEIVE" | "C2C_MSG_REJECT" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    openid = nonempty_str(&d, "openid").unwrap_or(""),
+                                    timestamp = nonempty_str(&d, "timestamp").unwrap_or(""),
+                                    "QQ 单聊主动消息开关事件"
+                                );
+                            }
+                            "GROUP_MSG_RECEIVE" | "GROUP_MSG_REJECT" => {
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
                                     data = %d,
-                                    "QQ 收到群/好友关系或开关事件"
+                                    "QQ 收到已下线的旧群消息开关事件（官方已合并到 GROUP_BOT_RECV_SCOPE_CHANGE）"
+                                );
+                            }
+                            "SUBSCRIBE_MESSAGE_STATUS" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    data = %d,
+                                    "QQ 订阅消息授权状态事件"
                                 );
                             }
                             _ => {
@@ -1510,12 +1779,72 @@ mod tests {
             "group_openid": "GROUP_OPENID_1",
             "content": "<@OTHER_1> 看看这个",
             "message_type": 0,
-            "author": { "member_openid": "M1", "member_nickname": "小明" },
+            "author": { "member_openid": "M1", "member_nickname": "小明", "member_role": "admin" },
             "mentions": [ { "member_openid": "OTHER_1", "member_nickname": "小红", "is_you": false } ]
         });
         let parsed = parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &g).unwrap();
         assert_eq!(parsed.message.text, "@小红 看看这个");
         assert_eq!(parsed.message.user_name.as_deref(), Some("小明"));
+        assert_eq!(parsed.message.sender_role.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn parse_group_event_enriches_ark_quotes_attachments_and_group_info() {
+        let g = json!({
+            "id": "MSG_RICH_1",
+            "group_openid": "GROUP_OPENID_1",
+            "content": "",
+            "message_type": 3,
+            "author": { "member_openid": "M1", "username": "小明", "member_role": "owner" },
+            "ark_data": {
+                "ark_type": "feed",
+                "prompt": "看看卡片",
+                "fields": {
+                    "title": "周末活动",
+                    "desc": "一起去爬山",
+                    "jump_url": "https://example.com/event",
+                    "address": "北京香山"
+                }
+            },
+            "msg_elements": [{
+                "content": "被引用的第一层",
+                "msg_elements": [{ "content": "嵌套的第二层" }]
+            }],
+            "attachments": [
+                {
+                    "url": "//img.example/a.png", "filename": "a.png",
+                    "content_type": "image/png", "width": 800, "height": 600, "size": 2048
+                },
+                {
+                    "url": "//voice.example/v.silk", "content_type": "voice",
+                    "asr_refer_text": "明天见", "voice_wav_url": "//voice.example/v.wav"
+                }
+            ]
+        });
+        let parsed = parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &g).unwrap();
+        assert_eq!(parsed.message.sender_role.as_deref(), Some("owner"));
+        let text = &parsed.message.text;
+        assert!(text.contains("[卡片]"));
+        assert!(text.contains("类型=feed"));
+        assert!(text.contains("标题=周末活动"));
+        assert!(text.contains("描述=一起去爬山"));
+        assert!(text.contains("链接=https://example.com/event"));
+        assert!(text.contains("地址=北京香山"));
+        assert!(text.contains("被引用的第一层"));
+        assert!(text.contains("嵌套的第二层"));
+        assert!(text.contains("(image/png, 800x600, 2048B)"));
+        assert!(text.contains("[语音转写] 明天见"));
+        assert!(text.contains("[语音 WAV] https://voice.example/v.wav"));
+
+        let info = parse_group_info(&json!({
+            "group_name": "测试群",
+            "group_member_num": 42,
+            "owner_openid": "OWNER_1"
+        }))
+        .unwrap();
+        assert_eq!(info.name.as_deref(), Some("测试群"));
+        assert_eq!(info.member_count, Some(42));
+        assert!(parse_group_info(&json!({})).is_none());
     }
 
     #[test]

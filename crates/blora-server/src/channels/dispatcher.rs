@@ -417,11 +417,14 @@ async fn handle_message(
             platform: msg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(
-                "这是IM群聊消息。name是发言者昵称，id是其openid；回复中如需主动@某人，在文本里写<@其openid>即可。"
+                "这是IM群聊消息。name是发言者昵称，id是其openid；sender_role 是发言者群内角色（member/admin/owner），chat_name/chat_member_count 是群名与群成员数（如已知）。回复中如需主动@某人，在文本里写<@其openid>即可。"
                     .to_owned(),
             ),
             dm_authorized: is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id),
             is_owner: false,
+            sender_role: msg.sender_role.clone(),
+            chat_name: msg.chat_name.clone(),
+            chat_member_count: msg.chat_member_count,
         };
         blora_types::im_sender::encode_prompt(&meta, &trimmed)
     } else {
@@ -913,6 +916,9 @@ async fn ensure_session(
         "user_name": if has_known_name(msg) { sender_label(msg) } else { String::new() },
         "dm_authorized": dm_authorized,
         "is_owner": false,
+        "sender_role": msg.sender_role,
+        "chat_name": msg.chat_name,
+        "chat_member_count": msg.chat_member_count,
     })
     .to_string();
 

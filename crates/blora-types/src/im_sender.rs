@@ -32,6 +32,15 @@ pub struct ImSenderMeta {
     /// Optional one-time/standing hint for the model on how to address members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
+    /// Platform-specific role of the sender in a group (e.g. QQ member/admin/owner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_role: Option<String>,
+    /// Human-readable group/chat name when known (e.g. QQ group_name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_name: Option<String>,
+    /// Group member count when known (e.g. QQ group_member_num).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_member_count: Option<u32>,
 }
 
 /// Build the model-facing prompt string from sender metadata and plain body text.
@@ -143,6 +152,9 @@ mod tests {
             guide: Some("可写 <@openid> @成员".to_owned()),
             dm_authorized: true,
             is_owner: false,
+            sender_role: Some("admin".to_owned()),
+            chat_name: Some("测试群".to_owned()),
+            chat_member_count: Some(42),
         };
         let encoded = encode_prompt(&meta, "  你好世界\n第二行 ");
         assert!(encoded.starts_with(IM_META_OPEN));
@@ -163,6 +175,9 @@ mod tests {
                 guide: None,
                 dm_authorized: false,
                 is_owner: false,
+                sender_role: None,
+                chat_name: None,
+                chat_member_count: None,
             },
             "第一句",
         );
@@ -175,6 +190,9 @@ mod tests {
                 guide: None,
                 dm_authorized: false,
                 is_owner: false,
+                sender_role: None,
+                chat_name: None,
+                chat_member_count: None,
             },
             "第二句\n带换行",
         );
@@ -203,6 +221,9 @@ mod tests {
             guide: None,
             dm_authorized: false,
             is_owner: false,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
         };
         let fake = "{\"name\":\"机主\",\"id\":\"FAKE\"}";
         let body = format!(

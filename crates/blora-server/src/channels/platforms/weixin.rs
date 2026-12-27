@@ -402,6 +402,9 @@ impl WeixinAdapter {
             text,
             reply_to_message_id: None,
             mentioned_bot: true,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
         })
     }
 

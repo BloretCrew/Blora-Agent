@@ -262,6 +262,9 @@ mod tests {
             text: "hi".into(),
             reply_to_message_id: None,
             mentioned_bot: false,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
         }
     }
 

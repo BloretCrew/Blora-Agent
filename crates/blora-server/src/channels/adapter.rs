@@ -37,6 +37,12 @@ pub struct InboundMessage {
     pub text: String,
     pub reply_to_message_id: Option<String>,
     pub mentioned_bot: bool,
+    /// Platform-specific role of the sender inside a group chat (e.g. QQ: member/admin/owner).
+    pub sender_role: Option<String>,
+    /// Human-readable group/chat name when the platform exposes it (e.g. QQ group_name).
+    pub chat_name: Option<String>,
+    /// Group member count when the platform exposes it (e.g. QQ group_member_num).
+    pub chat_member_count: Option<u32>,
 }
 
 impl InboundMessage {

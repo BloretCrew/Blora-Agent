@@ -1549,6 +1549,18 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
             }),
         )
         .route(
+            "/v2/groups/{gid}/info",
+            get(
+                |AxumPath(gid): AxumPath<String>| async move {
+                    Json(json!({
+                        "group_name": format!("测试群-{gid}"),
+                        "group_member_num": 42,
+                        "owner_openid": "OWNER_1"
+                    }))
+                },
+            ),
+        )
+        .route(
             "/v2/groups/{gid}/messages",
             post(
                 |State(st): State<Arc<QqMockHttpState>>,
@@ -1663,7 +1675,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         "group_openid": "G_OPEN_1",
         "content": " 你好群机器人 ",
         "message_type": 0,
-        "author": {"id": "M1", "member_openid": "MEMBER_1", "member_nickname": "阿明"},
+        "author": {"id": "M1", "member_openid": "MEMBER_1", "member_nickname": "阿明", "member_role": "admin"},
         "message_scene": {"ext": ["msg_idx=GIDX1"]}
     });
     ws_mock.push_dispatch(2, "GROUP_AT_MESSAGE_CREATE", group_d.clone());
@@ -1691,6 +1703,9 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
     assert_eq!(g_msg.chat_id, "G_OPEN_1");
     assert_eq!(g_msg.user_id, "MEMBER_1");
     assert_eq!(g_msg.text, "你好群机器人");
+    assert_eq!(g_msg.sender_role.as_deref(), Some("admin"));
+    assert_eq!(g_msg.chat_name.as_deref(), Some("测试群-G_OPEN_1"));
+    assert_eq!(g_msg.chat_member_count, Some(42));
 
     let dm_msg = match tokio::time::timeout(Duration::from_secs(5), in_rx.recv()).await {
         Ok(Some(ChannelEvent::Message(m))) => m,

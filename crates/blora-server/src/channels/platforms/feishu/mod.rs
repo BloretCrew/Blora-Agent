@@ -255,6 +255,9 @@ pub(crate) fn parse_receive_event(
         text,
         reply_to_message_id: anchor,
         mentioned_bot,
+        sender_role: None,
+        chat_name: None,
+        chat_member_count: None,
     })
 }
 
