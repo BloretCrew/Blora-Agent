@@ -276,7 +276,14 @@ async fn handle_message(
         && (msg.text.trim() == "/group" || msg.text.trim().starts_with("/group "))
     {
         flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(&msg)).await;
-        let text = super::authz::group_status_text(&cfg, &mgr.groups, &msg);
+        tracing::info!(
+            channel_id = %msg.channel_id,
+            chat_id = %msg.chat_id,
+            user_id = %msg.user_id,
+            dm_authorized = is_dm_authorized(&cfg, &mgr.pairing, &msg.user_id),
+            "处理群内 /group 查询"
+        );
+        let text = super::authz::group_status_text(&cfg, &mgr.pairing, &mgr.groups, &msg);
         send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
         return;
     }
@@ -551,7 +558,7 @@ async fn handle_command(
 ) {
     match cmd {
         "group" => {
-            let text = super::authz::group_status_text(cfg, &mgr.groups, msg);
+            let text = super::authz::group_status_text(cfg, &mgr.pairing, &mgr.groups, msg);
             send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
         }
         "approve" | "deny" => {

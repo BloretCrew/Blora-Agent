@@ -38,8 +38,14 @@ fn short_id_label(user_id: &str) -> String {
 }
 
 /// Read-only status text for `/group` or group mention status prompts.
-pub fn group_status_text(cfg: &ChannelConfig, groups: &GroupStore, msg: &InboundMessage) -> String {
-    group_status_text_inner(cfg, groups, msg, None)
+pub fn group_status_text(
+    cfg: &ChannelConfig,
+    pairing: &PairingStore,
+    groups: &GroupStore,
+    msg: &InboundMessage,
+) -> String {
+    let dm_ok = is_dm_authorized(cfg, pairing, &msg.user_id);
+    group_status_text_inner(cfg, groups, msg, Some(dm_ok))
 }
 
 fn group_status_text_inner(
@@ -68,7 +74,7 @@ fn group_status_text_inner(
             let dm_ok = dm_ok_override.unwrap_or(false);
             if dm_ok {
                 format!(
-                    "📌 本群当前**未授权**（渠道 {}，群 ID `{}`）\n你已是私聊授权用户，在群里 @ 我即可提交本群授权申请，由管理员在 Web「设置 → 群聊授权」或 TUI `/settings` 批准。",
+                    "📌 本群当前**未授权**（渠道 {}，群 ID `{}`）\n你已完成**私聊授权**。在本群 @ 我并附上一句话（例如“申请使用”）即可自动提交本群授权申请；管理员随后在 Web「设置 → 群聊授权」或 TUI `/settings` 批准即可。",
                     cfg.id, msg.chat_id
                 )
             } else {
@@ -314,6 +320,19 @@ mod tests {
 
         // 3. DM-authorized user (via pairing) @ bot in unregistered group -> registers group pending
         pairing.approve_user("c1", "u_dm", 1500).unwrap();
+        assert!(
+            group_status_text(&cfg, &pairing, &groups, &m).contains("你已完成**私聊授权**"),
+            "/group status query must reflect real DM pairing authorization"
+        );
+        assert!(
+            group_status_text(
+                &cfg,
+                &pairing,
+                &groups,
+                &group_msg("G1", "stranger", "/group")
+            )
+            .contains("私聊尚未授权")
+        );
         let first = check_group_access(&cfg, &pairing, &groups, &m, 3000, true);
         assert!(
             matches!(&first, AuthzDecision::Reply(t) if t.contains("群聊授权申请") && t.contains("仅私聊已授权成员可用"))

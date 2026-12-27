@@ -76,7 +76,8 @@ fn extract_msg_idx(d: &Value) -> String {
 fn strip_leading_mentions(text: &str) -> String {
     let mut s = text.trim();
     loop {
-        if let Some(rest) = s.strip_prefix("<@!")
+        let rest = s.strip_prefix("<@!").or_else(|| s.strip_prefix("<@"));
+        if let Some(rest) = rest
             && let Some(end) = rest.find('>')
         {
             s = rest[end + 1..].trim_start();
@@ -205,9 +206,14 @@ pub(crate) fn parse_qq_message_event(
         }
     }
 
-    let text = text.trim().to_owned();
+    let mut text = text.trim().to_owned();
     if text.is_empty() {
-        return None;
+        // 只 @ 了机器人没带正文时，返回本群状态/申请指引而不是静默丢弃，避免“@了没反应”。
+        if chat_type == ChatType::Group {
+            text = "/group".to_owned();
+        } else {
+            return None;
+        }
     }
 
     let message_id = nonempty_str(d, "id")
@@ -1165,6 +1171,19 @@ mod tests {
         assert!(parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &nudge).is_none());
         assert!(parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &g).is_none());
         assert!(parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &json!({})).is_none());
+
+        // 只 @ 机器人、没有正文的群消息不再丢弃，返回群状态查询
+        let only_mention = json!({
+            "id": "MSG_G_ONLY_AT", "group_openid": "GROUP_OPENID_1",
+            "content": "<@12096838661621140204> ", "message_type": 0,
+            "author": {"id": "M1", "member_openid": "MEMBER_OPENID_1", "username": "小明"}
+        });
+        let mp =
+            parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &only_mention).unwrap();
+        assert_eq!(mp.message.text, "/group");
+
+        // 支持 <@...> 和 <@!...> 两种提及前缀剥离
+        assert_eq!(strip_leading_mentions("<@123> <@!456>  /group "), "/group");
     }
 
     #[test]
