@@ -1,0 +1,30 @@
+[package]
+name = "blora-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Self-update engine for Blora Agent CLI, daemon, npm, and desktop installations."
+
+[dependencies]
+blora-desktop.workspace = true
+blora-types.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+fs4.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+url.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

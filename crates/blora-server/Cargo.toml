@@ -30,6 +30,8 @@ blora-ui-protocol.workspace = true
 blora-storage.workspace = true
 blora-types.workspace = true
 blora-tools.workspace = true
+blora-updater.workspace = true
+dirs.workspace = true
 ring.workspace = true
 qrcode.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

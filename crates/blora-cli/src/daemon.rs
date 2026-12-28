@@ -120,7 +120,7 @@ pub(super) fn start_background(
     if read_discovery(home)?.is_some() {
         return Err("daemon is already running".into());
     }
-    let executable = std::env::current_exe()?;
+    let executable = crate::update_commands::preferred_daemon_executable(home);
     let mut command = std::process::Command::new(executable);
     command
         .arg("--home")

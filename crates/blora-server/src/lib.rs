@@ -36,6 +36,8 @@ mod session_json;
 mod session_lifecycle_api;
 mod session_runs;
 mod system_api;
+mod update_api;
+mod update_scheduler;
 mod tasks_api;
 mod teams_api;
 #[cfg(unix)]

@@ -32,6 +32,7 @@ members = [
     "crates/blora-cli",
     "crates/blora-github",
     "crates/blora-desktop",
+    "crates/blora-updater",
 ]
 
 [workspace.package]
@@ -74,6 +75,8 @@ blora-lsp = { path = "crates/blora-lsp" }
 blora-tui = { path = "crates/blora-tui" }
 blora-github = { path = "crates/blora-github" }
 blora-desktop = { path = "crates/blora-desktop", default-features = false }
+blora-updater = { path = "crates/blora-updater" }
+semver = "1"
 axum = { version = "0.8", features = ["json", "ws"] }
 base64 = "0.22"
 qrcode = "0.14"

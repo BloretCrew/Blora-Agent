@@ -53,6 +53,16 @@ pub(crate) fn dispatch(
     let home = resolve_home(explicit_home)?;
     match command {
         DaemonCommands::Start { bind, background } => {
+            match blora_updater::apply::apply_on_startup(&home) {
+                Ok(Some(new_binary)) => {
+                    let status = std::process::Command::new(&new_binary)
+                        .args(std::env::args().skip(1))
+                        .status()?;
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("auto-update staged apply warning: {error}"),
+            }
             if background {
                 return start_background(&home, explicit_workspace, bind.as_deref());
             }

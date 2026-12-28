@@ -182,10 +182,124 @@ fn build_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
         settings::SETTINGS_DAEMON_PAGE => daemon_page(model, dialog),
         web_settings::PAGE => web_page(model, dialog),
         network_settings::PAGE => network_page(model, dialog),
+        crate::update_settings::PAGE => update_page(model, dialog),
         settings::NEW_SESSION_PAGE => new_session_page(dialog),
         _ => PageContent::new(None, Vec::new()),
     }
 }
+
+fn update_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
+    let state = &dialog.update_page;
+    let status = state.status.as_ref();
+    let busy_label = format!("{} 处理中…", crate::view::spinner(model.tick));
+    let loading = if state.busy {
+        busy_label.clone()
+    } else {
+        String::new()
+    };
+
+    let mode_text = if state.busy {
+        loading.clone()
+    } else {
+        let label = match status.map(|s| s.config.mode) {
+            Some(blora_types::update::UpdateMode::Staged) => "自动更新并在空闲生效",
+            Some(blora_types::update::UpdateMode::Notify) => "仅检查并提示",
+            Some(blora_types::update::UpdateMode::Off) => "关闭自动更新",
+            None => "读取中…",
+        };
+        label.to_owned()
+    };
+    let channel_text = status
+        .map(|s| match s.config.channel {
+            blora_types::update::UpdateChannel::Stable => "稳定版（stable）",
+            blora_types::update::UpdateChannel::Beta => "测试版（beta）",
+        })
+        .unwrap_or("—")
+        .to_owned();
+    let interval_text = status
+        .map(|s| format!("每 {} 小时", s.config.check_interval_hours))
+        .unwrap_or_else(|| "—".to_owned());
+
+    let (summary, tone) = if let Some(err) = &state.error {
+        (format!("错误：{err}"), StatusTone::Bad)
+    } else if let Some(s) = status {
+        if let Some(staged) = &s.runtime.staged_version {
+            (format!("已暂存 {staged}，空闲自动切换"), StatusTone::Good)
+        } else if let Some(av) = &s.runtime.available_version {
+            (format!("可用新版本 {av}"), StatusTone::Warn)
+        } else {
+            (
+                format!("当前 {} · 已是最新", s.current_version),
+                StatusTone::Good,
+            )
+        }
+    } else {
+        ("正在读取更新状态…".to_owned(), StatusTone::Mute)
+    };
+
+    let detail_text = if let Some(note) = &state.notice {
+        note.clone()
+    } else if let Some(err) = &state.error {
+        format!("最近错误：{err}")
+    } else {
+        status
+            .map(|s| format!("安装方式：{}", s.install_method.label))
+            .unwrap_or_else(|| "支持自动下载校验、空闲切换与失败回滚".to_owned())
+    };
+
+    let action_label = |row: usize, default_label: &str| {
+        if dialog.daemon_confirm == Some(row) {
+            "再次 Enter 确认".to_owned()
+        } else if state.busy {
+            loading.clone()
+        } else {
+            default_label.to_owned()
+        }
+    };
+
+    let _ = detail_text;
+    let mut items = vec![
+        Item::Section("版本与频道"),
+        Item::Row(
+            RowModel::new(ROW_MODE_ROW, "自动更新策略", mode_text, Control::Info)
+                .with_hint("Enter / ← → 切换"),
+        ),
+        Item::Row(
+            RowModel::new(ROW_CHANNEL_ROW, "发布频道", channel_text, Control::Info)
+                .with_hint("stable 正式版 / beta 测试版"),
+        ),
+        Item::Row(
+            RowModel::new(ROW_INTERVAL_ROW, "检查间隔", interval_text, Control::Info)
+                .with_hint("Enter / ← → 切换"),
+        ),
+        Item::Section("版本操作"),
+        Item::Row(RowModel::new(
+            crate::update_settings::ROW_CHECK,
+            "检查更新",
+            action_label(crate::update_settings::ROW_CHECK, "立即检查新版本"),
+            Control::Info,
+        )),
+        Item::Row(RowModel::new(
+            crate::update_settings::ROW_APPLY,
+            "立即更新并重启",
+            action_label(crate::update_settings::ROW_APPLY, "下载并切换生效"),
+            Control::Info,
+        )),
+        Item::Row(RowModel::new(
+            crate::update_settings::ROW_ROLLBACK,
+            "回滚上一版本",
+            action_label(crate::update_settings::ROW_ROLLBACK, "回滚到之前版本"),
+            Control::Info,
+        )),
+    ];
+    let _ = tone;
+    let _ = summary;
+    PageContent::new(None, items)
+}
+
+const ROW_MODE_ROW: usize = 0;
+const ROW_CHANNEL_ROW: usize = 1;
+const ROW_INTERVAL_ROW: usize = 2;
 
 fn general_page(model: &FrameModel<'_>) -> PageContent {
     let permission_options: Vec<String> = PermissionMode::ALL
@@ -991,6 +1105,23 @@ fn header_pill(model: &FrameModel<'_>, dialog: &SettingsDialog) -> Option<(Strin
             }
         }
         settings::NEW_SESSION_PAGE => (dialog.new_session.model_display(), StatusTone::Mute),
+        crate::update_settings::PAGE => {
+            if dialog.update_page.busy {
+                (
+                    format!("{} 更新中", crate::view::spinner(0)),
+                    StatusTone::Warn,
+                )
+            } else if let Some(staged) = dialog
+                .update_page
+                .status
+                .as_ref()
+                .and_then(|s| s.runtime.staged_version.as_ref())
+            {
+                (format!("待生效 {staged}"), StatusTone::Good)
+            } else {
+                ("版本正常".to_owned(), StatusTone::Good)
+            }
+        }
         settings::GROUP_SETTINGS_PAGE => {
             if dialog.channels.group_online || dialog.channels.qq_online() {
                 ("QQ 在线".to_owned(), StatusTone::Good)

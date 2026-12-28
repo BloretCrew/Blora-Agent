@@ -66,6 +66,19 @@ blora connect login --server https://crew.example.com
 # 浏览器确认一次授权：模型调用与远程连接（本机 Daemon 托管）同时生效
 ```
 
+自更新（默认 `stable` 正式版频道，后台自动下载校验并在空闲或下次启动时生效）：
+
+```bash
+blora update                            # 查看版本与更新状态
+blora update check                      # 立即检查新版本
+blora update config --channel beta      # 切换到测试版频道（stable / beta）
+blora update config --mode notify       # 更新策略：staged（默认）/ notify / off
+blora update now --yes                  # 立即安装最新版本并重启 daemon
+blora update rollback --yes             # 回滚上一版本
+```
+
+也可以在 TUI 输入 `/update`（或“设置 → 自动更新”）及 Web“设置 → 更新”中管理。设置 `BLORA_DISABLE_AUTOUPDATER=1` 可关闭后台自动更新。详见 [`docs/operations/auto-update.md`](docs/operations/auto-update.md)。
+
 `login` 一次 OAuth 设备授权会写入两份独立凭据：模型网关的 `crewrouter.json` 与远程连接的 `connector.json`。也可用 `--model-only` 只登录模型。旧配对码方式保留为高级/兼容选项：`blora connect pair --server <url> --code <CODE>`（标记 deprecated）。
 
 常用命令：`blora connect status`（模型与远程两行状态）、`blora connect start`（Daemon 立即重连）、`blora connect stop`（远程离线、凭据保留）、`blora connect logout`（撤销连接器并清除两份配置）。Daemon 默认仅监听回环地址，可在 TUI「设置 → 网络」显式开放局域网；`crc_` 连接器令牌、Daemon 控制令牌与局域网访问令牌分离保存（配置文件权限 `0600`）；`blora-connector` 作为 Daemon 不可用时的独立兜底保留。

@@ -803,3 +803,64 @@ test('new-session settings section loads preferences and models, saves and reset
     env.cleanup();
   }
 });
+
+test('updates section renders staged version, mode/channel selects and safe links', () => {
+  const state = {
+    section: 'updates',
+    pairing: { pending: [] },
+    notice: null,
+    updates: {
+      status: {
+        current_version: '27.0.0',
+        config: { mode: 'staged', channel: 'beta', check_interval_hours: 6 },
+        install_method: { label: 'npm（版本目录隔离切换）', kind: 'npm', can_auto_apply: true },
+        runtime: {
+          staged_version: '27.1.0',
+          available_version: '27.1.0',
+          release_url: 'https://github.com/BloretCrew/Blora-Agent/releases/tag/v27.1.0',
+          last_checked_at: 1798400000,
+        },
+        supports_apply: true,
+      },
+      busy: '',
+      error: null,
+      notice: '自动更新配置已保存',
+      confirmAction: null,
+    },
+  };
+  const nav = mod.renderNav(state);
+  assert.ok(nav.includes('data-section="updates"'));
+  assert.ok(nav.includes('data-active="true"'));
+  const html = mod.renderBody(state);
+  assert.ok(html.includes('data-updates-section'));
+  assert.ok(html.includes('27.1.0 已下载校验完成'));
+  assert.ok(html.includes('rel="noopener noreferrer"'));
+  assert.ok(html.includes('data-update-field="mode"'));
+  assert.ok(html.includes('data-update-field="channel"'));
+  assert.ok(html.includes('value="beta" selected'));
+  assert.ok(html.includes('data-action="update-apply"'));
+});
+
+test('updates section escapes malicious release URLs and supports off/notify modes', () => {
+  const state = {
+    section: 'updates',
+    pairing: { pending: [] },
+    updates: {
+      status: {
+        current_version: '27.0.0',
+        config: { mode: 'off', channel: 'stable', check_interval_hours: 12 },
+        install_method: { label: '桌面安装包', kind: 'desktop_bundle', can_auto_apply: false },
+        runtime: { available_version: '28.0.0', release_url: 'javascript:alert(1)' },
+        supports_apply: false,
+      },
+      busy: 'check',
+      confirmAction: 'apply',
+    },
+  };
+  const html = mod.renderUpdatesHtml(state);
+  assert.ok(!html.includes('href="javascript:'));
+  assert.ok(html.includes('data-star-slot'));
+  assert.ok(html.includes('再次点击确认执行'));
+  assert.ok(html.includes('当前安装方式不支持原地自动切换'));
+  assert.ok(html.includes('关闭自动更新'));
+});

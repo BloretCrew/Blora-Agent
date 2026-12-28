@@ -232,6 +232,72 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: SnowlumaCommands,
     },
+    /// 检查、下载、安装或回滚 Blora Agent 自身版本。
+    Update {
+        #[command(subcommand)]
+        command: Option<UpdateCommands>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum UpdateCommands {
+    /// 显示当前版本、自动更新配置与可用/已暂存版本状态。
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 立即检查 GitHub Releases 是否有新版本。
+    Check {
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// 下载最新（或指定）版本并立即切换、重启 daemon。
+    Now {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 回滚到上一个已安装版本。
+    Rollback {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 查看或修改自动更新配置。
+    Config {
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        interval_hours: Option<u64>,
+        #[arg(long)]
+        clear_dismissed: bool,
+    },
+    /// 内部：供后台更新流程以独立进程执行切换（不对外暴露）。
+    #[command(name = "__helper", hide = true)]
+    Helper {
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        exe_path: PathBuf,
+        #[arg(long)]
+        lifecycle_root: Option<PathBuf>,
+        #[arg(long)]
+        restart_daemon: bool,
+        #[arg(long)]
+        no_restart_daemon: bool,
+        #[arg(long)]
+        pointer_switch: bool,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

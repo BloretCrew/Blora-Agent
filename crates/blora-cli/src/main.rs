@@ -26,6 +26,7 @@ mod startup;
 mod state_commands;
 mod task_commands;
 mod tui_commands;
+mod update_commands;
 mod usage_commands;
 mod user_commands;
 mod web_service;
@@ -991,5 +992,58 @@ mod tests {
                 command: SessionCommands::RunStatus { session, request }
             }) if session == "ses_example" && request == "req_example"
         ));
+    }
+}
+
+#[cfg(test)]
+mod update_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn update_subcommands_parse_expected_flags() {
+        let status = Cli::try_parse_from(["blora", "update", "status", "--json"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(crate::Commands::Update {
+                command: Some(crate::cli_schema::UpdateCommands::Status { json: true })
+            })
+        ));
+        let bare = Cli::try_parse_from(["blora", "update"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Some(crate::Commands::Update { command: None })
+        ));
+        let now = Cli::try_parse_from([
+            "blora",
+            "update",
+            "now",
+            "--version",
+            "28.0.0",
+            "--channel",
+            "beta",
+            "--yes",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            now.command,
+            Some(crate::Commands::Update {
+                command: Some(crate::cli_schema::UpdateCommands::Now { .. })
+            })
+        ));
+        let helper = Cli::try_parse_from([
+            "blora",
+            "update",
+            "__helper",
+            "--action",
+            "apply",
+            "--target",
+            "28.0.0",
+            "--exe-path",
+            "/tmp/blora",
+            "--restart-daemon",
+        ]);
+        assert!(helper.is_ok());
     }
 }

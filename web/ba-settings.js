@@ -414,6 +414,7 @@
       if (key === 'about') return 'about';
       if (key === 'snowluma' || key === 'sl' || key === 'snowluma-deploy') return 'snowluma';
       if (key === 'new-session' || key === 'newsession') return 'new-session';
+      if (key === 'update' || key === 'updates') return 'updates';
       return 'channels';
     };
     if (typeof arg === 'string') return pick(arg);
@@ -439,6 +440,7 @@
     const snowlumaActive = state.section === 'snowluma';
     const newSessionActive = state.section === 'new-session';
     const aboutActive = state.section === 'about';
+    const updatesActive = state.section === 'updates';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>IM 渠道</span>'
@@ -449,6 +451,10 @@
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (newSessionActive ? 'true' : 'false') + '" data-action="switch-section" data-section="new-session">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>开启新对话时</span>'
+      + '</button>'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (updatesActive ? 'true' : 'false') + '" data-action="switch-section" data-section="updates">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">↻</span><span>更新</span>'
+      + '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (aboutActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于与说明</span>'
@@ -962,6 +968,86 @@
       + '</div>';
   }
 
+
+  function renderUpdatesHtml(state) {
+    const u = (state && state.updates) || { status: null, busy: '', error: null, notice: null, confirmAction: null };
+    const st = u.status || null;
+    const cfg = (st && st.config) || { mode: 'staged', channel: 'stable', check_interval_hours: 6 };
+    const rt = (st && st.runtime) || {};
+    const im = (st && st.install_method) || { label: '未知', kind: 'development', can_auto_apply: false };
+    const isBusy = Boolean(u.busy);
+    const modeLabel = cfg.mode === 'staged' ? '自动更新并在空闲生效' : (cfg.mode === 'notify' ? '仅检查并提示' : '关闭自动更新');
+    const channelLabel = cfg.channel === 'beta' ? '测试版（beta）' : '稳定版（stable）';
+    let headline = '';
+    let tone = 'info';
+    if (u.error) {
+      headline = '更新状态异常：' + u.error;
+      tone = 'danger';
+    } else if (rt.staged_version) {
+      headline = '新版本 ' + rt.staged_version + ' 已下载校验完成，将在无活动任务或下次启动时生效';
+      tone = 'success';
+    } else if (rt.available_version) {
+      headline = '发现新版本 ' + rt.available_version + '（当前 ' + ((st && st.current_version) || '') + '）';
+      tone = 'info';
+    } else if (st) {
+      headline = '当前已是最新版本 ' + st.current_version;
+      tone = 'success';
+    } else {
+      headline = isBusy ? '正在读取版本与更新状态…' : '尚未读取更新状态';
+    }
+    const formatTime = ts => {
+      if (!ts) return '尚未检查';
+      try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (_) { return String(ts); }
+    };
+    const modeOptions = [
+      { value: 'staged', label: '自动检查、后台下载并在空闲时生效' },
+      { value: 'notify', label: '仅检查并提示新版本' },
+      { value: 'off', label: '关闭自动更新（仍可手动检查）' },
+    ].map(o => '<option value="' + o.value + '"' + (cfg.mode === o.value ? ' selected' : '') + '>' + o.label + '</option>').join('');
+    const channelOptions = [
+      { value: 'stable', label: '稳定版（stable · 正式 Release）' },
+      { value: 'beta', label: '测试版（beta · 包含预发布版本）' },
+    ].map(o => '<option value="' + o.value + '"' + (cfg.channel === o.value ? ' selected' : '') + '>' + o.label + '</option>').join('');
+
+    const safeUrl = /^https:\/\/github\.com\//.test(rt.release_url || '') ? rt.release_url : '';
+    const confirmHint = action => u.confirmAction === action ? '再次点击确认执行' : '';
+
+    return '<div class="ba-settings-section" data-updates-section>'
+      + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">Blora Agent 自动更新</h3>'
+      + '<p class="ba-settings-muted">后台定期从 GitHub Releases 拉取版本信息并校验 SHA-256。下载完成后在空闲或下次启动时安全切换，失败自动回滚。</p></div>'
+      + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="update-refresh"' + (isBusy ? ' disabled' : '') + '>刷新状态</button></div>'
+      + (u.notice ? '<div class="ba-settings-notice" data-tone="success" role="status">' + escapeHtml(u.notice) + '</div>' : '')
+      + (u.error ? '<div class="ba-settings-notice" data-tone="danger" role="alert">' + escapeHtml(u.error) + '</div>' : '')
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong data-update-headline data-tone="' + tone + '">' + (isBusy ? starHtml() + ' ' : '') + escapeHtml(headline) + '</strong></div>'
+      + '<div class="ba-connect-detail__grid">'
+      + '<span>当前版本</span><span>' + escapeHtml((st && st.current_version) || '—') + '</span>'
+      + '<span>安装方式</span><span>' + escapeHtml(im.label || im.kind || '—') + '</span>'
+      + '<span>当前策略</span><span>' + escapeHtml(modeLabel) + ' · ' + escapeHtml(channelLabel) + '</span>'
+      + '<span>最近检查</span><span>' + escapeHtml(formatTime(rt.last_checked_at)) + '</span>'
+      + (rt.available_version ? '<span>最新可用版本</span><span>' + escapeHtml(rt.available_version) + (safeUrl ? ' · <a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">查看 GitHub Release</a>' : '') + '</span>' : '')
+      + (rt.previous_version ? '<span>上一版本</span><span>' + escapeHtml(rt.previous_version) + '</span>' : '')
+      + (rt.last_error ? '<span>最近错误</span><span>' + escapeHtml(rt.last_error) + '</span>' : '')
+      + '</div>'
+      + (st && st.supports_apply === false ? '<p class="ba-settings-hint">当前安装方式不支持原地自动切换，请使用对应安装包或包管理器升级。上方“检查更新”仍可用于获取版本提醒。</p>' : '')
+      + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">更新策略</span>'
+      + '<select class="blora-input" data-update-field="mode"' + (isBusy ? ' disabled' : '') + '>' + modeOptions + '</select></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">发布频道</span>'
+      + '<select class="blora-input" data-update-field="channel"' + (isBusy ? ' disabled' : '') + '>' + channelOptions + '</select></label>'
+      + '<p class="ba-settings-hint">默认 stable 频道只匹配正式发布的 Release（不含 prerelease）。设置保存在 ~/.blora/update.json。</p>'
+      + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>手动操作</strong></div>'
+      + '<div class="ba-settings-actions" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">'
+      + '<button type="button" class="blora-button" data-variant="primary" data-action="update-check"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'check' ? starHtml() + ' ' : '') + '检查更新</button>'
+      + '<button type="button" class="blora-button" data-variant="primary" data-action="update-apply"' + (isBusy || (st && st.supports_apply === false) ? ' disabled' : '') + '>' + (u.busy === 'apply' ? starHtml() + ' ' : '') + (confirmHint('apply') || '立即更新并重启') + '</button>'
+      + '<button type="button" class="blora-button" data-variant="ghost" data-action="update-rollback"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'rollback' ? starHtml() + ' ' : '') + (confirmHint('rollback') || '回滚上一版本') + '</button>'
+      + '</div>'
+      + '</section></div>';
+  }
+
   function renderAboutHtml(state) {
     const online = (state.items || []).filter(i => i.state === 'online').length;
     return '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">关于 IM 渠道</h3>'
@@ -1050,6 +1136,7 @@
     }
     if (state.section === 'about') return renderAboutHtml(state);
     if (state.section === 'new-session') return renderNewSessionHtml(state);
+    if (state.section === 'updates') return renderUpdatesHtml(state);
     switch (state.sub) {
       case 'add': return renderAddPickerHtml();
       case 'form': return renderFormHtml(state);
@@ -1067,7 +1154,8 @@
   function createController(modal, initialSection) {
     const root = modal.element;
     const state = {
-      section: (initialSection === 'about' || initialSection === 'new-session' || initialSection === 'snowluma') ? initialSection : 'channels',
+      section: (initialSection === 'about' || initialSection === 'new-session' || initialSection === 'snowluma' || initialSection === 'updates') ? initialSection : 'channels',
+      updates: { status: null, busy: '', error: null, notice: null, confirmAction: null },
       sub: 'list',
       newSession: { loading: false, saving: false, loaded: false, mode: '', permission: '', model: '', models: [] },
       snowluma: { mode: 'panel', step: 1, form: null, status: null, job: null, logs: [], notice: null, loading: false, panelBusy: false, testing: false, revealSecret: false },
@@ -1402,6 +1490,72 @@
       render();
     }
 
+
+    async function refreshUpdates(forceBusy) {
+      if (forceBusy) state.updates.busy = state.updates.busy || 'load';
+      render();
+      try {
+        state.updates.status = await request('/api/update/status');
+        state.updates.error = null;
+      } catch (err) {
+        state.updates.error = err.message || '读取更新状态失败';
+      } finally {
+        if (state.updates.busy === 'load') state.updates.busy = '';
+      }
+      if (state.section === 'updates') render();
+    }
+
+    async function handleUpdateAction(action) {
+      const u = state.updates;
+      if (u.busy) return;
+      u.notice = null;
+      u.error = null;
+      u.confirmAction = null;
+      if (action === 'check') {
+        u.busy = 'check';
+        render();
+        try {
+          u.status = await request('/api/update/check', { method: 'POST', body: {} });
+          u.notice = u.status && u.status.runtime && u.status.runtime.available_version
+            ? ('发现新版本 ' + u.status.runtime.available_version)
+            : '检查完成：当前已是最新版本';
+        } catch (err) {
+          u.error = err.message || '检查更新失败';
+        } finally {
+          u.busy = '';
+          if (state.section === 'updates') render();
+        }
+        return;
+      }
+      if (action === 'apply') {
+        u.busy = 'apply';
+        render();
+        try {
+          const res = await request('/api/update/apply', { method: 'POST', body: { force: false } });
+          u.notice = '已开始更新到 ' + ((res && res.target) || '最新版本') + '，后台 daemon 重启完成后页面会自动重连。';
+        } catch (err) {
+          u.error = err.message || '启动更新失败';
+        } finally {
+          u.busy = '';
+          if (state.section === 'updates') render();
+        }
+        return;
+      }
+      if (action === 'rollback') {
+        u.busy = 'rollback';
+        render();
+        try {
+          await request('/api/update/rollback', { method: 'POST', body: {} });
+          u.notice = '已开始回滚到上一版本，后台 daemon 重启完成后页面会自动重连。';
+        } catch (err) {
+          u.error = err.message || '启动回滚失败';
+        } finally {
+          u.busy = '';
+          if (state.section === 'updates') render();
+        }
+      }
+    }
+
     async function handleAction(action, ds, trigger) {
       switch (action) {
         case 'switch-section':
@@ -1416,6 +1570,28 @@
           break;
         case 'save-new-session':
           await saveNewSessionDefaults(false);
+          break;
+        case 'update-refresh':
+          await refreshUpdates(false);
+          break;
+        case 'update-check':
+          await handleUpdateAction('check');
+          break;
+        case 'update-apply':
+          if (state.updates.confirmAction !== 'apply') {
+            state.updates.confirmAction = 'apply';
+            render();
+            break;
+          }
+          await handleUpdateAction('apply');
+          break;
+        case 'update-rollback':
+          if (state.updates.confirmAction !== 'rollback') {
+            state.updates.confirmAction = 'rollback';
+            render();
+            break;
+          }
+          await handleUpdateAction('rollback');
           break;
         case 'reset-new-session':
           await saveNewSessionDefaults(true);
@@ -2041,9 +2217,11 @@
 
     function switchSection(section) {
       syncFormFromDom();
-      state.section = (section === 'about' || section === 'new-session' || section === 'snowluma') ? section : 'channels';
+      state.section = (section === 'about' || section === 'new-session' || section === 'snowluma' || section === 'updates') ? section : 'channels';
+      if (state.section !== 'updates') state.updates.confirmAction = null;
       render();
       if (state.section === 'new-session') refreshNewSession();
+      if (state.section === 'updates') refreshUpdates();
       if (state.section === 'snowluma') {
         slRefreshStatus();
         slRefreshLogs();
@@ -2080,6 +2258,23 @@
       if (key && state.form && state.sub === 'form') {
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
         if (key === 'allowAllUsers' && state.form[key]) state.highlightAllowAll = false;
+      }
+      const uKey = el.getAttribute('data-update-field');
+      if (uKey && state.section === 'updates' && state.updates.status) {
+        const body = {};
+        body[uKey] = el.value;
+        state.updates.busy = 'config';
+        render();
+        request('/api/update/config', { method: 'PUT', body }).then(() => {
+          state.updates.notice = '自动更新配置已保存';
+          state.updates.busy = '';
+          return refreshUpdates(false);
+        }).catch(err => {
+          state.updates.busy = '';
+          state.updates.error = err.message || '保存配置失败';
+          if (state.section === 'updates') render();
+        });
+        return;
       }
       const nsKey = el.getAttribute('data-new-session-field');
       if (nsKey && state.section === 'new-session') {
@@ -2301,6 +2496,37 @@
     }
   }
 
+
+    function maybeNotifyAvailableUpdate() {
+      if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+      try {
+        const key = 'blora-update-notified';
+        if (window.sessionStorage && sessionStorage.getItem(key)) return;
+      } catch (_) {}
+      fetch('/api/update/status', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null).then(st => {
+        if (!st || !st.runtime) return;
+        const ver = st.runtime.staged_version || st.runtime.available_version;
+        if (!ver) return;
+        try { if (window.sessionStorage) sessionStorage.setItem('blora-update-notified', ver); } catch (_) {}
+        const msg = st.runtime.staged_version
+          ? ('Blora 新版本 ' + ver + ' 已下载，将在空闲时自动生效（设置 → 更新）')
+          : ('Blora 发现新版本 ' + ver + '（设置 → 更新）');
+        if (window.app && typeof window.app.showToast === 'function') {
+          window.app.showToast(msg, 'info');
+        } else if (typeof document !== 'undefined') {
+          const stack = document.getElementById('toast-stack');
+          if (stack) {
+            const node = document.createElement('div');
+            node.className = 'app-toast app-toast--info';
+            node.textContent = msg;
+            stack.appendChild(node);
+            setTimeout(() => node.remove(), 4800);
+          }
+        }
+      }).catch(() => {});
+    }
+    if (typeof setTimeout === 'function') setTimeout(maybeNotifyAvailableUpdate, 4000);
+
   if (typeof window !== 'undefined') {
     window.BloraSettings = {
       open,
@@ -2366,6 +2592,7 @@
       renderPairingHtml,
       renderGroupAuthHtml,
       renderNewSessionHtml,
+      renderUpdatesHtml,
     };
   }
 })();

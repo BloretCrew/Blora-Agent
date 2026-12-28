@@ -10,7 +10,7 @@ use crate::{
     acp, agent_commands, channels_commands, command_dispatch, connect_commands, daemon,
     daemon_commands, daemon_session_commands, desktop_commands, github, memory_commands,
     permission_commands, plugin_commands, run_commands, session_commands, snowluma_commands,
-    state_commands, tui_commands, usage_commands, user_commands, web_service,
+    state_commands, tui_commands, update_commands, usage_commands, user_commands, web_service,
 };
 use blora_runtime::PermissionMode;
 
@@ -30,6 +30,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         None => {
             let home = resolve_home(cli.home.as_deref())?;
+            let _ = blora_updater::apply::apply_on_startup(&home);
             tui_commands::run(&home, cli.workspace.as_deref(), None)
         }
         Some(Commands::Permissions { command }) => {
@@ -95,6 +96,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Snowluma { command }) => {
             snowluma_commands::dispatch(cli.home.as_deref(), &command)
+        }
+        Some(Commands::Update { command }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            update_commands::dispatch(&home, command)
         }
         Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;

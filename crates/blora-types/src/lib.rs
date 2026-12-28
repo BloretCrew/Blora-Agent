@@ -16,6 +16,7 @@ mod mode;
 mod private_fs;
 mod status;
 mod time;
+pub mod update;
 mod visibility;
 
 pub use actor::Actor;

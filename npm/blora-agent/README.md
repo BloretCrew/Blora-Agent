@@ -22,6 +22,21 @@ BLORA_DOWNLOAD_URL=https://mirror.example.com/blora-27.0.0-beta.5-macos-x86_64.t
 
 `BLORA_DOWNLOAD_BASE_URL` replaces the default `https://github.com/BloretCrew/Blora-Agent/releases/download` base URL.
 
+## Automatic Updates
+
+Starting with this wrapper, `blora` checks GitHub Releases in the background (default channel: `stable`), downloads and SHA-256-verifies new versions into `~/.blora/updates/releases/<version>/`, and switches to them via `~/.blora/updates/active.json` when the daemon is idle or on its next start. The wrapper does not run `npm install -g` or modify `node_modules` during background updates.
+
+```bash
+blora update                 # show current version, channel and staged status
+blora update check           # check for a new release now
+blora update config --mode notify   # staged (default) | notify | off
+blora update config --channel beta  # stable (default) | beta
+blora update now --yes       # download and apply immediately (restarts daemon)
+blora update rollback --yes  # roll back to the previous version
+```
+
+Set `BLORA_DISABLE_AUTOUPDATER=1` to disable automatic background updates, or `BLORA_DISABLE_STAGED_UPDATE=1` to run the binary bundled inside the npm package instead of the staged one. See `docs/operations/auto-update.md` in the main repository for details.
+
 ## CrewRouter Connector Quickstart
 
 Install a single package and use only the `blora` command:

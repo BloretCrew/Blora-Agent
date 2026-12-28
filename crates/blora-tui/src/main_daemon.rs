@@ -99,6 +99,8 @@ pub(crate) enum Command {
         stop_running: bool,
     },
     ShadowPreferences,
+    UpdateRefresh,
+    UpdateRun(crate::update_settings::UpdateRequest),
     SetShadowEvaluation(bool),
     LabelShadowEvaluation(String, String),
 }
@@ -130,6 +132,12 @@ pub(crate) enum Reply {
     ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
+    UpdateStatus(Box<Result<blora_types::update::UpdateStatus, String>>),
+    UpdateRunResult {
+        message: Result<String, String>,
+        status: Box<Result<blora_types::update::UpdateStatus, String>>,
+        restart_like: bool,
+    },
 }
 
 pub(crate) struct McpPayload {
@@ -1685,6 +1693,53 @@ impl Worker {
                     let preferences = self.client.tui_preferences().map_err(text);
                     self.send(Reply::ShadowPreferences(Box::new(preferences)));
                 }
+                Command::UpdateRefresh => {
+                    let status = crate::update_settings::refresh_status(&self.client);
+                    self.send(Reply::UpdateStatus(Box::new(status)));
+                }
+                Command::UpdateRun(request) => {
+                    let is_config = matches!(
+                        request,
+                        crate::update_settings::UpdateRequest::Config { .. }
+                    );
+                    let restart_like = matches!(
+                        request,
+                        crate::update_settings::UpdateRequest::Apply { .. }
+                            | crate::update_settings::UpdateRequest::Rollback
+                    );
+                    let message = crate::update_settings::run_request(&self.client, request);
+                    if restart_like {
+                        // Helper restarts the daemon on a new port; refresh discovery like RestartDaemon.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(60);
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        while std::time::Instant::now() < deadline {
+                            if self.client.refresh_connection().is_ok()
+                                && crate::update_settings::refresh_status(&self.client).is_ok()
+                            {
+                                self.attached = None;
+                                self.last_view = None;
+                                let _ = self.update();
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    }
+                    let status = crate::update_settings::refresh_status(&self.client);
+                    if is_config || message.is_ok() || !restart_like {
+                        self.send(Reply::UpdateRunResult {
+                            message,
+                            status: Box::new(status),
+                            restart_like,
+                        });
+                    } else {
+                        self.send(Reply::UpdateRunResult {
+                            message,
+                            status: Box::new(status),
+                            restart_like,
+                        });
+                    }
+                }
                 Command::SetShadowEvaluation(enabled) => {
                     let result = self
                         .client
@@ -2721,6 +2776,16 @@ impl Ui {
         let mut changed = false;
         let mut sessions_changed = false;
         let mut projection_resync_required = false;
+        if let Some(dialog) = settings_dialog.as_mut() {
+            if dialog.page == crate::update_settings::PAGE {
+                if let Some(request) = dialog.update_page.pending_request.take() {
+                    let _ = self.dispatch(daemon, Command::UpdateRun(request));
+                } else if !dialog.update_page.refreshed_once {
+                    dialog.update_page.refreshed_once = true;
+                    let _ = self.dispatch(daemon, Command::UpdateRefresh);
+                }
+            }
+        }
         loop {
             match daemon.replies.try_recv() {
                 Ok(Reply::View(update)) => {
@@ -2964,6 +3029,37 @@ impl Ui {
                                 dialog.daemon.error = Some(error.clone());
                             }
                             *status = error;
+                        }
+                    }
+                }
+                Ok(Reply::UpdateStatus(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        dialog.apply_update_status_refresh((*result).clone());
+                    }
+                }
+                Ok(Reply::UpdateRunResult {
+                    message,
+                    status: new_status,
+                    restart_like,
+                }) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        dialog.apply_update_config_result(*new_status);
+                    }
+                    match message {
+                        Ok(msg) => {
+                            *status = msg.clone();
+                            *notice = Some(msg);
+                            if restart_like {
+                                let _ = self.dispatch(daemon, Command::Refresh);
+                            }
+                        }
+                        Err(err) => {
+                            *status = err.clone();
+                            if let Some(dialog) = settings_dialog.as_mut() {
+                                dialog.update_page.error = Some(err);
+                            }
                         }
                     }
                 }
@@ -5317,6 +5413,22 @@ impl Ui {
                         "settings" if args.is_empty() => {
                             right.control_owner = crate::right_panel::ControlOwner::Main;
                             self.open_settings(daemon, &mut dialogs);
+                            None
+                        }
+                        "update" => {
+                            right.control_owner = crate::right_panel::ControlOwner::Main;
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Settings);
+                            let mut dialog = crate::view::SettingsDialog::with_daemon(
+                                crate::update_settings::PAGE,
+                                daemon.client.endpoint(),
+                            );
+                            dialog.update_page.busy = false;
+                            dialog.update_page.refreshed_once = true;
+                            *dialogs.settings_dialog = Some(dialog);
+                            let _ = self.dispatch(daemon, Command::UpdateRefresh);
+                            *status = "正在读取版本与自动更新状态…".to_owned();
                             None
                         }
                         "settings" => {

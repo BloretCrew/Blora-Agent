@@ -15,7 +15,7 @@ static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 pub(crate) static IMAGE_PROTOCOL_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 9;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 10;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
 pub(crate) const NEW_SESSION_PAGE: usize = 7;
@@ -125,6 +125,14 @@ pub(crate) const SETTINGS_PAGES: [SettingsPageMeta; SETTINGS_PAGE_COUNT] = [
         title: "群聊",
         short_title: "群聊",
         subtitle: "QQ 群聊监控、群配置与唤醒日志",
+    },
+    SettingsPageMeta {
+        index: crate::update_settings::PAGE,
+        group: SettingsGroup::Services,
+        icon: "↻",
+        title: "自动更新",
+        short_title: "更新",
+        subtitle: "版本检查、后台暂存与切换回滚",
     },
 ];
 
@@ -428,6 +436,9 @@ impl InputAction {
         if dialog.page == crate::network_settings::PAGE {
             return self.apply_network(dialog);
         }
+        if dialog.page == crate::update_settings::PAGE {
+            return self.apply_update(dialog);
+        }
         if dialog.page == NEW_SESSION_PAGE {
             return self.apply_new_session(dialog);
         }
@@ -556,6 +567,115 @@ impl InputAction {
             }
         }
         InputOutcome::Stay
+    }
+
+    fn apply_update(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::update_settings::{
+            ROW_APPLY, ROW_CHANNEL, ROW_CHECK, ROW_INTERVAL, ROW_MODE, ROW_ROLLBACK, ROWS,
+        };
+        match self {
+            Self::Move(down) => {
+                dialog.daemon_confirm = None;
+                dialog.move_selection(down, ROWS);
+                InputOutcome::Stay
+            }
+            Self::NextPage => {
+                dialog.daemon_confirm = None;
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectPage(page) => {
+                dialog.daemon_confirm = None;
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::Adjust(forward)
+                if matches!(dialog.selected, ROW_MODE | ROW_CHANNEL | ROW_INTERVAL) =>
+            {
+                dialog.daemon_confirm = None;
+                if let Some(req) = dialog.apply_update_page_action(dialog.selected, forward, false)
+                {
+                    let _ = dialog.update_page.pending_request.replace(req);
+                    dialog.update_page.busy = true;
+                }
+                InputOutcome::Stay
+            }
+            Self::Adjust(_) | Self::Char(_) | Self::Backspace => InputOutcome::Stay,
+            Self::Cancel => {
+                if dialog.daemon_confirm.take().is_some() {
+                    InputOutcome::Stay
+                } else {
+                    InputOutcome::Close
+                }
+            }
+            Self::Back => InputOutcome::Close,
+            Self::SelectRow(row) if row < ROWS => {
+                dialog.selected = row;
+                if matches!(row, ROW_MODE | ROW_CHANNEL | ROW_INTERVAL) {
+                    if let Some(req) = dialog.apply_update_page_action(row, true, true) {
+                        dialog.update_page.pending_request = Some(req);
+                    }
+                } else if row == ROW_CHECK {
+                    dialog.update_page.busy = true;
+                    dialog.update_page.error = None;
+                    dialog.update_page.pending_request =
+                        Some(crate::update_settings::UpdateRequest::Check);
+                } else if (row == ROW_APPLY || row == ROW_ROLLBACK)
+                    && dialog.daemon_confirm == Some(row)
+                {
+                    dialog.daemon_confirm = None;
+                    dialog.update_page.busy = true;
+                    dialog.update_page.pending_request = Some(if row == ROW_APPLY {
+                        crate::update_settings::UpdateRequest::Apply { force: false }
+                    } else {
+                        crate::update_settings::UpdateRequest::Rollback
+                    });
+                } else if row == ROW_APPLY || row == ROW_ROLLBACK {
+                    dialog.daemon_confirm = Some(row);
+                }
+                InputOutcome::Stay
+            }
+            Self::Confirm | Self::SelectRow(_) => {
+                let row = dialog.selected.min(ROWS - 1);
+                if dialog.update_page.busy {
+                    return InputOutcome::Stay;
+                }
+                if row == ROW_APPLY || row == ROW_ROLLBACK {
+                    if dialog.daemon_confirm != Some(row) {
+                        dialog.daemon_confirm = Some(row);
+                        return InputOutcome::Stay;
+                    }
+                }
+                dialog.daemon_confirm = None;
+                match row {
+                    ROW_MODE | ROW_CHANNEL | ROW_INTERVAL => {
+                        if let Some(req) = dialog.apply_update_page_action(row, true, false) {
+                            dialog.update_page.pending_request = Some(req);
+                        }
+                    }
+                    ROW_CHECK => {
+                        dialog.update_page.busy = true;
+                        dialog.update_page.error = None;
+                        dialog.update_page.pending_request =
+                            Some(crate::update_settings::UpdateRequest::Check);
+                    }
+                    ROW_APPLY => {
+                        dialog.update_page.busy = true;
+                        dialog.update_page.error = None;
+                        dialog.update_page.pending_request =
+                            Some(crate::update_settings::UpdateRequest::Apply { force: false });
+                    }
+                    ROW_ROLLBACK => {
+                        dialog.update_page.busy = true;
+                        dialog.update_page.error = None;
+                        dialog.update_page.pending_request =
+                            Some(crate::update_settings::UpdateRequest::Rollback);
+                    }
+                    _ => {}
+                }
+                InputOutcome::Stay
+            }
+        }
     }
 
     fn apply_network(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
@@ -1070,6 +1190,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
+        crate::update_settings::PAGE => crate::update_settings::ROWS,
         CHANNELS_SETTINGS_PAGE => 24,
         NEW_SESSION_PAGE => NEW_SESSION_ROWS,
         GROUP_SETTINGS_PAGE => 24,
@@ -1994,5 +2115,39 @@ mod appearance_settings_tests {
             dialog.take_network_action(),
             Some(NetworkAction::ClearFailures)
         );
+    }
+}
+
+#[cfg(test)]
+mod update_page_tests {
+    use super::*;
+
+    #[test]
+    fn update_settings_page_rows_and_cycling_work() {
+        assert_eq!(
+            settings_page_len(crate::update_settings::PAGE),
+            crate::update_settings::ROWS
+        );
+        assert_eq!(page_meta(crate::update_settings::PAGE).title, "自动更新");
+        let mut dialog =
+            view::SettingsDialog::with_daemon(crate::update_settings::PAGE, "127.0.0.1:1".into());
+        dialog.update_page.status = Some(blora_types::update::UpdateStatus {
+            current_version: "27.0.0".into(),
+            config: Default::default(),
+            install_method: blora_types::update::InstallMethodInfo {
+                kind: blora_types::update::InstallMethodKind::Npm,
+                label: "npm".into(),
+                can_auto_apply: true,
+                exe_path: String::new(),
+            },
+            runtime: Default::default(),
+            auto_update_disabled: false,
+            staged_path: None,
+            supports_apply: true,
+        });
+        dialog.selected = crate::update_settings::ROW_MODE;
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(dialog.update_page.busy);
+        assert!(dialog.update_page.pending_request.is_some());
     }
 }

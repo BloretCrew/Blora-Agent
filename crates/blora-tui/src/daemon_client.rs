@@ -19,6 +19,7 @@ mod run_api;
 mod session_api;
 mod transport;
 mod types;
+mod update_api;
 mod workspace_api;
 pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationResponse};
 #[cfg(test)]

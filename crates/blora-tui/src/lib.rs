@@ -19,6 +19,7 @@ mod event_pump;
 mod event_routing;
 mod foreground_run;
 mod frame_coordinator;
+mod update_settings;
 use foreground_run::{Draft, ForegroundRun, RunTarget, SubmitCommit, commit_submit_outcome};
 mod git_dialog;
 mod git_status;
@@ -316,6 +317,10 @@ fn run_main(
         let mut git_frame =
             git_status::GitFrameCoordinator::new_with_wake(background_wake_sender.clone());
         let mut mcp_refresh = mcp_dialog_actions::LocalMcpRefresh::default();
+        let (update_notice_tx, update_notice_rx) =
+            std::sync::mpsc::channel::<(String, Option<String>)>();
+        let mut next_update_check = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let mut last_announced_update: Option<String> = None;
         let mut needs_redraw = true;
         if let Some(daemon) = &daemon {
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
@@ -367,6 +372,42 @@ fn run_main(
             let mut sessions_changed = false;
             let mut drain_resync_required = false;
             if let Some(daemon) = &daemon {
+                if std::time::Instant::now() >= next_update_check {
+                    next_update_check =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5 * 60);
+                    let client = daemon.client.clone();
+                    let tx = update_notice_tx.clone();
+                    scope.spawn(move || {
+                        if let Ok(status) = client.update_status() {
+                            if let Some(staged) = status.runtime.staged_version {
+                                if status.config.mode.to_string() != "off" {
+                                    let _ = tx.send((
+                                        staged.clone(),
+                                        Some(format!("新版本 {staged} 已下载校验，空闲时自动生效；输入 /update 可立即安装")),
+                                    ));
+                                }
+                            } else if let Some(av) = status.runtime.available_version {
+                                if status.config.mode.to_string() == "notify" {
+                                    let _ = tx.send((
+                                        av.clone(),
+                                        Some(format!("发现新版本 {av}，输入 /update 查看并安装")),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+                while let Ok((version, text)) = update_notice_rx.try_recv() {
+                    if last_announced_update.as_deref() != Some(version.as_str()) {
+                        last_announced_update = Some(version);
+                        if let Some(text) = text {
+                            if notice.is_none() {
+                                notice = Some(text);
+                            }
+                            needs_redraw = true;
+                        }
+                    }
+                }
                 let drained = daemon_ui.drain(
                     daemon,
                     &mut input,

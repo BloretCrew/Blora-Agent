@@ -23,6 +23,7 @@ blora-session.workspace = true
 blora-storage.workspace = true
 blora-tui.workspace = true
 blora-types.workspace = true
+blora-updater.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
@@ -38,6 +39,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+flate2.workspace = true
+tar.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

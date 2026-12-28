@@ -254,12 +254,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Blora Agent $GITHUB_REF_NAME" \
-              --prerelease \
-              --generate-notes
+            if [[ "$VERSION" == *-* ]]; then
+              gh release create "$GITHUB_REF_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "Blora Agent $GITHUB_REF_NAME" \
+                --prerelease \
+                --generate-notes
+            else
+              gh release create "$GITHUB_REF_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "Blora Agent $GITHUB_REF_NAME" \
+                --generate-notes
+            fi
           fi
           find assets -mindepth 1 -maxdepth 1 ! -type f -exec rm -rf {} +
           gh release upload "$GITHUB_REF_NAME" assets/* \
@@ -285,7 +293,14 @@ jobs:
         run: npm install --global npm@11
       - name: Publish installer
         run: |
-          output=$(npm publish ./npm/blora-agent --tag beta --access public --provenance 2>&1)
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            DIST_TAG="beta"
+          else
+            DIST_TAG="latest"
+          fi
+          echo "Publishing npm package with dist-tag: $DIST_TAG"
+          output=$(npm publish ./npm/blora-agent --tag "$DIST_TAG" --access public --provenance 2>&1)
           status=$?
           echo "$output"
           if [ $status -ne 0 ]; then

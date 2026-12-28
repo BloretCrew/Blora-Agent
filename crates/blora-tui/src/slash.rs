@@ -330,6 +330,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "system",
     ),
     cmd(
+        "update",
+        &[],
+        "[status|check|now]",
+        "检查并安装 Blora Agent 新版本 / 配置自动更新",
+        "system",
+    ),
+    cmd(
         "settings",
         &[],
         "[key=value]",

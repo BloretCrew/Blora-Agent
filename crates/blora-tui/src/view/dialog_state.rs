@@ -663,6 +663,7 @@ pub struct SettingsDialog {
     pub daemon_confirm: Option<usize>,
     pub channels: crate::channels_wizard::ChannelsState,
     pub(crate) new_session: crate::settings::NewSessionEditor,
+    pub update_page: crate::update_settings::UpdatePageState,
 }
 
 impl Default for SettingsDialog {
@@ -687,6 +688,7 @@ impl SettingsDialog {
             daemon_confirm: None,
             channels: crate::channels_wizard::ChannelsState::new(),
             new_session: Default::default(),
+            update_page: Default::default(),
         }
     }
 

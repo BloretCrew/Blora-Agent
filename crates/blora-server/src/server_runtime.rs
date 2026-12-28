@@ -165,7 +165,7 @@ where
         daemon_mode,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance: pump_maintenance,
-        maintenance_file,
+        maintenance_file: maintenance_file.clone(),
         control_token,
         desktop_tickets: Arc::default(),
         desktop_sessions: Arc::default(),
@@ -181,6 +181,15 @@ where
         })),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
+    let update_scheduler_handle = if daemon_mode {
+        state
+            .maintenance_file
+            .as_ref()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .map(|home| crate::update_scheduler::spawn_scheduler(home, shutdown_rx.clone()))
+    } else {
+        None
+    };
     let channels_mgr =
         crate::channels::ChannelManager::new(channels_root, state.workspace.clone(), channels_base);
     let channels_mgr_start = channels_mgr.clone();
@@ -236,6 +245,10 @@ where
     .map_err(|err| err.to_string());
     pump.abort();
     let _ = pump.await;
+    if let Some(handle) = update_scheduler_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
     state.connector.stop_active();
     let _ = connector_task.await;
     channels_stop_watcher.abort();
