@@ -1,41 +1,207 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! Clipboard access, paste previews, and bounded image conversion.
+//! Clipboard access, image attachment storage, paste previews, and bounded conversion.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use blora_content::AttachmentRef;
+use blora_exec::{AttachmentStore, image_mime_for};
 use blora_runtime::Runtime;
 use blora_session::TranscriptItem;
 use blora_types::SessionId;
-use std::io::Write;
 
-pub(crate) fn paste_clipboard(input: &mut String, preview: &mut Option<String>) {
-    if let Some((image_preview, bytes)) = read_clipboard_image_preview() {
-        input.push_str(&format!("[图片 {}]", format_bytes(bytes)));
-        *preview = Some(format!(
-            "剪贴板图片（{}）：\n{}",
-            format_bytes(bytes),
-            image_preview
-        ));
+/// Draft attachments bound to `[图片 #N]` tokens in the composer text.
+#[derive(Default, Debug)]
+pub(crate) struct DraftAttachments {
+    next_index: usize,
+    entries: Vec<(usize, AttachmentRef, PathBuf)>,
+}
+
+impl DraftAttachments {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add_image(
+        &mut self,
+        workspace: &Path,
+        session_id: Option<&str>,
+        bytes: &[u8],
+        name: Option<&str>,
+    ) -> Result<(usize, AttachmentRef, PathBuf), String> {
+        let mime = blora_exec::image_mime_for(Path::new(name.unwrap_or("paste.png")))
+            .unwrap_or("image/png");
+        let store = AttachmentStore::new(workspace);
+        let reference = store
+            .save_bytes(session_id.unwrap_or(""), "image", mime, name, bytes)
+            .map_err(|error| error.to_string())?;
+        let full_path = store
+            .resolve(&reference.path)
+            .map_err(|error| error.to_string())?;
+        let index = self.next_index + 1;
+        self.next_index = index;
+        self.entries
+            .push((index, reference.clone(), full_path.clone()));
+        Ok((index, reference, full_path))
+    }
+
+    pub(crate) fn add_file(
+        &mut self,
+        workspace: &Path,
+        session_id: Option<&str>,
+        path: &Path,
+    ) -> Result<(usize, AttachmentRef, PathBuf), String> {
+        let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let bytes = std::fs::read(&canonical).map_err(|error| error.to_string())?;
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("image.png");
+        self.add_image(workspace, session_id, &bytes, Some(name))
+    }
+
+    /// Remove entries whose `[图片 #N]` token no longer appears in `input`.
+    pub(crate) fn prune(&mut self, input: &str) {
+        self.entries
+            .retain(|(index, _, _)| input.contains(&format!("[图片 #{index}]")));
+    }
+
+    /// Collect attachments still referenced in `text`, in order of appearance.
+    pub(crate) fn attachments_for_text(&self, text: &str) -> Vec<AttachmentRef> {
+        let mut ordered: Vec<(usize, &AttachmentRef)> = Vec::new();
+        for (index, reference, _) in &self.entries {
+            let needle = format!("[图片 #{index}]");
+            if let Some(pos) = text.find(&needle) {
+                ordered.push((pos, reference));
+            }
+        }
+        ordered.sort_by_key(|(pos, _)| *pos);
+        ordered
+            .into_iter()
+            .map(|(_, reference)| reference.clone())
+            .collect()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.next_index = 0;
+    }
+
+    pub(crate) fn preview_text(&self, index: usize) -> Option<String> {
+        let (_, _, path) = self.entries.iter().find(|(id, _, _)| *id == index)?;
+        let max_cols = crate::terminal_image::preview_cols();
+        let max_rows = crate::terminal_image::preview_rows();
+        if let Some(rendered) =
+            crate::terminal_image::render_preview_image(path, max_cols, max_rows)
+        {
+            let mut out = String::from("剪贴板图片预览：\n");
+            for line in rendered.lines_as_ansi() {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            return Some(out);
+        }
+        Some(format!("剪贴板图片：{}", path.display()))
+    }
+
+    pub(crate) fn entry_path(&self, index: usize) -> Option<PathBuf> {
+        self.entries
+            .iter()
+            .find(|(id, _, _)| *id == index)
+            .map(|(_, _, path)| path.clone())
+    }
+}
+
+pub(crate) fn paste_clipboard_with_attachments(
+    input: &mut String,
+    preview: &mut Option<String>,
+    workspace: &Path,
+    session_id: Option<&str>,
+    draft: &mut DraftAttachments,
+) {
+    if let Some(bytes) = read_clipboard_image_bytes() {
+        attach_image_bytes(input, preview, workspace, session_id, draft, &bytes, None);
     } else if let Some(text) = read_clipboard_text() {
-        insert_pasted_text(input, preview, &text);
+        insert_pasted_text_with_attachments(input, preview, &text, workspace, session_id, draft);
     } else {
         *preview = Some("无法读取剪贴板，请使用终端的 Ctrl+Shift+V 粘贴。".to_owned());
     }
 }
 
-pub(crate) fn insert_pasted_text(input: &mut String, preview: &mut Option<String>, text: &str) {
-    if let Some((image_preview, bytes)) = read_clipboard_image_preview() {
-        input.push_str(&format!("[图片 {}]", format_bytes(bytes)));
-        *preview = Some(format!(
-            "剪贴板图片（{}）：\n{}",
-            format_bytes(bytes),
-            image_preview
-        ));
+fn attach_image_bytes(
+    input: &mut String,
+    preview: &mut Option<String>,
+    workspace: &Path,
+    session_id: Option<&str>,
+    draft: &mut DraftAttachments,
+    bytes: &[u8],
+    name: Option<&str>,
+) {
+    match draft.add_image(workspace, session_id, bytes, name) {
+        Ok((index, reference, path)) => {
+            if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+                input.push(' ');
+            }
+            input.push_str(&format!("[图片 #{index}]"));
+            let size = reference.width.zip(reference.height).map_or_else(
+                || format_bytes(bytes.len()),
+                |(w, h)| format!("{} · {w}x{h}", format_bytes(bytes.len())),
+            );
+            let header = format!("剪贴板图片（{size}）");
+            let body = draft
+                .preview_text(index)
+                .unwrap_or_else(|| path.display().to_string());
+            *preview = Some(format!("{header}\n{body}"));
+            draft.prune(input);
+        }
+        Err(error) => {
+            *preview = Some(format!("无法保存剪贴板图片：{error}"));
+        }
+    }
+}
+
+pub(crate) fn insert_pasted_text_with_attachments(
+    input: &mut String,
+    preview: &mut Option<String>,
+    text: &str,
+    workspace: &Path,
+    session_id: Option<&str>,
+    draft: &mut DraftAttachments,
+) {
+    let paths = parse_image_paths(text);
+    if !paths.is_empty() {
+        let mut attached = 0usize;
+        for path in &paths {
+            if let Ok((index, _, _)) = draft.add_file(workspace, session_id, path) {
+                if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+                    input.push(' ');
+                }
+                input.push_str(&format!("[图片 #{index}]"));
+                attached += 1;
+            }
+        }
+        if attached > 0 {
+            let first = draft.entry_path(draft.entries.last().map_or(1, |(id, _, _)| *id));
+            *preview =
+                first.map(|path| format!("已附加 {attached} 张图片，第一张：\n{}", path.display()));
+            draft.prune(input);
+            return;
+        }
+    }
+
+    if let Some(text_clipboard) =
+        clipboard_image_fallback(text, input, preview, workspace, session_id, draft)
+    {
+        *preview = Some(text_clipboard);
         return;
     }
+
     const LARGE_PASTE_BYTES: usize = 512;
     if text.len() < LARGE_PASTE_BYTES {
         input.push_str(text);
+        draft.prune(input);
         *preview = None;
         return;
     }
@@ -46,6 +212,82 @@ pub(crate) fn insert_pasted_text(input: &mut String, preview: &mut Option<String
         "剪贴板内容（预览）：\n{}",
         truncate_preview(&first_lines, 480)
     ));
+}
+
+fn clipboard_image_fallback(
+    text: &str,
+    input: &mut String,
+    preview: &mut Option<String>,
+    workspace: &Path,
+    session_id: Option<&str>,
+    draft: &mut DraftAttachments,
+) -> Option<String> {
+    if text.trim().is_empty()
+        && let Some(bytes) = read_clipboard_image_bytes()
+    {
+        attach_image_bytes(input, preview, workspace, session_id, draft, &bytes, None);
+        return preview.clone();
+    }
+    None
+}
+
+/// Parse pasted file paths that point to existing local image files.
+pub(crate) fn parse_image_paths(text: &str) -> Vec<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Vec::new();
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    let candidates: Vec<&str> = if unquoted.lines().count() > 1 {
+        unquoted
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect()
+    } else {
+        unquoted.split_whitespace().collect()
+    };
+    let mut paths = Vec::new();
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        if image_mime_for(path).is_some() && path.is_file() {
+            paths.push(path.to_path_buf());
+        } else {
+            paths.clear();
+            break;
+        }
+    }
+    paths
+}
+
+fn read_clipboard_image_bytes() -> Option<Vec<u8>> {
+    for (program, args) in [
+        ("wl-paste", vec!["--no-newline", "--type", "image/png"]),
+        (
+            "xclip",
+            vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+        ),
+    ] {
+        let output = std::process::Command::new(program)
+            .args(&args)
+            .output()
+            .ok()?;
+        if output.status.success()
+            && !output.stdout.is_empty()
+            && output.stdout.starts_with(&[0x89, b'P', b'N', b'G'])
+        {
+            return Some(output.stdout);
+        }
+    }
+    None
 }
 
 fn format_bytes(bytes: usize) -> String {
@@ -83,7 +325,8 @@ pub(crate) fn clip_text(text: &str, max_lines: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clip_text;
+    use super::{DraftAttachments, clip_text, parse_image_paths};
+    use std::io::Cursor;
 
     #[test]
     fn clipping_preserves_short_text_and_marks_truncated_lines() {
@@ -91,96 +334,47 @@ mod tests {
         assert_eq!(clip_text("one\ntwo\nthree", 2), "one\ntwo\n…");
         assert_eq!(clip_text("one\ntwo", 0), "…");
     }
-}
 
-fn read_clipboard_image_preview() -> Option<(String, usize)> {
-    let output = std::process::Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return None;
-    }
-    let bytes = output.stdout;
-    let temp = std::env::temp_dir().join(format!("blora-paste-{}.png", std::process::id()));
-    std::fs::write(&temp, &bytes).ok()?;
-    let preview = std::process::Command::new("convert")
-        .arg(&temp)
-        .args(["-resize", "48x18", "txt:-"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-        })
-        .map(|text| ascii_image_preview(&text))
-        .unwrap_or_else(|| "[终端不支持图像预览，请使用外部查看器打开图片]".to_owned());
-    let _ = std::fs::remove_file(temp);
-    Some((preview, bytes.len()))
-}
+    #[test]
+    fn image_paths_are_recognized_only_for_real_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("cat.png");
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&png, &bytes).unwrap();
+        let txt = dir.path().join("note.txt");
+        std::fs::write(&txt, "hello").unwrap();
 
-fn ascii_image_preview(text: &str) -> String {
-    let shades: Vec<char> = " .:-=+*#%@".chars().collect();
-    let mut pixels = Vec::new();
-    let mut width = 0usize;
-    let mut height = 0usize;
-    for line in text.lines().skip(1) {
-        let Some((coordinate, rgba)) = line.split_once(": (") else {
-            continue;
-        };
-        let mut coordinates = coordinate.split(',');
-        let Some(x) = coordinates
-            .next()
-            .and_then(|value| value.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        let Some(y) = coordinates
-            .next()
-            .and_then(|value| value.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        let Some(rgb) = rgba.split(')').next() else {
-            continue;
-        };
-        let channels: Vec<u8> = rgb
-            .split(',')
-            .take(3)
-            .filter_map(|part| {
-                let value = part.trim().trim_end_matches('%').parse::<f32>().ok()?;
-                Some(if part.trim().ends_with('%') {
-                    (value * 2.55).round() as u8
-                } else {
-                    value.clamp(0.0, 255.0) as u8
-                })
-            })
-            .collect();
-        if channels.len() == 3 {
-            width = width.max(x + 1);
-            height = height.max(y + 1);
-            let luminance = (u32::from(channels[0]) * 299
-                + u32::from(channels[1]) * 587
-                + u32::from(channels[2]) * 114)
-                / 1000;
-            let index = luminance as usize * (shades.len() - 1) / 255;
-            pixels.push((x, y, shades[index]));
-        }
+        assert_eq!(parse_image_paths(png.to_str().unwrap()), vec![png.clone()]);
+        assert!(parse_image_paths(txt.to_str().unwrap()).is_empty());
+        assert!(parse_image_paths("not a path.png").is_empty());
     }
-    if pixels.is_empty() || width == 0 || height == 0 {
-        return "[无法生成图像预览]".to_owned();
+
+    #[test]
+    fn draft_attachments_prune_and_collect_by_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = DraftAttachments::new();
+        let (first, _, _) = draft
+            .add_image(dir.path(), Some("s1"), b"fake-png-bytes", Some("a.png"))
+            .unwrap();
+        let (second, _, _) = draft
+            .add_image(dir.path(), Some("s1"), b"fake-png-bytes-2", Some("b.png"))
+            .unwrap();
+        let input = format!("看第二张 [图片 #{second}] 再看第一张 [图片 #{first}]");
+        assert_eq!(draft.attachments_for_text(&input).len(), 2);
+        assert_eq!(
+            draft.attachments_for_text(&input)[0].name.as_deref(),
+            Some("b.png")
+        );
+        draft.prune(&format!("[图片 #{first}]"));
+        assert_eq!(draft.attachments_for_text(&input).len(), 1);
+        assert_eq!(
+            draft.attachments_for_text(&input)[0].name.as_deref(),
+            Some("a.png")
+        );
     }
-    let mut canvas = vec![vec![' '; width]; height];
-    for (x, y, glyph) in pixels {
-        canvas[y][x] = glyph;
-    }
-    canvas
-        .into_iter()
-        .map(|row| row.into_iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub(crate) fn read_clipboard_text() -> Option<String> {
@@ -204,6 +398,18 @@ pub(crate) fn read_clipboard_text() -> Option<String> {
     None
 }
 
+fn clipboard_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
 pub(crate) fn copy_text_to_clipboard(text: &str) -> String {
     if write_clipboard(text) {
         return format!("copied {} chars", text.chars().count());
@@ -223,50 +429,35 @@ pub(crate) fn copy_last_assistant(runtime: &Runtime, session_id: &SessionId) -> 
                     None
                 }
             })
-        })
-        .unwrap_or_default();
-    if text.is_empty() {
-        return "nothing to copy".to_owned();
+        });
+    match text {
+        Some(text) => copy_text_to_clipboard(&text),
+        None => "no assistant reply yet".to_owned(),
     }
-    if write_clipboard(&text) {
-        return format!("copied {} chars", text.chars().count());
-    }
-    format!(
-        "no clipboard tool; last reply is {} chars",
-        text.chars().count()
-    )
 }
 
-fn clipboard_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = blora_runtime::command(program).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-pub(crate) fn write_clipboard(text: &str) -> bool {
-    let mut commands: Vec<(&str, &[&str])> = Vec::new();
-    #[cfg(windows)]
-    commands.push(("clip", &[] as &[&str]));
-    commands.extend([
-        ("wl-copy", &[][..]),
-        ("xclip", &["-selection", "clipboard"][..]),
-        ("xsel", &["--clipboard", "--input"][..]),
-        ("pbcopy", &[][..]),
-    ]);
-    for (program, args) in commands {
-        if let Ok(mut child) = blora_runtime::command(program)
-            .args(args)
+fn write_clipboard(text: &str) -> bool {
+    for (program, args) in [
+        ("wl-copy", Vec::new()),
+        ("xclip", vec!["-selection", "clipboard"]),
+        ("xsel", vec!["--clipboard", "--input"]),
+        ("pbcopy", Vec::new()),
+    ] {
+        let mut child = match std::process::Command::new(program)
+            .args(&args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().map(|status| status.success()).unwrap_or(false) {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_ok()
+        {
+            drop(stdin);
+            if child.wait().is_ok_and(|status| status.success()) {
                 return true;
             }
         }

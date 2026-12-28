@@ -12,6 +12,8 @@ static USER_MESSAGE_TINT: AtomicBool = AtomicBool::new(true);
 static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
+pub(crate) static IMAGE_PROTOCOL_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 pub(crate) const SETTINGS_PAGE_COUNT: usize = 9;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
@@ -298,6 +300,24 @@ pub(crate) enum DaemonAction {
 
 pub(crate) fn focus_mode() -> bool {
     FOCUS_MODE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn image_protocol_label() -> &'static str {
+    match IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) {
+        1 => "kitty",
+        2 => "unicode",
+        3 => "off",
+        _ => "auto",
+    }
+}
+
+pub(crate) fn image_protocol() -> crate::terminal_image::ImageProtocol {
+    match image_protocol_label() {
+        "kitty" => crate::terminal_image::ImageProtocol::Kitty,
+        "unicode" => crate::terminal_image::ImageProtocol::Unicode,
+        "off" => crate::terminal_image::ImageProtocol::Off,
+        _ => crate::terminal_image::resolve_protocol(),
+    }
 }
 
 pub(crate) fn user_message_tint() -> bool {
@@ -1660,6 +1680,10 @@ pub(super) fn apply_settings_row(
         (1, 9) => {
             let next = !info_panel_bars();
             INFO_PANEL_BARS.store(next, Ordering::Relaxed);
+        }
+        (1, 10) => {
+            let next = (IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) + 1) % 4;
+            IMAGE_PROTOCOL_MODE.store(next, Ordering::Relaxed);
         }
         (0, 0) => {
             *permission_mode = if increase {

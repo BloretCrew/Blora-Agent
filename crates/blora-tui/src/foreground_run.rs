@@ -43,6 +43,7 @@ pub(super) struct Draft<'a> {
     pub input: &'a mut String,
     pub history: &'a mut conversation::InputHistory,
     pub paste_preview: &'a mut Option<String>,
+    pub attachments: &'a mut crate::clipboard::DraftAttachments,
 }
 
 pub(super) enum SubmitOutcome {
@@ -167,10 +168,12 @@ impl<'scope> ForegroundRun<'scope> {
                 }
                 let follow = matches!(source, SubmitSource::FollowUp);
                 let mode = if follow { "follow_up" } else { "steer" };
+                let attachments = draft.attachments.attachments_for_text(draft.input);
                 SubmitOutcome::Status(
-                    match runtime.submit_input(session, mode, draft.input, vec![], "") {
+                    match runtime.submit_input(session, mode, draft.input, attachments, "") {
                         Ok(item) => {
                             draft.input.clear();
+                            draft.attachments.clear();
                             *draft.paste_preview = None;
                             if follow {
                                 format!("已排队 #{} · /queue 查看", item.id)
@@ -192,8 +195,10 @@ impl<'scope> ForegroundRun<'scope> {
                     draft.paste_preview,
                     !matches!(source, SubmitSource::Mouse),
                 );
-                let options =
+                let mut options =
                     run_policy::tui_run_options(target.permission, target.model, target.provider);
+                options.attachments = draft.attachments.attachments_for_text(&prompt);
+                draft.attachments.clear();
                 self.wake(session, options.clone());
                 let cancel = cancel.clone();
                 let session = session.clone();
@@ -326,6 +331,7 @@ mod tests {
                             input: &mut input,
                             history: &mut history,
                             paste_preview: &mut preview,
+                            attachments: &mut crate::clipboard::DraftAttachments::new(),
                         },
                         source,
                     ),

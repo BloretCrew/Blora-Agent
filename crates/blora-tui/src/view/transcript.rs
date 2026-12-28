@@ -4,10 +4,13 @@
 //! Transcript projection formatting, caching, and rendering helpers.
 
 use super::*;
+use blora_content::AttachmentRef;
 use blora_session::{SessionProjection, TranscriptItem};
 use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -89,9 +92,31 @@ pub(super) struct RenderedTranscript {
     pub(super) marks: Vec<ToolSummaryMark>,
     pub(super) live_visible: bool,
     pub(super) assistant_blocks: Vec<AssistantBlock>,
+    /// Kitty image placements occupying line ranges in `lines`.
+    pub(super) image_lines: Vec<ImagePlacement>,
     /// Indices of transcript lines whose leading cell is a star spinner that
     /// must be repainted every tick while an interface is streaming in.
     pub(super) ui_spinner_lines: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImagePlacement {
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) image: Arc<crate::terminal_image::RenderedImage>,
+}
+
+fn hash_attachments(attachments: &[AttachmentRef], hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for attachment in attachments {
+        attachment.id.hash(hasher);
+        attachment.kind.hash(hasher);
+        attachment.mime.hash(hasher);
+        attachment.name.hash(hasher);
+        attachment.path.hash(hasher);
+        attachment.sha256.hash(hasher);
+        attachment.bytes.hash(hasher);
+    }
 }
 
 fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
@@ -101,12 +126,14 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
     match item {
         TranscriptItem::User {
             text,
+            attachments,
             event_id,
             origin,
-            ..
         } => {
             1u8.hash(&mut hasher);
             text.hash(&mut hasher);
+            attachments.len().hash(&mut hasher);
+            hash_attachments(attachments, &mut hasher);
             event_id.hash(&mut hasher);
             origin.hash(&mut hasher);
         }
@@ -122,7 +149,7 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
             arguments,
             output,
             call_id,
-            ..
+            attachments,
         } => {
             3u8.hash(&mut hasher);
             name.hash(&mut hasher);
@@ -131,6 +158,8 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
             arguments.hash(&mut hasher);
             output.hash(&mut hasher);
             call_id.hash(&mut hasher);
+            attachments.len().hash(&mut hasher);
+            hash_attachments(attachments, &mut hasher);
         }
         TranscriptItem::System { summary, event_id } => {
             4u8.hash(&mut hasher);
@@ -218,6 +247,10 @@ pub(crate) struct TranscriptCache {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) marks: Vec<ToolSummaryMark>,
     pub(crate) live_visible: bool,
+    base_image_lines: Vec<ImagePlacement>,
+    image_lines: Vec<ImagePlacement>,
+    protocol: Option<crate::terminal_image::ImageProtocol>,
+    transmitted_images: HashMap<u32, (usize, usize)>,
     ui_spinner_lines: Vec<usize>,
     assistant_blocks: Vec<AssistantBlock>,
     reveal: RevealState,
@@ -241,6 +274,37 @@ impl TranscriptCache {
         user_label: &str,
         theme: &Theme,
     ) {
+        self.ensure_with_workspace(
+            projection,
+            Path::new("."),
+            session_id,
+            search,
+            hide_tools,
+            message_roles,
+            width,
+            user_label,
+            theme,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_with_workspace(
+        &mut self,
+        projection: &SessionProjection,
+        workspace: &Path,
+        session_id: &str,
+        search: Option<&str>,
+        hide_tools: bool,
+        message_roles: bool,
+        width: usize,
+        user_label: &str,
+        theme: &Theme,
+    ) {
+        let protocol = crate::settings::image_protocol();
+        if self.protocol != Some(protocol) {
+            self.transmitted_images.clear();
+            self.protocol = Some(protocol);
+        }
         let sequence = projection.last_sequence;
         let live = projection.live_assistant().unwrap_or("");
         let search_text = search.unwrap_or("");
@@ -302,7 +366,7 @@ impl TranscriptCache {
         if hit {
             return;
         }
-        let rendered = transcript_lines(
+        let rendered = transcript_lines_with_options(
             projection,
             search,
             hide_tools,
@@ -310,6 +374,8 @@ impl TranscriptCache {
             width,
             user_label,
             theme,
+            workspace,
+            protocol,
         );
         let live_visible = rendered.live_visible;
         let mut lines = rendered.lines;
@@ -332,9 +398,15 @@ impl TranscriptCache {
             self.live_key.clear();
         }
         self.ui_spinner_lines = rendered.ui_spinner_lines;
+        let image_lines = rendered.image_lines;
         self.base_lines = std::mem::take(&mut lines);
         self.base_marks = std::mem::take(&mut marks);
         self.base_blocks = std::mem::take(&mut blocks);
+        self.base_image_lines = image_lines
+            .into_iter()
+            .filter(|placement| placement.end_line <= self.base_lines.len())
+            .collect();
+        self.image_lines.clone_from(&self.base_image_lines);
         self.live_render_state = crate::markdown::RenderState::default();
         self.lines.clone_from(&self.base_lines);
         self.marks.clone_from(&self.base_marks);
@@ -390,6 +462,7 @@ impl TranscriptCache {
         self.lines.truncate(self.base_lines.len());
         self.marks.truncate(self.base_marks.len());
         self.assistant_blocks.truncate(self.base_blocks.len());
+        self.image_lines.clone_from(&self.base_image_lines);
         if !live.starts_with(&self.live_text) {
             self.live_render_state = crate::markdown::RenderState::default();
         }
@@ -464,8 +537,9 @@ impl TranscriptCache {
             .map(|session| session.id.as_str())
             .unwrap_or_default();
         if let Some(projection) = model.projection {
-            self.ensure(
+            self.ensure_with_workspace(
                 projection,
+                model.workspace,
                 &session_id,
                 model.search,
                 model.hide_tools,
@@ -551,6 +625,9 @@ impl TranscriptCache {
                             }
                         }
                         for line_index in visible_start..visible_end {
+                            if self.is_image_line(line_index) {
+                                continue;
+                            }
                             if let Some(line) = visible.get_mut(line_index - start_row) {
                                 let consumed =
                                     conceal_line_consume(line, block.body_column, remaining);
@@ -574,6 +651,44 @@ impl TranscriptCache {
     pub(crate) fn reveal_active(&self, now: Instant) -> bool {
         let _ = now;
         self.reveal.reveal_active(now)
+    }
+
+    fn is_image_line(&self, line_index: usize) -> bool {
+        self.image_lines
+            .iter()
+            .any(|placement| line_index >= placement.start_line && line_index < placement.end_line)
+    }
+
+    /// Collect Kitty APC payloads for images inside the window that is about to
+    /// be drawn. Writing these before `terminal.draw` guarantees the terminal
+    /// holds the pixels before it paints the placeholder cells.
+    pub(crate) fn prepare_visible_transmits(
+        &mut self,
+        height: usize,
+        scroll: usize,
+    ) -> Vec<String> {
+        if self.lines.is_empty() || height == 0 {
+            return Vec::new();
+        }
+        let start_row = window_start(self.lines.len(), height, scroll);
+        let visible_end = (start_row + height).min(self.lines.len());
+        let mut sequences = Vec::new();
+        for placement in &self.image_lines {
+            if placement.end_line <= start_row || placement.start_line >= visible_end {
+                continue;
+            }
+            let Some(sequence) = placement.image.transmit_sequence() else {
+                continue;
+            };
+            let size = (placement.image.cols, placement.image.rows);
+            if self.transmitted_images.get(&placement.image.image_id) == Some(&size) {
+                continue;
+            }
+            self.transmitted_images
+                .insert(placement.image.image_id, size);
+            sequences.push(sequence.to_owned());
+        }
+        sequences
     }
 }
 
@@ -1620,6 +1735,9 @@ fn imagine_lines(
     projection: &SessionProjection,
     width: usize,
     theme: &Theme,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+    image_lines: &mut Vec<ImagePlacement>,
 ) -> RenderedTranscript {
     let mut out = vec![Line::from(Span::styled(
         "已生成",
@@ -1647,13 +1765,24 @@ fn imagine_lines(
                     for (path, line) in images {
                         out.push(Line::default());
                         let caption = if prompt.is_empty() {
-                            path
+                            path.clone()
                         } else {
                             prompt.clone()
                         };
                         for wrapped in wrap_text(&caption, width.saturating_sub(2).max(8)) {
                             out.push(Line::from(Span::styled(wrapped, theme.fg(theme.text))));
                         }
+                        push_local_image(
+                            &mut out,
+                            image_lines,
+                            &workspace.join(&path),
+                            &path,
+                            width,
+                            protocol,
+                            theme,
+                            2,
+                            false,
+                        );
                         for wrapped in wrap_text(&line, width.saturating_sub(2).max(8)) {
                             out.push(Line::from(Span::styled(wrapped, theme.mute())));
                         }
@@ -1691,6 +1820,7 @@ fn imagine_lines(
         marks: Vec::new(),
         live_visible: false,
         assistant_blocks: Vec::new(),
+        image_lines: std::mem::take(image_lines),
         ui_spinner_lines: Vec::new(),
     }
 }
@@ -2036,6 +2166,7 @@ fn blob_plain(document: &blora_ui_protocol::UiDocument) -> String {
     blora_ui_protocol::plain_text(document)
 }
 
+#[cfg(test)]
 pub(super) fn transcript_lines(
     projection: &SessionProjection,
     search: Option<&str>,
@@ -2045,12 +2176,45 @@ pub(super) fn transcript_lines(
     user_label: &str,
     theme: &Theme,
 ) -> RenderedTranscript {
+    transcript_lines_with_options(
+        projection,
+        search,
+        hide_tools,
+        message_roles,
+        width,
+        user_label,
+        theme,
+        Path::new("."),
+        crate::terminal_image::resolve_protocol(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcript_lines_with_options(
+    projection: &SessionProjection,
+    search: Option<&str>,
+    hide_tools: bool,
+    message_roles: bool,
+    width: usize,
+    user_label: &str,
+    theme: &Theme,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+) -> RenderedTranscript {
+    let mut image_lines = Vec::new();
     if projection
         .session
         .as_ref()
         .is_some_and(|session| session.mode == Mode::Imagine)
     {
-        return imagine_lines(projection, width, theme);
+        return imagine_lines(
+            projection,
+            width,
+            theme,
+            workspace,
+            protocol,
+            &mut image_lines,
+        );
     }
     let needle = search.map(str::to_lowercase);
     let show_reasoning = show_reasoning();
@@ -2086,12 +2250,27 @@ pub(super) fn transcript_lines(
                 width,
                 theme,
             );
+            push_tool_images(
+                &mut out,
+                &mut image_lines,
+                &visible[start..index],
+                width,
+                workspace,
+                protocol,
+                theme,
+            );
+
             continue;
         }
         let item = visible[index].1;
         index += 1;
         match item {
-            TranscriptItem::User { text, origin, .. } => {
+            TranscriptItem::User {
+                text,
+                origin,
+                attachments,
+                ..
+            } => {
                 let stripped = blora_types::group_timeline::strip_group_timeline(text);
                 if origin.is_user()
                     && let Some(segments) =
@@ -2105,11 +2284,15 @@ pub(super) fn transcript_lines(
                             meta.name.trim().to_owned()
                         };
                         let accent = sender_palette_color(theme, &meta.name);
-                        push_block(
+                        push_text_with_images(
                             &mut out,
+                            &mut image_lines,
                             &label,
                             accent,
                             body,
+                            workspace,
+                            protocol,
+                            true,
                             width,
                             needle.as_deref(),
                             message_roles,
@@ -2122,11 +2305,15 @@ pub(super) fn transcript_lines(
                     } else {
                         user_label
                     };
-                    push_block(
+                    push_text_with_images(
                         &mut out,
+                        &mut image_lines,
                         label,
                         theme.rose,
                         text,
+                        workspace,
+                        protocol,
+                        true,
                         width,
                         needle.as_deref(),
                         message_roles,
@@ -2134,25 +2321,43 @@ pub(super) fn transcript_lines(
                     );
                 } else {
                     let label = user_input_origin_label(*origin, text);
-                    push_block_non_user(
+                    push_text_with_images(
                         &mut out,
+                        &mut image_lines,
                         &label,
                         theme.sage,
                         text,
+                        workspace,
+                        protocol,
+                        false,
                         width,
                         needle.as_deref(),
                         message_roles,
                         theme,
                     );
                 }
+                push_attachment_images(
+                    &mut out,
+                    &mut image_lines,
+                    attachments,
+                    width,
+                    workspace,
+                    protocol,
+                    theme,
+                    2,
+                );
             }
             TranscriptItem::Assistant { text, event_id } => {
                 let start_line = out.len();
-                push_block(
+                push_text_with_images(
                     &mut out,
+                    &mut image_lines,
                     "Blora",
                     theme.sage,
                     text,
+                    workspace,
+                    protocol,
+                    false,
                     width,
                     needle.as_deref(),
                     message_roles,
@@ -2388,6 +2593,7 @@ pub(super) fn transcript_lines(
         marks,
         live_visible,
         assistant_blocks,
+        image_lines,
         ui_spinner_lines,
     }
 }
@@ -2642,6 +2848,363 @@ fn user_input_origin_label(origin: blora_session::UserInputOrigin, text: &str) -
     }
 }
 
+fn push_text_with_images(
+    out: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<ImagePlacement>,
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+    user: bool,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) {
+    let segments = split_markdown_images(text);
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, MarkdownSegment::Image { .. }))
+    {
+        if user {
+            push_block(out, role, accent, text, width, needle, message_roles, theme);
+        } else {
+            push_block_non_user_text(out, role, accent, text, width, needle, message_roles, theme);
+        }
+        return;
+    }
+    for segment in segments {
+        match segment {
+            MarkdownSegment::Text(part) => {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                if user {
+                    push_block(
+                        out,
+                        role,
+                        accent,
+                        part.trim(),
+                        width,
+                        needle,
+                        message_roles,
+                        theme,
+                    );
+                } else {
+                    push_block_non_user_text(
+                        out,
+                        role,
+                        accent,
+                        part.trim(),
+                        width,
+                        needle,
+                        message_roles,
+                        theme,
+                    );
+                }
+            }
+            MarkdownSegment::Image { alt, path } => {
+                let full = resolve_workspace_image_path(workspace, &path);
+                if !push_local_image(
+                    out,
+                    image_lines,
+                    &full,
+                    alt,
+                    width,
+                    protocol,
+                    theme,
+                    2,
+                    true,
+                ) {
+                    // push_local_image already pushed a text fallback
+                }
+            }
+        }
+    }
+}
+
+fn push_block_non_user_text(
+    out: &mut Vec<Line<'static>>,
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) {
+    out.extend(role_block_lines_non_user(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+    ));
+}
+
+enum MarkdownSegment<'a> {
+    Text(&'a str),
+    Image { alt: &'a str, path: &'a str },
+}
+
+fn split_markdown_images(text: &str) -> Vec<MarkdownSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("![") {
+        if start > 0 {
+            segments.push(MarkdownSegment::Text(&rest[..start]));
+        }
+        let after = &rest[start + 2..];
+        let Some(close_bracket) = after.find(']') else {
+            segments.push(MarkdownSegment::Text(&rest[start..]));
+            return segments;
+        };
+        let Some(after_bracket) = after[close_bracket + 1..].strip_prefix('(') else {
+            segments.push(MarkdownSegment::Text(&rest[start..start + 3]));
+            rest = &rest[start + 3..];
+            continue;
+        };
+        let Some(close_paren) = after_bracket.find(')') else {
+            segments.push(MarkdownSegment::Text(&rest[start..]));
+            return segments;
+        };
+        let alt = &after[..close_bracket];
+        let path = after_bracket[..close_paren]
+            .trim()
+            .trim_matches('<')
+            .trim_matches('>');
+        if path.is_empty()
+            || path.starts_with("http://")
+            || path.starts_with("https://")
+            || path.starts_with("data:")
+        {
+            segments.push(MarkdownSegment::Text(
+                &rest[start..start + 2 + close_bracket + 1],
+            ));
+            rest = &rest[start + 2 + close_bracket + 1..];
+            continue;
+        }
+        segments.push(MarkdownSegment::Image { alt, path });
+        rest = &after_bracket[close_paren + 1..];
+    }
+    if !rest.is_empty() {
+        segments.push(MarkdownSegment::Text(rest));
+    }
+    segments
+}
+
+fn resolve_workspace_image_path(workspace: &Path, candidate: &str) -> std::path::PathBuf {
+    let unescaped = candidate.replace("%20", " ");
+    let candidate_path = Path::new(&unescaped);
+    if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        workspace.join(candidate_path)
+    }
+}
+
+fn image_fallback_text(label: &str, path: &Path) -> String {
+    let shown = if label.trim().is_empty() {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    } else {
+        label.trim().to_owned()
+    };
+    format!("[图片: {shown} · {}]", path.display())
+}
+
+fn push_local_image(
+    out: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<ImagePlacement>,
+    path: &Path,
+    label: &str,
+    width: usize,
+    protocol: crate::terminal_image::ImageProtocol,
+    theme: &Theme,
+    indent: usize,
+    show_fallback: bool,
+) -> bool {
+    let image = if protocol == crate::terminal_image::ImageProtocol::Off {
+        None
+    } else {
+        let max_cols = width.saturating_sub(indent).min(64);
+        crate::terminal_image::render_image(path, max_cols, 16, protocol)
+    };
+    if let Some(image) = image {
+        let start_line = out.len();
+        let prefix = " ".repeat(indent);
+        for line in image.lines() {
+            out.push(Line::from(vec![
+                Span::styled(prefix.clone(), theme.mute()),
+                line.spans[0].clone(),
+            ]));
+        }
+        image_lines.push(ImagePlacement {
+            start_line,
+            end_line: out.len(),
+            image,
+        });
+        return true;
+    }
+    if !show_fallback {
+        return false;
+    }
+    push_fallback_image_text(out, label, path, width, indent, theme);
+    false
+}
+
+fn supports_osc8_links() -> bool {
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if term.starts_with("screen") || std::env::var_os("TMUX").is_some() {
+        return false;
+    }
+    let program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        program.as_str(),
+        "iterm.app" | "vscode" | "ghostty" | "kitty" | "wezterm"
+    ) || std::env::var_os("WT_SESSION").is_some()
+        || term.contains("kitty")
+        || term.contains("ghostty")
+}
+
+fn push_fallback_image_text(
+    out: &mut Vec<Line<'static>>,
+    label: &str,
+    path: &Path,
+    width: usize,
+    indent: usize,
+    theme: &Theme,
+) {
+    let fallback = image_fallback_text(label, path);
+    for (index, wrapped) in wrap_text(&fallback, width.saturating_sub(indent).max(8))
+        .into_iter()
+        .enumerate()
+    {
+        if index == 0 && supports_osc8_links() {
+            if let Some(url) = file_url(path) {
+                let text = format!("\x1b]8;;{url}\x1b\\{wrapped}\x1b]8;;\x1b\\");
+                out.push(Line::from(vec![
+                    Span::styled(" ".repeat(indent), theme.mute()),
+                    Span::styled(text, theme.mute()),
+                ]));
+                continue;
+            }
+        }
+        out.push(Line::from(vec![
+            Span::styled(" ".repeat(indent), theme.mute()),
+            Span::styled(wrapped, theme.mute()),
+        ]));
+    }
+}
+
+fn file_url(path: &Path) -> Option<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let canonical = absolute.canonicalize().unwrap_or(absolute);
+    let text = canonical
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace(' ', "%20");
+    Some(format!("file://{text}"))
+}
+
+fn push_attachment_images(
+    out: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<ImagePlacement>,
+    attachments: &[AttachmentRef],
+    width: usize,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+    theme: &Theme,
+    indent: usize,
+) {
+    let images = attachments
+        .iter()
+        .filter(|attachment| attachment.is_image())
+        .collect::<Vec<_>>();
+    if images.is_empty() {
+        return;
+    }
+    for attachment in images {
+        let full = resolve_workspace_image_path(workspace, &attachment.path);
+        let label = attachment.name.as_deref().unwrap_or(&attachment.path);
+        push_local_image(
+            out,
+            image_lines,
+            &full,
+            label,
+            width,
+            protocol,
+            theme,
+            indent,
+            true,
+        );
+    }
+}
+
+fn push_tool_images(
+    out: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<ImagePlacement>,
+    group: &[(usize, &TranscriptItem)],
+    width: usize,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+    theme: &Theme,
+) {
+    let mut attachments = Vec::new();
+    for (_, item) in group {
+        if let TranscriptItem::Tool {
+            name,
+            status,
+            attachments: item_attachments,
+            ..
+        } = item
+        {
+            if status == "failed"
+                || status == "error"
+                || !matches!(
+                    name.as_str(),
+                    "view_image"
+                        | "read_file"
+                        | "edit_image"
+                        | "browser"
+                        | "computer"
+                        | "generate_image"
+                )
+            {
+                continue;
+            }
+            attachments.extend(
+                item_attachments
+                    .iter()
+                    .filter(|attachment| attachment.is_image())
+                    .cloned(),
+            );
+        }
+    }
+    push_attachment_images(
+        out,
+        image_lines,
+        &attachments,
+        width,
+        workspace,
+        protocol,
+        theme,
+        4,
+    );
+}
+
 fn push_block(
     out: &mut Vec<Line<'static>>,
     role: &str,
@@ -2653,27 +3216,6 @@ fn push_block(
     theme: &Theme,
 ) {
     out.extend(role_block_lines(
-        role,
-        accent,
-        text,
-        width,
-        needle,
-        message_roles,
-        theme,
-    ));
-}
-
-fn push_block_non_user(
-    out: &mut Vec<Line<'static>>,
-    role: &str,
-    accent: ratatui::style::Color,
-    text: &str,
-    width: usize,
-    needle: Option<&str>,
-    message_roles: bool,
-    theme: &Theme,
-) {
-    out.extend(role_block_lines_non_user(
         role,
         accent,
         text,
@@ -3364,5 +3906,266 @@ mod tests {
             state.counts("ses", std::slice::from_ref(&block), done, false),
             vec![None]
         );
+    }
+    use super::{
+        SessionProjection, TranscriptCache, TranscriptItem, plain_transcript_lines,
+        transcript_lines_with_options,
+    };
+    #[test]
+    fn transcript_renders_image_attachment_lines_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(80, 40)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let relative = ".blora/attachments/s1/cat.png";
+        let full = dir.path().join(relative);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &bytes).unwrap();
+
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::User {
+            text: "看看这张图".to_owned(),
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_cat".to_owned(),
+                kind: "image".to_owned(),
+                mime: "image/png".to_owned(),
+                name: Some("cat.png".to_owned()),
+                path: relative.to_owned(),
+                sha256: "hash".to_owned(),
+                bytes: bytes.len() as u64,
+                width: Some(80),
+                height: Some(40),
+            }],
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        let rendered = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Unicode,
+        );
+        assert_eq!(rendered.image_lines.len(), 1);
+        let placement = &rendered.image_lines[0];
+        assert!(placement.end_line - placement.start_line >= 2);
+        assert!(placement.end_line <= rendered.lines.len());
+
+        let off = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Off,
+        );
+        assert!(off.image_lines.is_empty());
+        let text = plain_transcript_lines(&off.lines).join("\n");
+        assert!(
+            text.contains("图片"),
+            "fallback should mention image: {text}"
+        );
+    }
+
+    #[test]
+    fn local_markdown_images_and_tool_attachments_are_rendered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(32, 32)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("shot.png"), &bytes).unwrap();
+
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "结果如下\n\n![截图](shot.png)".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "view_image".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some(r#"{"path":"shot.png"}"#.to_owned()),
+            output: Some("image shot.png".to_owned()),
+            call_id: Some("call-1".to_owned()),
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_shot".to_owned(),
+                kind: "image".to_owned(),
+                mime: "image/png".to_owned(),
+                name: Some("shot.png".to_owned()),
+                path: "shot.png".to_owned(),
+                sha256: "hash".to_owned(),
+                bytes: bytes.len() as u64,
+                width: Some(32),
+                height: Some(32),
+            }],
+        });
+        let rendered = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Kitty,
+        );
+        assert_eq!(
+            rendered.image_lines.len(),
+            2,
+            "assistant markdown image and tool image"
+        );
+        assert!(rendered.lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("\u{10eeee}"))
+        }));
+    }
+
+    #[test]
+    fn transcript_cache_tracks_image_placements_and_pending_transmits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(64, 32)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let relative = "img.png";
+        std::fs::write(dir.path().join(relative), &bytes).unwrap();
+
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "view_image".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: None,
+            output: Some("ok".to_owned()),
+            call_id: None,
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_1".to_owned(),
+                kind: "image".to_owned(),
+                mime: "image/png".to_owned(),
+                name: None,
+                path: relative.to_owned(),
+                sha256: "h".to_owned(),
+                bytes: bytes.len() as u64,
+                width: Some(64),
+                height: Some(32),
+            }],
+        });
+        // Force a single ensure with kitty protocol through workspace helper.
+        let mut cache = TranscriptCache::default();
+        crate::settings::IMAGE_PROTOCOL_MODE.store(1, std::sync::atomic::Ordering::Relaxed);
+        cache.ensure_with_workspace(
+            &projection,
+            dir.path(),
+            "ses-img",
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+        );
+        assert!(!cache.image_lines.is_empty());
+        let first = cache.prepare_visible_transmits(24, 0);
+        assert!(!first.is_empty());
+        let second = cache.prepare_visible_transmits(24, 0);
+        assert!(
+            second.is_empty(),
+            "already-transmitted image ids must not re-send APC"
+        );
+        crate::settings::IMAGE_PROTOCOL_MODE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn image_layout_is_stable_across_widths_and_protocol_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1000, 500)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("wide.png"), &bytes).unwrap();
+
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "view_image".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: None,
+            output: Some("ok".to_owned()),
+            call_id: None,
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_wide".to_owned(),
+                kind: "image".to_owned(),
+                mime: "image/png".to_owned(),
+                name: Some("wide.png".to_owned()),
+                path: "wide.png".to_owned(),
+                sha256: "h".to_owned(),
+                bytes: bytes.len() as u64,
+                width: Some(1000),
+                height: Some(500),
+            }],
+        });
+        let mut prev_width = 0;
+        for width in [24, 48, 120] {
+            let rendered = transcript_lines_with_options(
+                &projection,
+                None,
+                false,
+                true,
+                width,
+                "you",
+                &Theme::plain(),
+                dir.path(),
+                crate::terminal_image::ImageProtocol::Unicode,
+            );
+            assert_eq!(rendered.image_lines.len(), 1);
+            for line in &rendered.lines {
+                assert!(
+                    line.width() <= width.max(8),
+                    "line width {} exceeds {width}",
+                    line.width()
+                );
+            }
+            if prev_width > 0 {
+                let prev = transcript_lines_with_options(
+                    &projection,
+                    None,
+                    false,
+                    true,
+                    prev_width,
+                    "you",
+                    &Theme::plain(),
+                    dir.path(),
+                    crate::terminal_image::ImageProtocol::Unicode,
+                );
+                assert_ne!(
+                    prev.image_lines[0].image.cols,
+                    rendered.image_lines[0].image.cols
+                );
+            }
+            prev_width = width;
+        }
     }
 }

@@ -773,6 +773,7 @@ fn run_daemon_chat_request(
             confirmed,
             provider,
             model,
+            &[],
         )
     {
         error = Some(format!("发送侧聊失败：{submit_error}"));

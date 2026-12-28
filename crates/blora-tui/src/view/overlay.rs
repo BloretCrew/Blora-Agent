@@ -215,10 +215,13 @@ pub(crate) fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme
     let lines: Vec<Line> = body
         .lines()
         .map(|line| {
-            Line::from(vec![
-                Span::styled("  ", theme.fg(theme.sage)),
-                Span::styled(line.to_owned(), theme.dim()),
-            ])
+            let mut spans = vec![Span::styled("  ", theme.fg(theme.sage))];
+            if line.contains("\x1b[") {
+                spans.extend(ansi_line_spans(line, theme));
+            } else {
+                spans.push(Span::styled(line.to_owned(), theme.dim()));
+            }
+            Line::from(spans)
         })
         .collect();
     let content_area = if inner.height >= 3 && inner.width >= 8 {
@@ -295,4 +298,59 @@ pub(super) fn render_scrollable_notice(
         Paragraph::new(format!("{}/{} PgUp/PgDn · Esc", offset + 1, max + 1)).style(theme.dim()),
         Rect::new(box_inner.x, box_inner.bottom() - 1, box_inner.width, 1),
     );
+}
+
+fn ansi_line_spans(line: &str, theme: &Theme) -> Vec<Span<'static>> {
+    use ratatui::style::Color;
+    let mut out = Vec::new();
+    let mut style = theme.fg(theme.dim().fg.unwrap_or(theme.text));
+    let mut rest = line;
+    while let Some(start) = rest.find("\x1b[") {
+        if start > 0 {
+            out.push(Span::styled(rest[..start].to_owned(), style));
+        }
+        let Some(end) = rest[start..].find('m') else {
+            break;
+        };
+        let params = &rest[start + 2..start + end];
+        style = apply_sgr(style, params);
+        rest = &rest[start + end + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(Span::styled(rest.to_owned(), style));
+    }
+    let _ = Color::Reset;
+    out
+}
+
+fn apply_sgr(mut style: ratatui::style::Style, params: &str) -> ratatui::style::Style {
+    use ratatui::style::Color;
+    let nums: Vec<&str> = params.split(';').collect();
+    let mut index = 0usize;
+    while index < nums.len() {
+        match nums[index] {
+            "0" => return ratatui::style::Style::default(),
+            "39" => style.fg = None,
+            "49" => style.bg = None,
+            "38" | "48" if nums.get(index + 1) == Some(&"2") && index + 4 < nums.len() => {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    nums[index + 2].parse::<u8>(),
+                    nums[index + 3].parse::<u8>(),
+                    nums[index + 4].parse::<u8>(),
+                ) {
+                    let color = Color::Rgb(r, g, b);
+                    if nums[index] == "38" {
+                        style.fg = Some(color);
+                    } else {
+                        style.bg = Some(color);
+                    }
+                    index += 5;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    style
 }

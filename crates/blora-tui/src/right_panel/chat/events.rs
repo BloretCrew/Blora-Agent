@@ -185,9 +185,15 @@ fn side_slash_supported(name: &str) -> bool {
 fn insert_pasted_text(chat: &mut SideChat, text: &str) {
     let tail = chat.draft.split_off(chat.cursor);
     if text.is_empty() {
-        crate::paste_clipboard(&mut chat.draft, &mut chat.paste_preview);
+        if let Some(text) = crate::read_clipboard_text() {
+            chat.draft.push_str(&text);
+            chat.paste_preview = Some(crate::clipboard::clip_text(&text, 6));
+        }
     } else {
-        crate::insert_pasted_text(&mut chat.draft, &mut chat.paste_preview, text);
+        chat.draft.push_str(text);
+        if text.len() >= 512 {
+            chat.paste_preview = Some(crate::clipboard::clip_text(text, 6));
+        }
     }
     if chat.paste_preview.is_some() {
         chat.draft.push_str(&tail);

@@ -8,10 +8,7 @@ use add_provider::accept_saved_provider;
 mod approval_backend;
 mod clipboard;
 mod conversation;
-pub(crate) use clipboard::{
-    copy_last_assistant, copy_text_to_clipboard, insert_pasted_text, paste_clipboard,
-    read_clipboard_text,
-};
+pub(crate) use clipboard::{copy_last_assistant, copy_text_to_clipboard, read_clipboard_text};
 mod crewrouter;
 pub mod daemon_client;
 mod daemon_projection;
@@ -80,6 +77,7 @@ pub(crate) use slash_commands::split_slash;
 use slash_commands::{SlashContext, slash};
 mod channels_wizard;
 mod connect_wizard;
+mod terminal_image;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
@@ -234,6 +232,7 @@ fn run_main(
     let mut input = String::new();
     let mut input_history = conversation::InputHistory::default();
     let mut paste_preview: Option<String> = None;
+    let mut draft_attachments = clipboard::DraftAttachments::new();
     let startup_warning = if let Some(warning) = permission_load_warning {
         Some(warning)
     } else if permission_mode == PermissionMode::Yolo {
@@ -918,6 +917,16 @@ fn run_main(
                 needs_redraw = true;
             }
             if needs_redraw {
+                let inner_height = (hits.transcript.height as usize).max(1);
+                let transmits = transcript_cache
+                    .prepare_visible_transmits(inner_height, presentation.animated_scroll);
+                if !transmits.is_empty() {
+                    let mut out = std::io::stdout();
+                    for sequence in &transmits {
+                        let _ = out.write_all(sequence.as_bytes());
+                    }
+                    let _ = out.flush();
+                }
                 terminal
                     .draw(|frame| {
                         if frame.area().width < 20 || frame.area().height < 10 {
@@ -1360,7 +1369,17 @@ fn run_main(
                         let handled_channels = settings_dialog
                             .as_mut()
                             .is_some_and(|d| channels_wizard::handle_channels_paste(d, &text));
-                        if !handled_channels {
+                        if !handled_channels && top_dialog.is_none() {
+                            input_history.invalidate();
+                            clipboard::insert_pasted_text_with_attachments(
+                                &mut input,
+                                &mut paste_preview,
+                                &text,
+                                &active_workspace,
+                                session_id.as_ref().map(|id| id.as_str()),
+                                &mut draft_attachments,
+                            );
+                        } else if !handled_channels {
                             route_paste(
                                 top_dialog,
                                 &text,
@@ -1467,6 +1486,7 @@ fn run_main(
                             input: &mut input,
                             history: &mut input_history,
                             paste_preview: &mut paste_preview,
+                            draft_attachments: &mut draft_attachments,
                             slash_selected: &mut slash_selected,
                             slash_hits: &slash_hits,
                             scroll: &mut scroll,
@@ -1891,6 +1911,7 @@ fn run_main(
                                 input: &mut input,
                                 history: &mut input_history,
                                 paste_preview: &mut paste_preview,
+                                attachments: &mut draft_attachments,
                             },
                             source,
                         );

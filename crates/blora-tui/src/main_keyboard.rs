@@ -133,6 +133,7 @@ pub(super) struct KeyboardContext<'a, 'scope, 'env> {
     pub input: &'a mut String,
     pub history: &'a mut conversation::InputHistory,
     pub paste_preview: &'a mut Option<String>,
+    pub draft_attachments: &'a mut crate::clipboard::DraftAttachments,
     pub slash_selected: &'a mut usize,
     pub slash_hits: &'a [&'a slash::SlashCommand],
     pub scroll: &'a mut usize,
@@ -338,6 +339,19 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         context.sessions,
         key,
     ) {
+        return KeyboardOutcome::Consumed;
+    }
+    let paste_shortcut = (key.code == KeyCode::Char('v')
+        && key.modifiers.contains(KeyModifiers::CONTROL))
+        || key.code == KeyCode::Insert;
+    if paste_shortcut && top_dialog.is_none() {
+        crate::clipboard::paste_clipboard_with_attachments(
+            context.input,
+            context.paste_preview,
+            context.active_workspace,
+            context.session_id.map(|id| id.as_str()),
+            context.draft_attachments,
+        );
         return KeyboardOutcome::Consumed;
     }
     if input_routing::dispatch_clipboard_key(

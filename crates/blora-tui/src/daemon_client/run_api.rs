@@ -26,6 +26,7 @@ impl DaemonClient {
         confirmed: bool,
         provider: &str,
         model: &str,
+        attachments: &[blora_content::AttachmentRef],
     ) -> Result<RunReceipt, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/runs"),
@@ -36,6 +37,7 @@ impl DaemonClient {
                 "confirmed": confirmed,
                 "provider": (!provider.is_empty()).then_some(provider),
                 "model": (!model.is_empty()).then_some(model),
+                "attachments": attachments,
             }),
         )
     }
@@ -112,8 +114,9 @@ impl DaemonClient {
         text: &str,
         mode: &str,
         confirmed: bool,
+        attachments: &[blora_content::AttachmentRef],
     ) -> Result<Value, DaemonClientError> {
-        self.post_json(&format!("/api/sessions/{id}/inputs"),&serde_json::json!({"text":text,"mode":mode,"confirmed":confirmed,"client_message_id":blora_types::EventId::generate().to_string()}))
+        self.post_json(&format!("/api/sessions/{id}/inputs"),&serde_json::json!({"text":text,"mode":mode,"confirmed":confirmed,"client_message_id":blora_types::EventId::generate().to_string(),"attachments":attachments}))
     }
 
     pub(crate) fn inbox_command(&self, id: &str, args: &str) -> Result<String, String> {

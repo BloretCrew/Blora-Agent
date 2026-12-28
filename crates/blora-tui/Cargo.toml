@@ -10,6 +10,7 @@ description = "Terminal interface for Blora Agent."
 [dependencies]
 blora-harness.workspace = true
 blora-events.workspace = true
+blora-content.workspace = true
 blora-exec.workspace = true
 blora-catalog.workspace = true
 blora-crewrouter.workspace = true
@@ -25,6 +26,7 @@ blora-ui-lang.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+image.workspace = true
 portable-pty = "0.9"
 vt100 = "0.15"
 unicode-width.workspace = true

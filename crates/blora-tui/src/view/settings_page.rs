@@ -326,6 +326,15 @@ fn appearance_page(model: &FrameModel<'_>) -> PageContent {
                     on: settings::info_panel_bars(),
                 },
             )),
+            Item::Row(
+                RowModel::new(
+                    10,
+                    "终端图片协议",
+                    settings::image_protocol_label(),
+                    Control::Info,
+                )
+                .with_hint("Enter/←→ 切换 auto/kitty/unicode/off，也可用 BLORA_IMAGE_PROTOCOL"),
+            ),
         ],
     )
 }

@@ -58,6 +58,7 @@ pub(crate) enum Command {
         bool,
         String,
         String,
+        Vec<blora_content::AttachmentRef>,
     ),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
@@ -1339,7 +1340,16 @@ impl Worker {
                     self.select(id)?;
                     self.send(Reply::Status(format!("已打开项目：{workspace}")));
                 }
-                Command::Submit(follow, id, prompt, permission, confirmed, provider, model) => {
+                Command::Submit(
+                    follow,
+                    id,
+                    prompt,
+                    permission,
+                    confirmed,
+                    provider,
+                    model,
+                    attachments,
+                ) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -1365,7 +1375,7 @@ impl Worker {
                         let mode = if follow { "follow_up" } else { "steer" };
                         let item = self
                             .client
-                            .submit_input(id.as_str(), &prompt, mode, confirmed)
+                            .submit_input(id.as_str(), &prompt, mode, confirmed, &attachments)
                             .map_err(text)?;
                         let message = if follow {
                             format!("已排队 #{} · /queue 查看", item["id"])
@@ -1378,7 +1388,14 @@ impl Worker {
                             replacement.unwrap_or_else(|| SessionId::generate().to_string());
                         self.attached.as_mut().unwrap().pending_request = Some(request.clone());
                         match self.client.submit_main_run(
-                            &id, &request, &prompt, permission, confirmed, &provider, &model,
+                            &id,
+                            &request,
+                            &prompt,
+                            permission,
+                            confirmed,
+                            &provider,
+                            &model,
+                            &attachments,
                         ) {
                             Ok(receipt)
                                 if receipt.session_id == id.as_str()
@@ -1737,7 +1754,7 @@ impl Worker {
                             .map_err(text)?,
                         "steer" | "interject" => {
                             self.client
-                                .submit_input(id.as_str(), &args, "steer", false)
+                                .submit_input(id.as_str(), &args, "steer", false, &[])
                                 .map_err(text)?;
                             "已提交引导消息".into()
                         }
@@ -2321,6 +2338,7 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
 
 #[derive(Default)]
 pub(crate) struct Ui {
+    draft_attachments: crate::clipboard::DraftAttachments,
     active: Option<SessionId>,
     pub approvals: Vec<ApprovalSummary>,
     pub interrupted: bool,
@@ -4911,6 +4929,36 @@ impl Ui {
                 None
             }
         } else {
+            if let Some(key_event) = key
+                && dialogs.top_dialog.is_none()
+            {
+                let paste_key = (key_event.code == KeyCode::Char('v')
+                    && key_event.modifiers.contains(KeyModifiers::CONTROL))
+                    || key_event.code == KeyCode::Insert;
+                if paste_key {
+                    crate::clipboard::paste_clipboard_with_attachments(
+                        input,
+                        notice,
+                        workspace,
+                        id.as_ref().map(|sid| sid.as_str()),
+                        &mut self.draft_attachments,
+                    );
+                    return;
+                }
+            }
+            if let Event::Paste(text) = &event
+                && dialogs.top_dialog.is_none()
+            {
+                crate::clipboard::insert_pasted_text_with_attachments(
+                    input,
+                    notice,
+                    text,
+                    workspace,
+                    id.as_ref().map(|sid| sid.as_str()),
+                    &mut self.draft_attachments,
+                );
+                return;
+            }
             match (code, hit) {
                 (_, Some(Hit::SidebarSession(row))) => {
                     *dialogs.settings_dialog = None;
@@ -5629,6 +5677,7 @@ impl Ui {
                                 daemon_submit_confirmed(*permission, *dialogs.confirmed_permission),
                                 dialogs.provider.clone(),
                                 dialogs.model.clone(),
+                                self.draft_attachments.attachments_for_text(input),
                             )
                         })
                     }
@@ -5684,6 +5733,7 @@ impl Ui {
             match self.dispatch(daemon, command) {
                 Ok(()) if submitting => {
                     input.clear();
+                    self.draft_attachments.clear();
                     *scroll = 0;
                     *notice = None;
                 }
