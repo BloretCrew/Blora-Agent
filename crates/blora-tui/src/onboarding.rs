@@ -492,16 +492,14 @@ impl Onboarding {
                 "Blora 帮助你编写代码、处理任务与生成图像。设置账号，或稍后使用已有供应商。"
                     .to_owned()
             }
-            Step::Account if logged_in => format!("当前账号：{username}。继续不会修改供应商设置。"),
+            Step::Account if logged_in => format!("当前账号：{username}"),
             Step::Account => {
-                "按登录后才会申请设备码。已有自定义供应商或环境变量凭据可选择稍后设置。".to_owned()
+                "登录时才会申请设备码。已有供应商或环境变量凭据可稍后设置。".to_owned()
             }
             Step::Complete if logged_in => {
                 format!("账号：{username}。点击开始使用保存引导完成状态。")
             }
-            Step::Complete => {
-                "已选择稍后设置。供应商配置保持不变，CrewRouter 账号使用前仍需登录。".to_owned()
-            }
+            Step::Complete => "已选择稍后设置。CrewRouter 账号使用前仍需登录。".to_owned(),
         };
         let device = self
             .device

@@ -1497,7 +1497,7 @@ impl Worker {
                         return Err("daemon 未确认当前请求仍处于中断状态".into());
                     }
                     let mut evidence = String::from(
-                        "中断结果未知，不会重放工具。请检查完整会话历史、已记录工具、工作区变更与相关外部系统。记录不证明副作用发生或未发生。\n",
+                        "上次运行中断，结果未知。请先检查完整会话历史、已记录工具、工作区变更与相关外部系统。\n",
                     );
                     if let Some(guidance) = status.recovery_guidance {
                         for tool in guidance.recorded_tools {

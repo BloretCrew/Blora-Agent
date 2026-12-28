@@ -514,7 +514,7 @@ pub(super) fn append_display_event(lines: &mut Vec<Line<'static>>, sequence: u64
 
 pub(super) fn interrupted_run_notice(snapshot: &SessionSnapshot) -> Option<&'static str> {
     (snapshot.run_status.as_deref() == Some("interrupted")).then_some(
-        "此 session 有 interrupted run；副作用结果未知且不会自动恢复。检查历史/工具详情及工作区后，再决定是否以新请求重新运行。",
+        "此 session 有中断的 run；副作用结果未知。请检查历史/工具详情及工作区后，再决定是否以新请求重新运行。",
     )
 }
 

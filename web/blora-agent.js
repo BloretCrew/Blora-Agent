@@ -2562,8 +2562,8 @@
       host.dataset.tone = connector?.online ? 'normal' : 'danger';
       let text = '';
       if (!connector) text = t('连接器已被移除或撤销。');
-      else if (this.localInterrupted && !this.localReviewReady) text = t('上次运行结果未知，请先完成人工核查后再发送新消息；系统不会自动重放。');
-      else if (this.localInterrupted) text = t('人工核查已记录，下一次发送会使用替换请求 ID。该声明不会验证副作用是否安全。');
+      else if (this.localInterrupted && !this.localReviewReady) text = t('上次运行结果未知；完成人工核查后才能再次发送。');
+      else if (this.localInterrupted) text = t('人工核查已记录，下一次发送会使用新的请求。');
       else if (!connector.online) text = `${connector.name} ${t('当前离线。进行中的运行会标记为中断，请人工核查后再继续。')}`;
       else if (connector.supportsModelPin === false) text = `${connector.name} ${t('已连接，但连接器版本过旧，模型切换不会生效；请重启或升级本机 Blora。')}`;
       if (wasHidden) {
@@ -3723,7 +3723,7 @@
           if (act === 'model-disconnect') {
             const ok = await Dialog.confirm(
               t('断开模型接入'),
-              t('将删除本机保存的 CrewRouter 模型凭据，远程连接器凭据不受影响。确认断开？'),
+              t('将删除本机保存的 CrewRouter 模型凭据，远程连接器凭据保留。确认断开？'),
               { danger: true, confirmText: t('断开') },
             );
             if (!ok || closed) return;
@@ -5489,8 +5489,8 @@
         recapCard = `<div class="ba-recap" data-recap-card>${hasCard ? '' : `<p>${Dom.escapeHtml(this.localRecap.neededFromUser || this.localRecap.summary)}</p>`}<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-local-recap-resume>${t('补充信息后继续')}</button></div>`;
       }
       const interrupted = this.localInterrupted ? (this.localReviewReady
-        ? `<article class="ba-card" data-recovery-card="${Dom.escapeHtml(this.localInterrupted)}"><header><span>${t('人工核查已记录')}</span><span class="blora-tag" data-variant="success">${t('待继续')}</span></header><p>${t('下一次发送将使用已绑定的替换请求 ID。此确认仅写入审计记录，不证明中断运行的副作用已验证安全。')}</p></article>`
-        : `<article class="ba-card" data-recovery-card="${Dom.escapeHtml(this.localInterrupted)}"><header><span>${t('运行已中断')}</span><span class="blora-tag" data-variant="warning">${t('结果未知')}</span></header><p>${t('中断结果未知，系统不会自动重放。请先检查规范事件历史、工具证据、工作区变更和受影响的外部系统。')}</p><div class="ba-card__actions"><button type="button" class="blora-button" data-variant="primary" data-size="sm" data-local-review="${Dom.escapeHtml(this.localInterrupted)}">${t('完成人工核查')}</button></div></article>`) : '';
+        ? `<article class="ba-card" data-recovery-card="${Dom.escapeHtml(this.localInterrupted)}"><header><span>${t('人工核查已记录')}</span><span class="blora-tag" data-variant="success">${t('待继续')}</span></header><p>${t('下一次发送将使用新绑定的请求 ID。')}</p></article>`
+        : `<article class="ba-card" data-recovery-card="${Dom.escapeHtml(this.localInterrupted)}"><header><span>${t('运行已中断')}</span><span class="blora-tag" data-variant="warning">${t('结果未知')}</span></header><p>${t('上次运行中断，结果未知。请先检查以下四项再做决定。')}</p><div class="ba-card__actions"><button type="button" class="blora-button" data-variant="primary" data-size="sm" data-local-review="${Dom.escapeHtml(this.localInterrupted)}">${t('完成人工核查')}</button></div></article>`) : '';
       return recapCard + approvalCards + inputCards + interrupted;
     },
 
@@ -8036,7 +8036,7 @@
         : `<p class="ba-question__hint">${t('没有记录到可展示的工具证据，仍需检查工作区与外部系统。')}</p>`;
       const checksHtml = checks.map(item => `<li>${Dom.escapeHtml(item)}</li>`).join('');
       const content = `<div class="ba-recovery-review" data-recovery-review="${Dom.escapeHtml(targetRequestId)}">`
-        + `<p class="ba-recovery-review__notice"><strong>${t('运行结果未知')}</strong> ${t('系统不会自动重放这次运行。确认仅记录你的核查声明，不会验证副作用是否安全。')}</p>`
+        + `<p class="ba-recovery-review__notice"><strong>${t('运行结果未知')}</strong> ${t('系统不会自动重放这次运行；确认会记录你的选择，并用于下一次发送。')}</p>`
         + `<div class="ba-recovery-review__meta"><span>${t('中断请求')}：<code>${Dom.escapeHtml(targetRequestId)}</code></span>`
         + (recoveryData.reviewedAt || this.localRecoveryReviewedAt ? `<span>${t('上次核查')}：${Dom.escapeHtml(recoveryData.reviewedAt || this.localRecoveryReviewedAt)}</span>` : '')
         + `</div>`
@@ -8094,7 +8094,7 @@
           modal.close(true);
           this.renderConnectorStatus();
           this.renderThread();
-          window.app?.showToast?.(t('人工核查声明已记录，下一次发送会使用替换请求 ID；该声明不证明副作用安全。'), 'success');
+          window.app?.showToast?.(t('已记录，下一次发送会使用新的请求。'), 'success');
         } catch (error) {
           submit.disabled = false;
           element.querySelectorAll('[data-recovery-check]').forEach(input => { syncSubmit(); });

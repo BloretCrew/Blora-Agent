@@ -298,7 +298,6 @@ mod tests {
         })))
         .expect("interrupted run notice");
         assert!(notice.contains("副作用结果未知"));
-        assert!(notice.contains("不会自动恢复"));
         assert!(
             view::interrupted_run_notice(&decode_snapshot(serde_json::json!({
                 "id":"ses_test",

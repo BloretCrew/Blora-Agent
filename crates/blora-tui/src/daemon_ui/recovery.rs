@@ -1223,15 +1223,19 @@ pub(super) fn checklist_start_notice(start: ChecklistStart) -> &'static str {
         }
         ChecklistStart::MissingRequestId => "缺少 interrupted request ID，无法记录恢复确认。",
         ChecklistStart::Started => {
-            "请确认已逐项检查：1 canonical history；2 recorded tool evidence（仅事件，不代表副作用）；3 workspace changes；4 affected external systems。按 y 将这些项目作为你的声明写入审计事件，按 n/Esc 取消；这不证明副作用安全。"
+            "请确认已逐项检查：1 canonical history；2 recorded tool evidence（仅事件，不代表副作用）；3 workspace changes；4 affected external systems。按 y 将这些项目作为你的声明写入审计事件，按 n/Esc 取消；你的声明不验证副作用是否安全。"
         }
     }
 }
 
 pub(super) fn checklist_ack_notice(result: &AcknowledgeResult) -> String {
     match result {
-        AcknowledgeResult::Confirmed => "已记录你声明检查过的 history/tools/workspace/external systems。该记录不证明副作用安全；下一次 run 使用新 request ID。".to_owned(),
-        AcknowledgeResult::IncompleteReceipt => "daemon 未返回完整核对回执；仍禁止提交新 run。".to_owned(),
+        AcknowledgeResult::Confirmed => {
+            "已记录核对结果；下一次运行使用新的 request ID。".to_owned()
+        }
+        AcknowledgeResult::IncompleteReceipt => {
+            "daemon 未返回完整核对回执；仍禁止提交新 run。".to_owned()
+        }
         AcknowledgeResult::Failed(error) => {
             format!("恢复核对清单未持久化，仍禁止提交新 run：{error}")
         }
@@ -1275,7 +1279,7 @@ impl RecoveryState {
             }
             ChecklistKeyAction::Cancel => {
                 self.cancel_recovery_confirmation();
-                "已取消恢复核对确认；不会提交 replacement run。".to_owned()
+                "已取消恢复核对。".to_owned()
             }
             ChecklistKeyAction::Explain => "按 y 确认四类已检查项，或按 n/Esc 取消。".to_owned(),
         }
@@ -1601,8 +1605,11 @@ mod tests {
             checklist_start_notice(ChecklistStart::MissingRequestId)
                 .contains("interrupted request ID")
         );
-        assert!(checklist_start_notice(ChecklistStart::Started).contains("这不证明副作用安全"));
-        assert!(checklist_ack_notice(&AcknowledgeResult::Confirmed).contains("不证明副作用安全"));
+        assert!(checklist_start_notice(ChecklistStart::Started).contains("声明不验证副作用"));
+        assert!(
+            checklist_ack_notice(&AcknowledgeResult::Confirmed)
+                .contains("下一次运行使用新的 request ID")
+        );
         assert!(
             checklist_ack_notice(&AcknowledgeResult::IncompleteReceipt)
                 .contains("仍禁止提交新 run")

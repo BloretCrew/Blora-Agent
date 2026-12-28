@@ -903,7 +903,7 @@
     } else {
       const empty = document.createElement('p');
       empty.className = 'ba-rp-empty';
-      empty.textContent = t('发送消息开始侧聊，不会影响主对话上下文');
+      empty.textContent = t('发送消息开始侧聊');
       $('Messages').append(empty);
     }
     v.ready = true;

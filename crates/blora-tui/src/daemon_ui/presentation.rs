@@ -118,7 +118,7 @@ pub(super) fn run_request_notice(status: &crate::daemon_client::RunRequestStatus
                 })
                 .collect::<Vec<_>>();
             format!(
-                "{base} outcome={}, automatic_replay={}. 检查：{}。{}。记录的工具事件（不证明副作用）：{}。不要重试旧 ID，也不要宣称 exactly-once。",
+                "{base} outcome={}, automatic_replay={}. 检查：{}。{}。工具事件（仅供参考）：{}。",
                 guidance.outcome,
                 guidance.automatic_replay,
                 checks,
@@ -131,7 +131,7 @@ pub(super) fn run_request_notice(status: &crate::daemon_client::RunRequestStatus
             )
         } else {
             format!(
-                "{base}先检查 canonical history/tool details，再核对工作区与外部系统；只有用户决定继续后才用新 request ID 提交。不要重试旧 ID，也不要宣称 exactly-once。"
+                "{base}先检查 canonical history/tool details，再核对工作区与外部系统；只有用户决定继续后才用新 request ID 提交；旧 ID 不可复用。"
             )
         }
     } else {

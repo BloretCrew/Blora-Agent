@@ -63,7 +63,7 @@ fn validate_input(input: &InputSubmission<'_>) -> Option<String> {
         return None;
     }
     if !input.can_submit_run && input.input_mode != super::state::InputMode::Steer {
-        return Some("此 session 有 interrupted run；先按 h 检查历史并确认工作区/外部副作用，再退出输入并按 ! 明确确认；目前不会提交新 run。".to_owned());
+        return Some("有中断的 run：先按 h 检查历史，再按 ! 确认后才能提交。".to_owned());
     }
     if input.input_mode != super::state::InputMode::Steer && input.prompt.trim().is_empty() {
         return Some("prompt 不能为空。".to_owned());
@@ -149,7 +149,7 @@ mod submission_tests {
                 false
             ))
             .unwrap()
-            .contains("interrupted run")
+            .contains("有中断的 run")
         );
         assert_eq!(
             validate_input(&input(super::super::state::InputMode::Plain, "  ", true)),
