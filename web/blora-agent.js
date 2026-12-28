@@ -16,6 +16,24 @@
     return BLORA_STAR_SPINNER[step < count ? step : period - step];
   }
 
+  const IM_PLATFORM_LABELS = ['QQ', '飞书', '企微', '微信', 'bluebubbles'];
+
+  function imChatKind(title) {
+    const text = String(title || '').trim();
+    const sep = text.indexOf(' · ');
+    if (sep <= 0) return '';
+    const prefix = text.slice(0, sep);
+    if (prefix.endsWith('群')) {
+      const base = prefix.slice(0, -1);
+      return (!base || IM_PLATFORM_LABELS.includes(base)) ? 'group' : '';
+    }
+    return IM_PLATFORM_LABELS.includes(prefix) ? 'dm' : '';
+  }
+
+  function threadMode(thread) {
+    return String((thread && (thread.mode || thread.agentMode)) || 'code').toLowerCase();
+  }
+
   const BA_LOADER_INTERVAL = 420;
   // Shared registry for Web slash commands: autocomplete, alias lookup and `/help`
   // all derive from this table so they stay consistent.
@@ -733,12 +751,15 @@
           this.restoreRunLocation();
           try {
             const savedMode = localStorage.getItem('baAgentMode');
-            if (['code', 'work', 'agent'].includes(savedMode)) this.agentMode = savedMode;
+            if (['code', 'work', 'agent', 'group'].includes(savedMode)) this.agentMode = savedMode;
           } catch (_) {}
           this.applyModeChrome();
           await this.loadWorkspaces();
           this.renderAgentMode();
           await this.loadHistory();
+          if (this.agentMode === 'group' && window.BloraGroup && typeof window.BloraGroup.open === 'function') {
+            await window.BloraGroup.open();
+          }
           if (this.activeId) await this.loadLocalThread(this.activeId);
           else {
             await this.loadNewSessionDefaults();
@@ -805,12 +826,33 @@
       document.getElementById('baRunLocation')?.addEventListener('change', () => this.selectRunLocation('local:local'));
       document.getElementById('baNew')?.addEventListener('click', () => { this.toggleHistory(false); this.startNew(); });
       document.getElementById('baHistoryBack')?.addEventListener('click', () => {
+        if (window.BloraSettings?.isOpen?.()) {
+          window.BloraSettings.close();
+          return;
+        }
+        if (window.BloraGroup?.isOpen?.()) {
+          window.BloraGroup.close();
+          return;
+        }
         this.toggleHistory(false);
         if (!watchLayout && window.innerWidth <= 640) {
           document.getElementById('mobileBackBtn')?.click();
         }
       });
       document.getElementById('baHistoryClose')?.addEventListener('click', () => this.toggleHistory(false));
+      document.getElementById('baSidebarBack')?.addEventListener('click', () => {
+        if (window.BloraSettings?.isOpen?.()) {
+          window.BloraSettings.close();
+          return;
+        }
+        if (window.BloraGroup?.isOpen?.()) {
+          window.BloraGroup.close();
+          return;
+        }
+        this.toggleHistory(false);
+      });
+      window.addEventListener('ba:group-changed', () => this.renderSidebar());
+      window.addEventListener('ba:settings-changed', () => this.renderSidebar());
       document.getElementById('baPickModel')?.addEventListener('click', () => this.openModelLibrary());
       document.querySelector('#bloraAgentPage .chat-identity')?.addEventListener('click', () => this.toggleContextPanel());
       document.getElementById('baInput')?.addEventListener('input', ({ target }) => {
@@ -1054,7 +1096,7 @@
       if (!label) return;
       const connector = this.connectorById(this.connectorId);
       const workspace = (this.workspaces || []).find(item => item.id === this.selectedWorkspaceId);
-      const mode = { code: 'Code', work: 'Work', agent: 'Agent' }[this.agentMode] || 'Code';
+      const mode = { code: 'Code', work: 'Work', agent: 'Agent', group: 'Group' }[this.agentMode] || 'Code';
       const workspaceName = workspace?.name || t('默认项目');
       label.removeAttribute('data-i18n');
       label.textContent = `${workspaceName} · ${mode}`;
@@ -1357,6 +1399,7 @@
       const previous = this.agentMode;
       this.agentMode = next;
       this.renderAgentMode();
+      this.renderSidebar();
       try { localStorage.setItem('baAgentMode', next); } catch (_) {}
       if (this.mode !== 'chat' || this.runLocation !== 'local' || !this.localThreadId) return;
       const connector = this.connectorById(this.connectorId);
@@ -1372,6 +1415,7 @@
       } catch (error) {
         this.agentMode = previous;
         this.renderAgentMode();
+        this.renderSidebar();
         this.appendError(error.message);
       }
     },
@@ -3547,10 +3591,135 @@
       }
     },
 
+    sidebarModeTitle() {
+      const labels = { code: 'Code 会话', work: 'Work 会话', agent: 'Agent 会话', group: 'Group 群聊' };
+      return labels[this.agentMode] || '对话历史';
+    },
+
+    isGroupMode() {
+      return this.agentMode === 'group'
+        || !!(window.BloraGroup && typeof window.BloraGroup.isOpen === 'function' && window.BloraGroup.isOpen());
+    },
+
+    isSettingsOpen() {
+      return !!(window.BloraSettings && typeof window.BloraSettings.isOpen === 'function' && window.BloraSettings.isOpen());
+    },
+
+    applySidebarChrome(view, titleText) {
+      const sidebar = document.getElementById('baHistory');
+      if (sidebar) sidebar.dataset.view = view;
+      const top = document.getElementById('baSidebarTop');
+      if (top) top.hidden = view === 'history';
+      const title = document.getElementById('baHistoryTitle');
+      if (title) {
+        title.removeAttribute('data-i18n');
+        title.textContent = titleText;
+      }
+      const filter = document.querySelector('#baHistory .ba-history__filter');
+      if (filter) filter.hidden = view !== 'history';
+      const newBtn = document.getElementById('baNew');
+      if (newBtn) newBtn.hidden = view !== 'history';
+    },
+
+    renderSettingsSidebar(state) {
+      if (!state) return;
+      this.applySidebarChrome('settings', t('设置'));
+      const list = document.getElementById('baHistoryList');
+      if (list && window.BloraSettings && typeof window.BloraSettings.renderNav === 'function') {
+        list.innerHTML = window.BloraSettings.renderNav(state);
+      }
+    },
+
+    renderSidebar() {
+      if (this.isSettingsOpen()) return;
+      if (this.isGroupMode()) {
+        this.renderGroupSidebar();
+        return;
+      }
+      this.applySidebarChrome('history', this.sidebarModeTitle());
+      const mode = ['code', 'work', 'agent'].includes(this.agentMode) ? this.agentMode : 'code';
+      const threads = Array.isArray(this.threads) ? this.threads : [];
+      const filtered = threads.filter(thread => threadMode(thread) === mode);
+      this.renderHistory(
+        filtered,
+        item => item.title || t('本机会话'),
+        item => item.workspacePath || t('本机电脑')
+      );
+    },
+
+    formatSidebarTime(raw) {
+      const date = new Date(raw);
+      if (!Number.isFinite(date.getTime())) return '';
+      try {
+        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+      } catch (_) {
+        return '';
+      }
+    },
+
+    renderGroupSidebar() {
+      const list = document.getElementById('baHistoryList');
+      if (!list) return;
+      this.applySidebarChrome('group', 'Group 群聊');
+      const snap = (window.BloraGroup && typeof window.BloraGroup.snapshot === 'function' && window.BloraGroup.snapshot()) || {};
+      const online = Boolean(snap.online);
+      const groups = [
+        ...((snap.groups && snap.groups.approved) || []),
+        ...((snap.groups && snap.groups.pending) || []),
+      ];
+      const dms = (Array.isArray(this.threads) ? this.threads : []).filter(thread => imChatKind(thread.title) === 'dm');
+      const groupHtml = groups.length
+        ? groups.map(item => {
+            const key = `${item.channelId}::${item.groupId}`;
+            const approved = item.status === 'approved';
+            const active = key === snap.selectedKey;
+            const modeLabel = window.BloraGroup && typeof window.BloraGroup.modeLabel === 'function'
+              ? window.BloraGroup.modeLabel(item.groupMode)
+              : (item.groupMode || '');
+            return `<button type="button" class="chat-row ba-sidebar-row ba-sidebar-group${active ? ' is-active' : ''}" data-group-key="${Dom.escapeHtml(key)}" data-channel-id="${Dom.escapeHtml(item.channelId || '')}" data-group-id="${Dom.escapeHtml(item.groupId || '')}" data-initial="${Dom.escapeHtml(Array.from(String(item.groupId || 'G'))[0] || 'G')}">
+              <strong>${Dom.escapeHtml(item.groupId || '')}</strong>
+              <time>${Dom.escapeHtml(approved ? '已批准' : '待批准')}</time>
+              <small>${Dom.escapeHtml(item.channelId || '')} · ${Dom.escapeHtml(modeLabel)}</small>
+            </button>`;
+          }).join('')
+        : `<p class="ba-sidebar-empty">${online ? '暂无群聊记录' : 'QQ 渠道当前未在线'}</p>`;
+      const dmHtml = dms.length
+        ? dms.map(item => {
+            const itemId = String(item.id ?? '');
+            const active = itemId && itemId === String(this.localThreadId || '');
+            const title = item.title || t('私聊');
+            return `<button type="button" class="chat-row ba-sidebar-row ba-sidebar-dm${active ? ' is-active' : ''}" data-initial="${Dom.escapeHtml(Array.from(String(title))[0] || 'B')}" data-id="${Dom.escapeHtml(itemId)}" data-session="${Dom.escapeHtml(item.sessionId || '')}">
+              <strong>${Dom.escapeHtml(title)}</strong>
+              <time>${Dom.escapeHtml(this.formatSidebarTime(item.updated_at || item.updatedAt || item.created_at || ''))}</time>
+              <small>${Dom.escapeHtml(item.workspacePath || t('私聊'))}</small>
+            </button>`;
+          }).join('')
+        : '<p class="ba-sidebar-empty">暂无私聊会话</p>';
+      setHTML(list, `
+        <div class="ba-sidebar-section"><span>群聊</span><small>${groups.length}</small></div>
+        ${groupHtml}
+        <div class="ba-sidebar-section"><span>私聊</span><small>${dms.length}</small></div>
+        ${dmHtml}`);
+      if (!list._baGroupSidebarClickBound) {
+        list._baGroupSidebarClickBound = true;
+        list.addEventListener('click', async (event) => {
+          const groupBtn = event.target.closest('button[data-group-key]');
+          if (!groupBtn) return;
+          event.preventDefault();
+          const channelId = groupBtn.dataset.channelId || '';
+          const groupId = groupBtn.dataset.groupId || '';
+          if (channelId && groupId && window.BloraGroup && typeof window.BloraGroup.selectGroup === 'function') {
+            await window.BloraGroup.selectGroup(channelId, groupId);
+          }
+          this.toggleHistory(false);
+        });
+      }
+    },
+
     async loadHistory() {
       const list = document.getElementById('baHistoryList');
       if (!list) return;
-      if (!list.querySelector('.chat-row')) {
+      if (!this.isSettingsOpen() && !this.isGroupMode() && !list.querySelector('.chat-row')) {
         setHTML(list, Array.from({ length: 4 }, () => `<div class="ba-history__skeleton" aria-hidden="true"><blora-skeleton class="ba-history__skeleton-avatar" shape="circle"></blora-skeleton><blora-skeleton style="height:14px;width:68%"></blora-skeleton><blora-skeleton style="height:12px;width:90%"></blora-skeleton></div>`).join(''));
       }
       try {
@@ -3561,13 +3730,11 @@
         this.threads = Array.isArray(allThreads)
           ? allThreads.filter(thread => thread.connectorId === this.connectorId)
           : [];
-        this.renderHistory(
-          this.threads,
-          item => item.title || t('本机会话'),
-          item => item.workspacePath || t('本机电脑')
-        );
+        this.renderSidebar();
       } catch (_) {
-        setHTML(list, `<blora-empty title="${t('历史加载失败')}" description="${t('请稍后重试。')}"></blora-empty>`);
+        if (!this.isSettingsOpen() && !this.isGroupMode()) {
+          setHTML(list, `<blora-empty title="${t('历史加载失败')}" description="${t('请稍后重试。')}"></blora-empty>`);
+        }
       }
     },
 
@@ -3650,6 +3817,9 @@
           const button = event.target.closest('button[data-id]');
           if (!button) return;
           this.toggleHistory(false);
+          if (window.BloraGroup && typeof window.BloraGroup.isOpen === 'function' && window.BloraGroup.isOpen()) {
+            window.BloraGroup.close(false);
+          }
           const sessionId = button.dataset.session;
           if (sessionId) { this.bindLocalSession(sessionId); return; }
           const id = button.dataset.id;
@@ -6340,8 +6510,8 @@
             if (!target) return reply(`${t('当前运行模式')}：${this.agentMode || 'code'}（可用值：code, work, agent, group）`);
             if (target === 'group') {
               if (window.BloraGroup && typeof window.BloraGroup.open === 'function') {
-                await window.BloraGroup.open();
-                return reply('已打开 Group 群聊页面。');
+                await this.selectAgentMode('group');
+                return reply('已切换到 Group 群聊模式。');
               }
               return reply(t('Group 群聊页面不可用（需要新版前端资源）。'));
             }

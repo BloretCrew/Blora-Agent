@@ -963,6 +963,17 @@
       return root.querySelector('[data-settings-body]');
     }
 
+    function syncSidebarNav() {
+      const pageApi = window.BloraAgentPage;
+      if (pageApi && typeof pageApi.renderSettingsSidebar === 'function') {
+        pageApi.renderSettingsSidebar(state);
+        return;
+      }
+      const list = typeof document !== 'undefined' && document.getElementById
+        ? document.getElementById('baHistoryList') : null;
+      if (list) list.innerHTML = renderNav(state);
+    }
+
     function render() {
       if (closed) return;
       const host = bodyHost();
@@ -972,6 +983,7 @@
         badge.textContent = state.pairing.pending.length ? String(state.pairing.pending.length) : '';
         badge.hidden = !state.pairing.pending.length;
       }
+      syncSidebarNav();
     }
 
     function stopQrTimer() {
@@ -1221,10 +1233,7 @@
     async function handleAction(action, ds, trigger) {
       switch (action) {
         case 'switch-section':
-          syncFormFromDom();
-          state.section = (ds.section === 'about' || ds.section === 'new-session') ? ds.section : 'channels';
-          render();
-          if (state.section === 'new-session') refreshNewSession();
+          switchSection(ds.section);
           break;
         case 'save-new-session':
           await saveNewSessionDefaults(false);
@@ -1524,6 +1533,25 @@
       handleAction(btn.getAttribute('data-action'), btn.dataset || {}, btn);
     });
 
+    const sidebarNavHost = typeof document !== 'undefined' && document.getElementById
+      ? document.getElementById('baHistoryList') : null;
+    const onSidebarNavClick = event => {
+      const btn = event.target && event.target.closest ? event.target.closest('[data-action="switch-section"]') : null;
+      if (!btn) return;
+      event.preventDefault();
+      handleAction('switch-section', btn.dataset || {}, btn);
+    };
+    if (sidebarNavHost && typeof sidebarNavHost.addEventListener === 'function') {
+      sidebarNavHost.addEventListener('click', onSidebarNavClick);
+    }
+
+    function switchSection(section) {
+      syncFormFromDom();
+      state.section = (section === 'about' || section === 'new-session') ? section : 'channels';
+      render();
+      if (state.section === 'new-session') refreshNewSession();
+    }
+
     root.addEventListener('input', event => {
       const el = event.target;
       if (!el || !el.getAttribute) return;
@@ -1603,11 +1631,17 @@
         pending: (data && data.pending) || [],
         approved: (data && data.approved) || [],
       };
-      const badge = root.querySelector('[data-nav-pairing-count]');
-      if (badge) {
-        const count = state.pairing.pending.length;
-        badge.textContent = count ? String(count) : '';
-        badge.hidden = !count;
+      const count = state.pairing.pending.length;
+      const badges = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('[data-nav-pairing-count]'))
+        : [root.querySelector('[data-nav-pairing-count]')].filter(Boolean);
+      if (badges.length) {
+        for (const badge of badges) {
+          badge.textContent = count ? String(count) : '';
+          badge.hidden = !count;
+        }
+      } else {
+        syncSidebarNav();
       }
     }
 
@@ -1636,70 +1670,88 @@
       clearInterval(starInterval);
       clearInterval(quietInterval);
       stopQrTimer();
+      if (sidebarNavHost && typeof sidebarNavHost.removeEventListener === 'function') {
+        sidebarNavHost.removeEventListener('click', onSidebarNavClick);
+      }
     };
     root.addEventListener('blora-close', event => {
       if (event.target === root) cleanup();
     });
     modal.promise.then(cleanup, cleanup);
 
-    return { render, state };
+    return { render, state, switchSection };
   }
 
   let currentModal = null;
+  let currentController = null;
   let openingPromise = null;
 
-  // blora-dialog.js 使用顶层 const Dialog（只进全局词法作用域，不挂到 window 上）。
-  // 优先取 window.Dialog（兼容测试桩），否则解析全局裸标识符 Dialog。
-  function dialogApi() {
-    if (typeof window !== 'undefined' && window.Dialog) return window.Dialog;
-    try {
-      if (typeof Dialog !== 'undefined') return Dialog;
-    } catch (_) { /* ignore */ }
-    return null;
+  function ensureSettingsPage() {
+    if (typeof document === 'undefined') return null;
+    let page = typeof document.getElementById === 'function' ? document.getElementById('baSettingsPage') : null;
+    if (!page && typeof document.createElement === 'function') {
+      page = document.createElement('section');
+      page.id = 'baSettingsPage';
+      page.className = 'ba-settings-page';
+      page.hidden = true;
+      page.setAttribute('aria-label', '设置');
+      page.innerHTML = '<div class="ba-settings-shell" data-settings-root>'
+        + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
+        + '</div>';
+    }
+    if (!page) return null;
+    const host = (typeof document.querySelector === 'function' && document.querySelector('.ba-main'))
+      || (typeof document.getElementById === 'function' && document.getElementById('bloraAgentPage'))
+      || document.body
+      || null;
+    if (host && typeof host.appendChild === 'function' && page.parentNode !== host) {
+      host.appendChild(page);
+    }
+    return page;
   }
 
   async function open(arg) {
     const section = normalizeOpenArg(arg);
     if (typeof window === 'undefined') return null;
-    const dlgApi = dialogApi();
-    if (!dlgApi || typeof dlgApi.showModal !== 'function') return null;
     if (currentModal) {
-      try {
-        const btns = currentModal.element && currentModal.element.querySelectorAll
-          ? Array.from(currentModal.element.querySelectorAll('[data-action="switch-section"]')) : [];
-        const target = btns.find(b => (b.getAttribute('data-section') || '') === section);
-        if (target && target.click) target.click();
-      } catch (_) { /* ignore */ }
+      if (currentController) currentController.switchSection(section);
       return currentModal;
     }
     if (openingPromise) return openingPromise;
     openingPromise = (async () => {
-      try { await window.customElements?.whenDefined?.('blora-dialog'); } catch (_) { /* ignore */ }
-      const modal = dlgApi.showModal({
-        title: '设置',
-        width: 980,
-        content: '<div class="ba-settings-shell" data-settings-root>'
-          + '<div data-settings-nav>' + renderNav({ section, pairing: { pending: [] } }) + '</div>'
-          + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
-          + '</div>',
-        footer: '<button type="button" class="blora-button" data-variant="outline" data-action="close">关闭</button>',
-      });
+      const page = ensureSettingsPage();
+      if (!page) return null;
+      page.hidden = false;
+      let resolvePromise;
+      const promise = new Promise(resolve => { resolvePromise = resolve; });
+      let settled = false;
+      const modal = {
+        element: page,
+        promise,
+        close(value) {
+          if (settled) return;
+          settled = true;
+          page.hidden = true;
+          if (currentModal === modal) currentModal = null;
+          currentController = null;
+          resolvePromise(value === undefined ? false : value);
+          const pageApi = window.BloraAgentPage;
+          if (pageApi && typeof pageApi.renderSidebar === 'function') {
+            try { pageApi.renderSidebar(); } catch (_) { /* ignore */ }
+          }
+        },
+      };
       currentModal = modal;
-      // Wrap nav in a persistent host and patch section switching cleanly.
-      const navHost = modal.element.querySelector('[data-settings-nav]');
       const controller = createController(modal, section);
-      // Keep left nav selection in sync when switching sections.
-      modal.element.addEventListener('click', event => {
-        const btn = event.target && event.target.closest ? event.target.closest('[data-action="switch-section"]') : null;
-        if (!btn || !navHost) return;
-        const sec = btn.getAttribute('data-section') || 'channels';
-        controller.state.section = sec;
-        navHost.innerHTML = renderNav(controller.state);
-      });
-
+      currentController = controller;
       modal.promise.then(() => {
         if (currentModal === modal) currentModal = null;
       });
+      try {
+        if (window.innerWidth <= 800 && window.BloraAgentPage && typeof window.BloraAgentPage.toggleHistory === 'function') {
+          window.BloraAgentPage.toggleHistory(true);
+        }
+      } catch (_) { /* ignore */ }
       return modal;
     })();
     try {
@@ -1717,7 +1769,15 @@
   }
 
   if (typeof window !== 'undefined') {
-    window.BloraSettings = { open, close };
+    window.BloraSettings = {
+      open,
+      close,
+      isOpen: () => Boolean(currentModal),
+      renderNav,
+      switchSection: (section) => {
+        if (currentController) currentController.switchSection(section);
+      },
+    };
     window.BloraChannels = { open: () => open('channels') };
 
     if (typeof document !== 'undefined' && !window.__baSettingsBound) {

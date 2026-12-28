@@ -16,6 +16,7 @@ pub enum Hit {
     MobilePanelAction,
     SidebarSession(usize),
     SidebarSettings,
+    SettingsBack,
     SidebarToggle,
     ToolSummary(Vec<usize>),
     SideToolSummary(blora_types::SessionId, Vec<usize>),

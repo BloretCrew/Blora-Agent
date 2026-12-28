@@ -239,7 +239,7 @@ pub fn render_permission_dialog(
 
 fn render_settings_body(
     frame: &mut Frame<'_>,
-    tabs: Rect,
+    tabs: Option<Rect>,
     body: Rect,
     hint: Rect,
     model: &FrameModel<'_>,
@@ -247,67 +247,69 @@ fn render_settings_body(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = [
-        "常规",
-        "外观",
-        native_settings.as_str(),
-        "Daemon",
-        "联网",
-        "网络",
-        "渠道",
-        "新对话",
-        "群聊",
-    ];
-    debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
-    let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
-    let visible_pages: Vec<(usize, &str)> = pages
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
-        .map(|(index, label)| (index, *label))
-        .collect();
-    let tab_width = (tabs.width / visible_pages.len().max(1) as u16).max(1);
-    for (pos, (index, label)) in visible_pages.iter().enumerate() {
-        let rect = Rect {
-            x: tabs.x + tab_width * pos as u16,
-            y: tabs.y,
-            width: if pos + 1 == visible_pages.len() {
-                tabs.width.saturating_sub(tab_width * pos as u16)
+    if let Some(tabs) = tabs {
+        let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
+        let pages = [
+            "常规",
+            "外观",
+            native_settings.as_str(),
+            "Daemon",
+            "联网",
+            "网络",
+            "渠道",
+            "新对话",
+            "群聊",
+        ];
+        debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
+        let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
+        let visible_pages: Vec<(usize, &str)> = pages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
+            .map(|(index, label)| (index, *label))
+            .collect();
+        let tab_width = (tabs.width / visible_pages.len().max(1) as u16).max(1);
+        for (pos, (index, label)) in visible_pages.iter().enumerate() {
+            let rect = Rect {
+                x: tabs.x + tab_width * pos as u16,
+                y: tabs.y,
+                width: if pos + 1 == visible_pages.len() {
+                    tabs.width.saturating_sub(tab_width * pos as u16)
+                } else {
+                    tab_width
+                },
+                height: tabs.height,
+            };
+            hits.settings_tabs.push((rect, *index));
+            let selected = *index == dialog.page;
+            let tab_hovered = model
+                .pointer
+                .is_some_and(|(col, row)| contains(rect, col, row));
+            let fill = if selected {
+                theme.bg_select
+            } else if tab_hovered {
+                liquid::mix(theme.bg_raised, theme.bg_select, 0.5)
             } else {
-                tab_width
-            },
-            height: tabs.height,
-        };
-        hits.settings_tabs.push((rect, *index));
-        let selected = *index == dialog.page;
-        let tab_hovered = model
-            .pointer
-            .is_some_and(|(col, row)| contains(rect, col, row));
-        let fill = if selected {
-            theme.bg_select
-        } else if tab_hovered {
-            liquid::mix(theme.bg_raised, theme.bg_select, 0.5)
-        } else {
-            theme.bg_raised
-        };
-        let style = if selected {
-            theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
-        } else {
-            theme.fg(theme.text_dim).bg(fill)
-        };
-        let marker = if selected { "▸ " } else { "  " };
-        let label_width = label.width() + marker.width();
-        let pad = usize::from(rect.width).saturating_sub(label_width) / 2;
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" ".repeat(pad), style),
-                Span::styled(marker, theme.fg(theme.accent).bg(fill)),
-                Span::styled((*label).to_owned(), style),
-            ]))
-            .style(Style::default().bg(fill)),
-            rect,
-        );
+                theme.bg_raised
+            };
+            let style = if selected {
+                theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
+            } else {
+                theme.fg(theme.text_dim).bg(fill)
+            };
+            let marker = if selected { "▸ " } else { "  " };
+            let label_width = label.width() + marker.width();
+            let pad = usize::from(rect.width).saturating_sub(label_width) / 2;
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" ".repeat(pad), style),
+                    Span::styled(marker, theme.fg(theme.accent).bg(fill)),
+                    Span::styled((*label).to_owned(), style),
+                ]))
+                .style(Style::default().bg(fill)),
+                rect,
+            );
+        }
     }
     if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
         crate::view::render_channels_settings(
@@ -736,6 +738,17 @@ pub fn render_settings_page(
     dialog: &SettingsDialog,
     theme: &Theme,
 ) -> HitMap {
+    render_settings_page_with_options(frame, area, model, dialog, theme, true)
+}
+
+pub(crate) fn render_settings_page_with_options(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+    show_tabs: bool,
+) -> HitMap {
     let mut hits = HitMap {
         modal: true,
         modal_area: Some(area),
@@ -781,7 +794,16 @@ pub fn render_settings_page(
             + u16::from(dialog.page == crate::settings::NEW_SESSION_PAGE);
         Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1))
     };
-    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
+    render_settings_body(
+        frame,
+        show_tabs.then_some(tabs),
+        body,
+        hint,
+        model,
+        dialog,
+        theme,
+        &mut hits,
+    );
     hits
 }
 
@@ -814,7 +836,16 @@ pub fn render_settings_dialog(
         body.width.saturating_sub(2),
         body.height,
     );
-    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
+    render_settings_body(
+        frame,
+        Some(tabs),
+        body,
+        hint,
+        model,
+        dialog,
+        theme,
+        &mut hits,
+    );
     hits
 }
 

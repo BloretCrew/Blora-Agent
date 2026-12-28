@@ -117,6 +117,7 @@
 
   const state = {
     open: false,
+    previousMode: null,
     qqStatus: null,
     groups: null,
     selectedKey: null,
@@ -150,7 +151,7 @@
     page.hidden = true;
     page.setAttribute('aria-label', 'Group 群聊');
     page.innerHTML = '<div class="ba-group-shell" data-group-root></div>';
-    const host = document.getElementById('bloraAgentPage') || document.body;
+    const host = document.querySelector('.ba-main') || document.getElementById('bloraAgentPage') || document.body;
     host.appendChild(page);
     page.addEventListener('click', onPageClick);
     page.addEventListener('change', onPageChange);
@@ -203,7 +204,11 @@
         await open();
         return;
       }
-      return original.call(page, mode);
+      if (state.open) close(false);
+      const result = await original.call(page, mode);
+      if (typeof page.loadHistory === 'function') await page.loadHistory();
+      notifySidebar();
+      return result;
     };
     page._groupModePatched = true;
   }
@@ -224,6 +229,7 @@
       state.qqStatus = { online: false, channels: [] };
     }
     setEntryVisibility(isQqOnline(state.qqStatus));
+    notifySidebar();
     return state.qqStatus;
   }
 
@@ -234,6 +240,7 @@
       const firstApproved = (state.groups.approved || [])[0] || list[0];
       state.selectedKey = firstApproved ? groupKey(firstApproved) : null;
     }
+    notifySidebar();
   }
 
   async function loadSelectedData() {
@@ -274,8 +281,20 @@
     ensureEntry();
     patchAgentMode();
     state.open = true;
-    const page = document.getElementById('baGroupPage');
-    if (page) page.hidden = false;
+    const page = window.BloraAgentPage;
+    if (page) {
+      if (page.agentMode !== 'group') {
+        state.previousMode = ['code', 'work', 'agent'].includes(page.agentMode) ? page.agentMode : 'code';
+        page.agentMode = 'group';
+        try { localStorage.setItem('baAgentMode', 'group'); } catch (_) {}
+        if (typeof page.renderAgentMode === 'function') page.renderAgentMode();
+      }
+      if (typeof page.renderSidebar === 'function') page.renderSidebar();
+      if (typeof page.loadHistory === 'function') page.loadHistory();
+    }
+    const pageEl = document.getElementById('baGroupPage');
+    if (pageEl) pageEl.hidden = false;
+    notifySidebar();
     await refreshAll();
     if (!state.timer) {
       state.timer = setInterval(() => {
@@ -289,10 +308,67 @@
     }
   }
 
-  function close() {
+  function close(restore = true) {
+    const wasOpen = state.open;
     state.open = false;
-    const page = document.getElementById('baGroupPage');
-    if (page) page.hidden = true;
+    const pageEl = document.getElementById('baGroupPage');
+    if (pageEl) pageEl.hidden = true;
+    const page = window.BloraAgentPage;
+    if (restore && page && page.agentMode === 'group') {
+      const next = ['code', 'work', 'agent'].includes(state.previousMode) ? state.previousMode : 'code';
+      page.agentMode = next;
+      try { localStorage.setItem('baAgentMode', next); } catch (_) {}
+      if (typeof page.renderAgentMode === 'function') page.renderAgentMode();
+      if (typeof page.loadHistory === 'function') page.loadHistory();
+      else if (typeof page.renderSidebar === 'function') page.renderSidebar();
+    }
+    if (wasOpen) notifySidebar();
+  }
+
+  function notifySidebar() {
+    if (typeof window === 'undefined') return;
+    try {
+      if (typeof window.dispatchEvent === 'function') {
+        const event = typeof CustomEvent === 'function'
+          ? new CustomEvent('ba:group-changed')
+          : { type: 'ba:group-changed' };
+        window.dispatchEvent(event);
+        return;
+      }
+    } catch (_) {}
+    const page = window.BloraAgentPage;
+    if (page && typeof page.renderSidebar === 'function' && !(window.BloraSettings && typeof window.BloraSettings.isOpen === 'function' && window.BloraSettings.isOpen())) {
+      page.renderSidebar();
+    }
+  }
+
+  function snapshot() {
+    return {
+      open: state.open,
+      online: isQqOnline(state.qqStatus),
+      groups: state.groups || { approved: [], pending: [] },
+      selectedKey: state.selectedKey,
+    };
+  }
+
+  async function selectGroup(channelId, groupId) {
+    const key = `${channelId}::${groupId}`;
+    if (state.selectedKey !== key) {
+      state.selectedKey = key;
+      state.message = '';
+      state.loading = true;
+      render();
+      try {
+        await loadSelectedData();
+      } catch (error) {
+        state.message = error.message || String(error);
+        state.messageTone = 'error';
+      } finally {
+        state.loading = false;
+        render();
+      }
+    }
+    notifySidebar();
   }
 
   function channelOf(group) {
@@ -543,18 +619,25 @@
       return;
     }
     if (action === 'select-group') {
-      state.selectedKey = target.getAttribute('data-group-key') || null;
-      state.message = '';
-      state.loading = true;
-      render();
-      try {
-        await loadSelectedData();
-      } catch (error) {
-        state.message = error.message || String(error);
-        state.messageTone = 'error';
-      } finally {
-        state.loading = false;
+      const channelId = target.getAttribute('data-channel-id') || '';
+      const groupId = target.getAttribute('data-group-id') || '';
+      const key = target.getAttribute('data-group-key') || '';
+      if (channelId && groupId) {
+        await selectGroup(channelId, groupId);
+      } else {
+        state.selectedKey = key || null;
+        state.message = '';
+        state.loading = true;
         render();
+        try {
+          await loadSelectedData();
+        } catch (error) {
+          state.message = error.message || String(error);
+          state.messageTone = 'error';
+        } finally {
+          state.loading = false;
+          render();
+        }
       }
       return;
     }
@@ -622,6 +705,10 @@
   window.BloraGroup = {
     open,
     close,
+    selectGroup,
+    snapshot,
+    modeLabel,
+    isOpen: () => state.open,
     refreshVisibility: refreshStatus,
   };
 

@@ -67,8 +67,9 @@ mod channels_dialog;
 mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
-pub(super) use session_dialogs::{
+pub(crate) use session_dialogs::{
     render_harness_dialog, render_permission_dialog, render_settings_dialog, render_settings_page,
+    render_settings_page_with_options,
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
@@ -2161,10 +2162,19 @@ mod tests {
         assert!(rect.height > 18);
         assert!(!hits.settings_tabs.is_empty());
         assert!(!hits.settings_rows.is_empty());
+        // Settings pagination lives in the sidebar with a back control on top.
+        assert!(frame_text(&page).contains("返回"));
+        assert_eq!(hits.hit(2, 1), Some(Hit::SettingsBack));
+        let (tab_rect, tab_index) = hits.settings_tabs[0];
+        assert_eq!(
+            hits.hit(tab_rect.x, tab_rect.y),
+            Some(Hit::SettingsTab(tab_index))
+        );
+        assert!(hits.hit(2, 3).is_none());
         model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
-        assert_eq!(hits.hit(2, 3), base_hits.hit(2, 3));
+        assert_eq!(base_hits.hit(2, 3), Some(Hit::Hint(HintAction::New)));
         let sample = (rect.x + 2, rect.y + 1);
         assert_ne!(
             page.backend().buffer()[sample].symbol(),
@@ -2173,6 +2183,63 @@ mod tests {
         let mut state = SidebarState::default();
         assert!(state.scroll(&hits, 2, 10, false));
         assert!(state.scroll(&base_hits, 2, 10, false));
+    }
+
+    #[test]
+    fn sidebar_switches_to_group_and_dm_lists_in_group_mode() {
+        let mut sessions = picker_sessions(5);
+        sessions[0].mode = Mode::Group;
+        sessions[0].title = Some("QQ群 · 开发群".into());
+        sessions[1].mode = Mode::Agent;
+        sessions[1].title = Some("QQ · 小明".into());
+        sessions[2].mode = Mode::Agent;
+        sessions[2].title = Some("QQ群 · 提到我".into());
+        sessions[3].mode = Mode::Code;
+        sessions[3].title = Some("代码会话".into());
+        sessions[4].mode = Mode::Group;
+        sessions[4].title = Some("飞书群 · 产品群".into());
+        let workspace = Path::new("/tmp/中文项目");
+        let mut state = SidebarState::default();
+        state.sync(&sessions, 0, workspace, 30);
+        let mut model = sidebar_model(&sessions, &state);
+        model.index = 0;
+        let (terminal, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&terminal);
+        assert!(text.contains("群聊"), "{text}");
+        assert!(text.contains("私聊"), "{text}");
+        assert!(text.contains("QQ群 · 开发群"), "{text}");
+        assert!(text.contains("QQ群 · 提到我"), "{text}");
+        assert!(text.contains("飞书群 · 产品群"), "{text}");
+        assert!(text.contains("QQ · 小明"), "{text}");
+        assert!(!text.contains("代码会话"), "{text}");
+        let rows: Vec<usize> = hits
+            .sidebar_rows
+            .iter()
+            .filter_map(|(_, hit)| match hit {
+                Hit::SidebarSession(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert!(rows.contains(&0));
+        assert!(rows.contains(&1));
+        assert!(rows.contains(&2));
+        assert!(rows.contains(&4));
+        assert!(!rows.contains(&3));
+
+        // Non-group modes filter the recent list to sessions of that mode.
+        state.sync(&sessions, 3, workspace, 30);
+        let mut model = sidebar_model(&sessions, &state);
+        model.index = 3;
+        let (terminal, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&terminal);
+        assert!(text.contains("代码会话"), "{text}");
+        assert!(!text.contains("QQ · 小明"), "{text}");
+        assert!(!text.contains("QQ群 · 开发群"), "{text}");
+        assert!(
+            hits.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(3))
+        );
     }
 
     fn picker_sessions(count: usize) -> Vec<SessionSummary> {

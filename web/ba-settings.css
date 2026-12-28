@@ -1,12 +1,38 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Blora Web 设置中心与 IM 渠道图形配置样式（配合 BloraDesign3 色彩 token） */
 
+.ba-settings-page {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  min-height: 0;
+  padding: 18px 20px;
+  overflow: auto;
+  background: var(--chat-bg, var(--blora-color-surface, #fff));
+  color: var(--chat-ink, inherit);
+}
+.ba-settings-page[hidden] { display: none !important; }
+.ba-settings-page .ba-settings-shell {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
 .ba-settings-shell {
   display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
   min-height: min(560px, 68vh);
   max-height: min(74vh, 760px);
+}
+
+#baHistoryList .ba-settings-nav {
+  padding-right: 0;
+  border-right: 0;
+}
+#baHistoryList .ba-settings-nav__hint {
+  padding: 0 4px 8px;
 }
 
 .ba-settings-nav {

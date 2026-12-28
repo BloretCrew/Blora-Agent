@@ -151,63 +151,111 @@ test('pairing renderer lists pending and approved users with escaped ids', () =>
 
 function makeFakeDialogEnv(routes) {
   const handlers = {};
-  const bodyNode = { innerHTML: '' };
-  const badgeNode = { textContent: '', hidden: true };
   const fieldInputs = []; // test can populate fake [data-field] inputs before save
   const nsInputs = []; // fake [data-new-session-field] controls
+  const bodyNode = { innerHTML: '' };
+  const badgeNode = { textContent: '', hidden: true };
 
-  const root = {
-    innerHTML: '',
-    addEventListener(type, fn) { (handlers[type] = handlers[type] || []).push(fn); },
-    removeEventListener() {},
-    contains() { return true; },
+  function makeNode(tag) {
+    const nodeHandlers = {};
+    const node = {
+      tagName: String(tag || '').toUpperCase(),
+      id: '',
+      className: '',
+      hidden: false,
+      innerHTML: '',
+      textContent: '',
+      dataset: {},
+      style: {},
+      parentNode: null,
+      children: [],
+      addEventListener(type, fn) { (nodeHandlers[type] = nodeHandlers[type] || []).push(fn); },
+      removeEventListener(type, fn) {
+        if (!nodeHandlers[type]) return;
+        nodeHandlers[type] = nodeHandlers[type].filter(fn2 => fn2 !== fn);
+      },
+      dispatch(type, event) { (nodeHandlers[type] || []).forEach(fn => fn(event)); },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+      contains() { return true; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      hasAttribute() { return true; },
+    };
+    return node;
+  }
+
+  const mainHost = makeNode('main');
+  const sidebarList = makeNode('div');
+  sidebarList.id = 'baHistoryList';
+  const pageNode = makeNode('section');
+  pageNode.id = 'baSettingsPage';
+  pageNode.querySelector = sel => {
+    if (sel === '[data-settings-body]') return bodyNode;
+    if (sel === '[data-nav-pairing-count]') return badgeNode;
+    if (sel === '[data-field="allowAllUsers"]') {
+      return { closest: () => ({ scrollIntoView() {} }) };
+    }
+    return null;
+  };
+  pageNode.querySelectorAll = sel => {
+    if (sel === '[data-field]') return fieldInputs;
+    if (sel === '[data-new-session-field]') return nsInputs;
+    return [];
+  };
+  pageNode.close = () => pageNode.dispatch('blora-close', { target: pageNode });
+
+  const doc = {
+    body: mainHost,
+    getElementById(id) {
+      if (id === 'baSettingsPage') return pageNode.parentNode ? pageNode : null;
+      if (id === 'baHistoryList') return sidebarList;
+      if (id === 'bloraAgentPage') return mainHost;
+      return null;
+    },
+    createElement(tag) {
+      if (String(tag).toLowerCase() === 'section') return pageNode;
+      return makeNode(tag);
+    },
     querySelector(sel) {
-      if (sel === '[data-settings-body]') return bodyNode;
-      if (sel === '[data-nav-pairing-count]') return badgeNode;
-      if (sel === '[data-field="allowAllUsers"]') {
-        return { closest: () => ({ scrollIntoView() {} }) };
-      }
+      if (sel === '.ba-main') return mainHost;
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === '[data-field]') return fieldInputs;
-      if (sel === '[data-new-session-field]') return nsInputs;
+      if (sel === '[data-nav-pairing-count]') return [badgeNode];
       return [];
     },
-    hasAttribute() { return true; },
-    close() {
-      if (handlers['blora-close']) {
-        (handlers['blora-close'] || []).forEach(fn => fn({ target: root }));
-      }
-    },
+    addEventListener() {},
   };
 
-  let closedResolve;
-  const promise = new Promise(resolve => { closedResolve = resolve; });
-  const originalClose = root.close;
-  root.close = () => {
-    originalClose();
-    closedResolve(false);
-  };
-
-  global.window = {
-    Dialog: {
-      showModal(opts) {
-        assert.equal(opts.width, 980);
-        root.setAttribute = () => {};
-        return {
-          element: root,
-          close: (v) => { root.close(); closedResolve(v || 'api'); },
-          promise,
-        };
-      },
-      confirm: async () => true,
-    },
+  let sidebarState = null;
+  let sidebarRendered = 0;
+  const windowHandlers = {};
+  const win = {
+    innerWidth: 1200,
     app: { _csrfHeaders: (extra) => Promise.resolve(extra || {}) },
+    addEventListener(type, fn) { (windowHandlers[type] = windowHandlers[type] || []).push(fn); },
+    dispatchEvent(event) {
+      (windowHandlers[event.type] || []).forEach(fn => fn(event));
+      return true;
+    },
   };
-  global.document = { addEventListener() {} };
+  win.BloraAgentPage = {
+    renderSettingsSidebar(state) {
+      sidebarState = state;
+      const renderNav = win.BloraSettings && win.BloraSettings.renderNav;
+      if (renderNav) sidebarList.innerHTML = renderNav(state);
+    },
+    renderSidebar() { sidebarRendered += 1; },
+    toggleHistory() {},
+  };
+  global.window = win;
+  global.document = doc;
   global.customElements = undefined;
-  global.window.customElements = undefined;
+  win.customElements = undefined;
 
   const calls = [];
   global.fetch = async (path, opts = {}) => {
@@ -229,11 +277,14 @@ function makeFakeDialogEnv(routes) {
   };
 
   return {
-    root,
+    root: pageNode,
     bodyNode,
+    sidebarList,
     calls,
     fieldInputs,
     nsInputs,
+    get sidebarState() { return sidebarState; },
+    get sidebarRendered() { return sidebarRendered; },
     emitClick(action, extraDs = {}) {
       const ds = { action, ...extraDs };
       const btn = {
@@ -246,20 +297,36 @@ function makeFakeDialogEnv(routes) {
         closest() { return btn; },
         textContent: '',
       };
-      assert.ok(handlers.click && handlers.click.length, 'click handler registered');
-      handlers.click.forEach(fn => fn({ target: btn, preventDefault() {} }));
+      assert.ok(pageNode && typeof pageNode.dispatch === 'function', 'click handler registered');
+      pageNode.dispatch('click', { target: btn, preventDefault() {} });
+    },
+    emitSidebarClick(action, extraDs = {}) {
+      const ds = { action, ...extraDs };
+      const btn = {
+        dataset: ds,
+        getAttribute(k) {
+          if (!k.startsWith('data-')) return null;
+          const key = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          return ds[key] !== undefined ? String(ds[key]) : null;
+        },
+        closest() { return btn; },
+        textContent: '',
+      };
+      sidebarList.dispatch('click', { target: btn, preventDefault() {} });
     },
     emitInput(field, value) {
-      (handlers.input || []).forEach(fn => fn({ target: { getAttribute: k => (k === 'data-field' ? field : null), type: 'text', value } }));
+      pageNode.dispatch('input', { target: { getAttribute: k => (k === 'data-field' ? field : null), type: 'text', value } });
     },
     setFieldInput(field, value, type = 'text', checked = false) {
       fieldInputs.push({ type, value, checked, getAttribute: k => (k === 'data-field' ? field : null) });
     },
     cleanup() {
-      root.close();
+      try { win.BloraSettings?.close?.(); } catch (_) {}
+      pageNode.close();
       delete global.window;
       delete global.document;
       delete global.fetch;
+      delete global.customElements;
     },
   };
 }
@@ -519,25 +586,28 @@ test('QQ official platform card, form fields, sandbox switch and redacted secret
   assert.ok(!listHtml.includes('start-qr'));
 });
 
-test('open() works when Dialog is a top-level const lexical binding without window.Dialog (real browser)', async () => {
+test('open() renders settings as a page with sidebar pagination and back chrome', async () => {
   const env = makeFakeDialogEnv(baseRoutes());
   try {
-    let showCalls = 0;
-    const origShow = global.window.Dialog.showModal;
-    global.Dialog = {
-      showModal(opts) { showCalls += 1; return origShow(opts); },
-      confirm: async () => true,
-    };
-    // 浏览器里 blora-dialog.js 用顶层 const Dialog，不挂 window.Dialog。
-    delete global.window.Dialog;
     const fresh = loadFreshModule();
     const modal = await fresh.open('channels');
-    assert.ok(modal, 'open() must return a modal, not null');
+    assert.ok(modal, 'open() must return a settings page controller');
+    assert.equal(modal.element, env.root);
     await flush(60);
-    assert.equal(showCalls, 1, 'Dialog.showModal must be called via lexical Dialog binding');
+    assert.equal(global.window.BloraSettings.isOpen(), true);
     assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道'));
+    assert.ok(env.sidebarList.innerHTML.includes('ba-settings-nav'));
+    assert.ok(env.sidebarList.innerHTML.includes('data-section="channels"'));
+    assert.equal(env.sidebarState.section, 'channels');
+    env.emitSidebarClick('switch-section', { section: 'about' });
+    await flush(20);
+    assert.equal(env.sidebarState.section, 'about');
+    assert.ok(env.bodyNode.innerHTML.includes('关于 IM 渠道'));
+    fresh.close();
+    await flush(20);
+    assert.equal(global.window.BloraSettings.isOpen(), false);
+    assert.ok(env.sidebarRendered >= 1);
   } finally {
-    delete global.Dialog;
     env.cleanup();
   }
 });

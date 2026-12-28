@@ -17,6 +17,50 @@
 }
 .ba-group-nav:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
 .ba-group-nav[hidden] { display: none !important; }
+#baHistory[data-view="group"] .ba-group-nav,
+#baHistory[data-view="settings"] .ba-group-nav { display: none !important; }
+
+.ba-sidebar-top {
+  display: flex;
+  align-items: center;
+  margin: 0 0 8px;
+}
+.ba-sidebar-top[hidden] { display: none !important; }
+.ba-sidebar-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--chat-line, rgba(127, 127, 127, .22));
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ba-sidebar-back:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.ba-sidebar-section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 4px 4px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: .02em;
+  opacity: .65;
+}
+.ba-sidebar-section:first-child { margin-top: 0; }
+.ba-sidebar-empty {
+  margin: 4px 6px 8px;
+  font-size: 12px;
+  opacity: .65;
+}
+#baHistory[data-view="group"] .ba-history__filter,
+#baHistory[data-view="settings"] .ba-history__filter,
+#baHistory[data-view="settings"] #baNew,
+#baHistory[data-view="group"] #baNew { display: none !important; }
 
 .ba-group-page {
   position: absolute;
@@ -72,12 +116,11 @@
   border-radius: 14px;
 }
 .ba-group-layout {
-  display: grid;
-  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
-  gap: 14px;
+  display: block;
   min-height: 0;
   flex: 1;
 }
+.ba-group-list { display: none; }
 .ba-group-list,
 .ba-group-card {
   border: 1px solid var(--chat-line, rgba(127, 127, 127, .22));
@@ -163,6 +206,11 @@
 .ba-group-empty { padding: 14px; font-size: 13px; opacity: .7; text-align: center; }
 
 @media (max-width: 900px) {
-  .ba-group-layout { grid-template-columns: 1fr; }
+  .ba-group-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ba-group-list { display: flex; }
   .ba-group-shell { padding: 12px; }
 }

@@ -553,6 +553,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
                 Some(
                     Hit::SettingsRow(_)
                         | Hit::SettingsTab(_)
+                        | Hit::SettingsBack
                         | Hit::ChannelsSettingsRow(_)
                         | Hit::SidebarSession(_)
                         | Hit::SidebarSettings

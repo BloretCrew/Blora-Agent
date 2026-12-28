@@ -1154,6 +1154,9 @@ pub(super) fn mobile_drawer_mouse_action(
             Some(view::Hit::SidebarSession(index)) => {
                 MobileDrawerMouseAction::SelectSession(*index)
             }
+            Some(view::Hit::SettingsTab(_) | view::Hit::SettingsBack) => {
+                MobileDrawerMouseAction::Continue
+            }
             Some(
                 view::Hit::Hint(view::HintAction::New)
                 | view::Hit::SessionPicker
@@ -1193,6 +1196,8 @@ pub(super) fn mobile_drawer_accepts_hit(
                 | view::Hit::SessionPicker
                 | view::Hit::ProjectPicker
                 | view::Hit::SidebarSettings
+                | view::Hit::SettingsTab(_)
+                | view::Hit::SettingsBack
                 | view::Hit::Hint(view::HintAction::New)
         )
     )

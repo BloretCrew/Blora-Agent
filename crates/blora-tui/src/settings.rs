@@ -209,6 +209,7 @@ pub(super) enum InputAction {
     SelectRow(usize),
     Confirm,
     Cancel,
+    Back,
     Char(char),
     Backspace,
 }
@@ -273,11 +274,15 @@ impl InputAction {
         Some(match hit? {
             view::Hit::SettingsTab(index) => Self::SelectPage(*index),
             view::Hit::SettingsRow(index) => Self::SelectRow(*index),
+            view::Hit::SettingsBack => Self::Back,
             _ => return None,
         })
     }
 
     fn apply(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        if matches!(self, Self::Back) {
+            return InputOutcome::Close;
+        }
         if dialog.page == SETTINGS_DAEMON_PAGE {
             return self.apply_daemon(dialog);
         }
@@ -319,7 +324,7 @@ impl InputAction {
             }
             Self::Adjust(increase) => return InputOutcome::Adjust { increase },
             Self::Confirm => return InputOutcome::Saved,
-            Self::Cancel => return InputOutcome::Close,
+            Self::Cancel | Self::Back => return InputOutcome::Close,
             Self::Char(_) | Self::Backspace => (),
         }
         InputOutcome::Stay
@@ -339,7 +344,7 @@ impl InputAction {
                 dialog.select_page(page, SETTINGS_PAGE_COUNT);
                 InputOutcome::Stay
             }
-            Self::Cancel => InputOutcome::Close,
+            Self::Cancel | Self::Back => InputOutcome::Close,
             Self::SelectRow(row) if row >= NEW_SESSION_ROWS => InputOutcome::Stay,
             Self::SelectRow(row) => {
                 dialog.select_row(row, NEW_SESSION_ROWS);
@@ -392,7 +397,7 @@ impl InputAction {
         match self {
             Self::Move(down) => dialog.move_selection(down, RELOAD + 1),
             Self::Cancel if dialog.web_dirty() => dialog.web_editor = Default::default(),
-            Self::Cancel => return InputOutcome::Close,
+            Self::Cancel | Self::Back => return InputOutcome::Close,
             Self::NextPage | Self::SelectPage(_) if dialog.web_dirty() => (),
             Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
             Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
@@ -458,6 +463,7 @@ impl InputAction {
                 dialog.daemon_confirm = None;
                 return InputOutcome::Close;
             }
+            Self::Back => return InputOutcome::Close,
             Self::NextPage | Self::SelectPage(_)
                 if dialog.network_dirty() || dialog.port_editing() =>
             {
@@ -656,6 +662,7 @@ impl InputAction {
                     InputOutcome::Close
                 }
             }
+            Self::Back => InputOutcome::Close,
             Self::Confirm | Self::Char(_) | Self::Backspace => InputOutcome::Stay,
         }
     }
@@ -1033,6 +1040,17 @@ mod input_tests {
         ));
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Settings));
         assert_eq!(dialog.unwrap().selected, 0);
+    }
+
+    #[test]
+    fn settings_back_hit_closes_settings_page() {
+        let mut dialog = view::SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let action = InputAction::hit(Some(&view::Hit::SettingsBack));
+        assert!(matches!(action, Some(InputAction::Back)));
+        assert!(matches!(
+            action.unwrap().apply(&mut dialog),
+            InputOutcome::Close
+        ));
     }
 
     #[test]

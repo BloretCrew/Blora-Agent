@@ -902,7 +902,8 @@ fn close_left_drawer_for_navigation(
             view::Hit::Hint(view::HintAction::New)
             | view::Hit::SessionPicker
             | view::Hit::ProjectPicker
-            | view::Hit::SidebarSettings,
+            | view::Hit::SidebarSettings
+            | view::Hit::SettingsBack,
         ) => {
             interaction_state::animate_drawer_close(drawer_animation, Instant::now());
             false
