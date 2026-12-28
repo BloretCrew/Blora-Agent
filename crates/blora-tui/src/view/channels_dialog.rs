@@ -9,6 +9,7 @@ use crate::channels_wizard::{
     scope_label, short_group_id,
 };
 use crate::theme::Theme;
+use blora_types::channels::{ChannelPermissionInfo, ChannelPermissionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -95,6 +96,47 @@ fn row_style(selected: bool, theme: &Theme, hovered: bool) -> Style {
     }
 }
 
+fn permission_badge(
+    status: ChannelPermissionStatus,
+    theme: &Theme,
+) -> (&'static str, Style, &'static str) {
+    match status {
+        ChannelPermissionStatus::Available => ("✓", theme.fg(theme.sage), "可用"),
+        ChannelPermissionStatus::Unavailable => ("✕", theme.fg(theme.rose), "不可用"),
+        ChannelPermissionStatus::Unknown => ("?", theme.fg(theme.amber), "未检测"),
+        ChannelPermissionStatus::Disabled => ("—", theme.mute(), "已关闭"),
+    }
+}
+
+fn permission_summary(perms: &[ChannelPermissionInfo]) -> String {
+    if perms.is_empty() {
+        return "未检测".to_owned();
+    }
+    let mut available = 0usize;
+    let mut unavailable = 0usize;
+    let mut unknown = 0usize;
+    let mut disabled = 0usize;
+    for perm in perms {
+        match perm.status {
+            ChannelPermissionStatus::Available => available += 1,
+            ChannelPermissionStatus::Unavailable => unavailable += 1,
+            ChannelPermissionStatus::Unknown => unknown += 1,
+            ChannelPermissionStatus::Disabled => disabled += 1,
+        }
+    }
+    let mut parts = vec![format!("{available} 可用")];
+    if unavailable > 0 {
+        parts.push(format!("{unavailable} 不可用"));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} 未检测"));
+    }
+    if disabled > 0 {
+        parts.push(format!("{disabled} 已关闭"));
+    }
+    parts.join(" · ")
+}
+
 fn contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
 }
@@ -166,6 +208,9 @@ pub(crate) fn render_channels_settings(
         ChannelsScreen::Detail => {
             render_detail(frame, content, channels, pointer, theme, tick, hits)
         }
+        ChannelsScreen::Permissions => {
+            render_permissions(frame, content, channels, pointer, theme, hits)
+        }
         ChannelsScreen::DeleteConfirm => {
             render_delete_confirm(frame, content, channels, pointer, theme, hits)
         }
@@ -227,6 +272,10 @@ fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQui
             ("返回", ChannelsQuick::Back),
         ],
         ChannelsScreen::Detail => vec![("返回列表", ChannelsQuick::Back)],
+        ChannelsScreen::Permissions => vec![
+            ("刷新", ChannelsQuick::Refresh),
+            ("返回详情", ChannelsQuick::Back),
+        ],
         ChannelsScreen::AddPlatform
         | ChannelsScreen::AddFeishuMode
         | ChannelsScreen::DeleteConfirm => vec![("返回", ChannelsQuick::Back)],
@@ -383,7 +432,18 @@ fn render_list(
             "{name_col}{}",
             " ".repeat(28usize.saturating_sub(name_col.width()))
         );
-        let tail = format!("{} · {}", platform_label(&item.config.platform), state_text);
+        let tail = format!(
+            "{0} · {1}{2}",
+            platform_label(&item.config.platform),
+            state_text,
+            if !item.platform_permissions.is_empty() {
+                format!(" · 权限 {}", permission_summary(&item.platform_permissions))
+            } else if item.config.platform == "qq" {
+                " · 权限 未检测".to_owned()
+            } else {
+                String::new()
+            }
+        );
         let line = Line::from(vec![
             Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
             Span::styled(format!("{mark} "), mark_style),
@@ -428,7 +488,7 @@ fn render_detail(
     if area.height < 4 {
         return;
     }
-    let summary_lines = 7u16.min(area.height.saturating_sub(4));
+    let summary_lines = 8u16.min(area.height.saturating_sub(4));
     let [summary_rect, _, menu_rect] = Layout::vertical([
         Constraint::Length(summary_lines),
         Constraint::Length(1),
@@ -468,6 +528,23 @@ fn render_detail(
     } else {
         previews.join(" · ")
     };
+    let permission_summary_text = permission_summary(&item.platform_permissions);
+    let permission_style = if item
+        .platform_permissions
+        .iter()
+        .any(|p| p.status == ChannelPermissionStatus::Unavailable)
+    {
+        theme.fg(theme.rose)
+    } else if item
+        .platform_permissions
+        .iter()
+        .any(|p| p.status == ChannelPermissionStatus::Unknown)
+        || item.platform_permissions.is_empty()
+    {
+        theme.fg(theme.amber)
+    } else {
+        theme.fg(theme.sage)
+    };
     let entries = vec![
         ("渠道", display_name, theme.fg(theme.text)),
         (
@@ -476,6 +553,7 @@ fn render_detail(
             theme.fg(theme.text_dim),
         ),
         ("状态", format!("{mark} {state_text}"), mark_style),
+        ("平台权限", permission_summary_text, permission_style),
         (
             "权限模式",
             format!(
@@ -553,9 +631,141 @@ fn render_detail(
     }
 }
 
+fn render_permissions(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if area.height < 3 || area.width < 10 {
+        return;
+    }
+    let Some(item) = channels.selected_item() else {
+        frame.render_widget(
+            Paragraph::new("未选中渠道，Esc 返回列表").style(theme.mute()),
+            area,
+        );
+        return;
+    };
+    let perms = &item.platform_permissions;
+    let display_name = item
+        .config
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("{n}（{}）", item.config.id))
+        .unwrap_or_else(|| item.config.id.clone());
+    let [title_rect, summary_rect, list_rect, detail_rect] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            &format!("平台权限 · {display_name}"),
+            usize::from(title_rect.width),
+        ))
+        .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+        title_rect,
+    );
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            &format!(
+                "{} · 共 {} 项 · ↑↓ 浏览 · r 刷新 · Esc 返回详情",
+                permission_summary(perms),
+                perms.len()
+            ),
+            usize::from(summary_rect.width),
+        ))
+        .style(theme.mute()),
+        summary_rect,
+    );
+    if perms.is_empty() {
+        frame.render_widget(
+            Paragraph::new(ellipsize(
+                "暂无平台权限数据（渠道尚未连接或该平台暂不支持）",
+                usize::from(list_rect.width),
+            ))
+            .style(theme.mute()),
+            list_rect,
+        );
+        return;
+    }
+    let visible = usize::from(list_rect.height).max(1).min(perms.len());
+    let offset = catalog_window_offset(channels.permissions_cursor, visible, perms.len());
+    for (pos, (index, perm)) in perms
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible)
+        .enumerate()
+    {
+        let rect = Rect::new(
+            list_rect.x,
+            list_rect.y.saturating_add(pos as u16),
+            list_rect.width,
+            1,
+        );
+        let selected = index == channels.permissions_cursor;
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let (icon, icon_style, status_text) = permission_badge(perm.status, theme);
+        let code = perm.code.as_deref().unwrap_or("");
+        let label_col = ellipsize(&perm.label, 34);
+        let label_padded = format!(
+            "{label_col}{}",
+            " ".repeat(34usize.saturating_sub(label_col.width()))
+        );
+        let line = Line::from(vec![
+            Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(label_padded, theme.fg(theme.text)),
+            Span::styled(format!("  [{status_text}] "), icon_style),
+            Span::styled(code.to_owned(), theme.mute()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(row_style(selected, theme, hovered)),
+            rect,
+        );
+        hits.settings_channel_rows
+            .push((rect, ChannelsRow::Permission(index)));
+    }
+    if let Some(perm) = perms.get(channels.permissions_cursor) {
+        let (icon, _, status_text) = permission_badge(perm.status, theme);
+        let fallback;
+        let detail = match perm.detail.as_deref() {
+            Some(detail) if !detail.trim().is_empty() => detail,
+            _ => {
+                fallback = match perm.status {
+                    ChannelPermissionStatus::Available => "网关或平台已确认可用",
+                    ChannelPermissionStatus::Unavailable => {
+                        "网关或平台拒绝该权限，请到 q.qq.com 或群设置中开启"
+                    }
+                    ChannelPermissionStatus::Unknown => "尚未检测到权限状态",
+                    ChannelPermissionStatus::Disabled => "已通过配置关闭",
+                };
+                fallback
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(ellipsize(
+                &format!("{icon} {} · {status_text}：{detail}", perm.label),
+                usize::from(detail_rect.width),
+            ))
+            .style(theme.fg(theme.text_dim)),
+            detail_rect,
+        );
+    }
+}
+
 fn channels_previews_token(item: &blora_types::channels::ChannelStatusInfo) -> Option<String> {
     item.previews.token_preview.clone()
 }
+
 
 fn render_delete_confirm(
     frame: &mut Frame<'_>,
@@ -1609,6 +1819,58 @@ pub(crate) fn render_group_settings(
     let Some(group) = channels.selected_group() else {
         return;
     };
+    let group_perms = channels.group_permissions_for(&group.channel_id, &group.group_id);
+    if !group_perms.is_empty() && y < area.bottom() {
+        frame.render_widget(
+            Paragraph::new(ellipsize("平台权限（QQ 群内）", usize::from(area.width)))
+                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+        let admin_prefix = "qq.group.admin.";
+        for perm in group_perms
+            .iter()
+            .filter(|perm| !perm.id.starts_with(admin_prefix))
+        {
+            if y >= area.bottom() {
+                break;
+            }
+            let (icon, style, status_text) = permission_badge(perm.status, theme);
+            let detail = perm.detail.as_deref().unwrap_or("");
+            let text = if detail.is_empty() {
+                format!("  {icon} {}（{status_text}）", perm.label)
+            } else {
+                format!("  {icon} {}：{detail}（{status_text}）", perm.label)
+            };
+            frame.render_widget(
+                Paragraph::new(ellipsize(&text, usize::from(area.width))).style(style),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+        let admin_perms: Vec<&ChannelPermissionInfo> = group_perms
+            .iter()
+            .filter(|perm| perm.id.starts_with(admin_prefix))
+            .collect();
+        if !admin_perms.is_empty() && y < area.bottom() {
+            let mut text = String::from("  管理员权限：");
+            for (idx, perm) in admin_perms.iter().enumerate() {
+                if idx > 0 {
+                    text.push_str(" · ");
+                }
+                let (icon, _, status_text) = permission_badge(perm.status, theme);
+                text.push_str(&format!("{} {}({status_text})", perm.label, icon));
+            }
+            frame.render_widget(
+                Paragraph::new(ellipsize(&text, usize::from(area.width))).style(theme.base()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+        if y < area.bottom() {
+            y += 1;
+        }
+    }
     let labels = [
         "群模式",
         "主动发言最小间隔（秒）",

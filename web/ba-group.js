@@ -61,6 +61,41 @@
     return bits.join(' · ');
   }
 
+  function groupPermissionsFor(status, channelId, groupId) {
+    const channels = (status && status.channels) || [];
+    const channel = channels.find(item => item && item.id === channelId);
+    const map = (channel && channel.groupPermissions) || {};
+    const perms = map[groupId];
+    return Array.isArray(perms) ? perms : [];
+  }
+
+  function groupPermissionStatusMeta(status) {
+    switch (String(status || '').toLowerCase()) {
+      case 'available': return { label: '可用', tone: 'ok' };
+      case 'unavailable': return { label: '不可用', tone: 'danger' };
+      case 'unknown': return { label: '未检测', tone: 'busy' };
+      case 'disabled': return { label: '已关闭', tone: 'muted' };
+      default: return { label: '未检测', tone: 'muted' };
+    }
+  }
+
+  function renderGroupPermissionsHtml(perms) {
+    if (!Array.isArray(perms) || !perms.length) {
+      return '<p class="ba-group-empty">尚未同步群内权限；QQ 渠道在线后会自动同步，或重启渠道重新探测。</p>';
+    }
+    return '<div class="ba-group-perm-list">' + perms.map(perm => {
+      const p = perm || {};
+      const meta = groupPermissionStatusMeta(p.status);
+      const detail = p.detail ? '<div class="ba-group-perm-detail">' + escapeHtml(p.detail) + '</div>' : '';
+      return '<div class="ba-group-perm-row" data-group-permission-id="' + escapeHtml(p.id || '') + '">'
+        + '<span class="ba-settings-badge ba-group-perm-badge" data-tone="' + meta.tone + '">' + escapeHtml(meta.label) + '</span>'
+        + '<div><strong>' + escapeHtml(p.label || p.id || '') + '</strong>'
+        + (p.code ? ' <code>' + escapeHtml(p.code) + '</code>' : '')
+        + detail + '</div>'
+        + '</div>';
+    }).join('') + '</div>';
+  }
+
   const exported = {
     modeLabel,
     isQqOnline,
@@ -68,6 +103,9 @@
     parseOptionalInt,
     buildSettingsPatch,
     formatTimelineMeta,
+    groupPermissionsFor,
+    groupPermissionStatusMeta,
+    renderGroupPermissionsHtml,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -503,6 +541,7 @@
           </form>
         </section>` : '';
 
+      const groupPerms = groupPermissionsFor(state.qqStatus, group.channelId, group.groupId);
       detailHtml = `
         <div class="ba-group-detail__head">
           <div>
@@ -515,6 +554,10 @@
           </div>
         </div>
         ${group.status !== 'approved' ? '<div class="ba-group-message" data-tone="info">该群尚待管理员批准；批准与成员范围请在 IM 渠道设置的「群聊授权」中操作。</div>' : ''}
+        <section class="ba-group-card">
+          <h3>平台权限（群内）</h3>
+          ${renderGroupPermissionsHtml(groupPerms)}
+        </section>
         <section class="ba-group-card">
           <h3>群配置</h3>
           ${settingsForm}

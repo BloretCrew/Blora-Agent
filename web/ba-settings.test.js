@@ -499,6 +499,55 @@ test('renderListHtml exposes stable card/state hooks for in-place status updates
   assert.ok(html.includes('data-error-cell="fs-1" hidden'));
 });
 
+test('QQ permission summary, panel, form section and planStatusPatch render all four states', () => {
+  const perms = [
+    { id: 'qq.group_base', label: '基础事件', status: 'available', code: '1<<25', detail: '已连接' },
+    { id: 'qq.interaction_events', label: '互动事件 <script>x</script>', status: 'unavailable', code: '1<<26', detail: '4014 未开通' },
+    { id: 'qq.group_full_messages', label: '全量消息', status: 'unknown' },
+    { id: 'qq.rich_media', label: '富媒体', status: 'disabled' },
+  ];
+  const item = {
+    config: { id: 'qq-1', platform: 'qq', name: 'QQ 机器人', permissionMode: 'auto', dmPolicy: 'pairing', groupPolicy: 'mention' },
+    state: 'online',
+    platformPermissions: perms,
+  };
+  const listHtml = mod.renderListHtml({
+    items: [item], loading: false, notice: null, pairing: { pending: [], approved: [] },
+  });
+  assert.ok(listHtml.includes('data-permission-cell="qq-1"'));
+  assert.ok(listHtml.includes('1 可用 · 1 不可用 · 1 未检测 · 1 已关闭'));
+  assert.ok(listHtml.includes('data-action="toggle-permissions"'));
+  assert.ok(!listHtml.includes('data-permissions-panel'));
+
+  const expanded = mod.renderListHtml({
+    items: [item],
+    loading: false,
+    notice: null,
+    pairing: { pending: [], approved: [] },
+    expandedPermissions: { 'qq-1': true },
+  });
+  assert.ok(expanded.includes('data-permissions-panel="qq-1"'));
+  assert.ok(!expanded.includes('<script>x</script>'));
+  assert.ok(expanded.includes('4014 未开通'));
+
+  const formHtml = mod.renderFormHtml({
+    form: mod.formFromStatus(item),
+    formIsEdit: true,
+    items: [item],
+    loading: false,
+    notice: null,
+  });
+  assert.ok(formHtml.includes('data-qq-permissions'));
+  assert.ok(formHtml.includes('QQ 平台权限'));
+  assert.ok(formHtml.includes('4014 未开通'));
+
+  const collapsedPatches = mod.planStatusPatch(['qq-1'], [item], {});
+  assert.ok(collapsedPatches[0].permissionPanelHtml === '');
+  const openPatches = mod.planStatusPatch(['qq-1'], [item], { 'qq-1': true });
+  assert.ok(openPatches[0].permissionPanelHtml.includes('data-permission-id="qq.group_base"'));
+  assert.ok(openPatches[0].permissionSummaryHtml.includes('收起权限'));
+});
+
 test('pairing filter by channel only shows rows of that channel and offers clear button', () => {
   const state = {
     items: [{ config: { id: 'fs-1' } }, { config: { id: 'bb-1' } }],

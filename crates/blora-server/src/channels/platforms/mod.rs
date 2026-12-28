@@ -23,7 +23,7 @@ pub(crate) fn build_adapter(
         "feishu" => Ok(Arc::new(feishu::FeishuAdapter::new(cfg))),
         "wecom" => Ok(Arc::new(wecom::WeComAdapter::new(cfg))),
         "bluebubbles" => Ok(Arc::new(bluebubbles::BlueBubblesAdapter::new(cfg))),
-        "qq" => Ok(Arc::new(qq::QqAdapter::new(cfg))),
+        "qq" => Ok(Arc::new(qq::QqAdapter::new_with_store(cfg, store))),
         other => Err(format!("尚未实现平台适配器: {other}")),
     }
 }

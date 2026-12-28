@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use blora_storage::{GroupMessageRecord, SqliteStore};
 use blora_tui::daemon_client::DaemonClient;
 use blora_types::channels::{
-    ApprovedUser, ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, ChannelStore,
-    GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupSettingsPatch, GroupStore,
-    PLATFORM_BLUEBUBBLES, PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN,
-    PairingApproveOutcome, PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse,
-    QrLoginStatusResponse,
+    ApprovedUser, ChannelConfig, ChannelPermissionInfo, ChannelPermissionStatus,
+    ChannelSecretPreviews, ChannelStatusInfo, ChannelStore, GROUP_SCOPE_ALL,
+    GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupSettingsPatch, GroupStore, PLATFORM_BLUEBUBBLES,
+    PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN, PairingApproveOutcome,
+    PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse, QrLoginStatusResponse,
 };
 use qrcode::QrCode;
 
@@ -120,7 +120,9 @@ struct StatusRow {
     platform: String,
     state: String,
     summary: String,
+    permissions: String,
     last_error: String,
+    platform_permissions: Vec<ChannelPermissionInfo>,
 }
 
 fn credential_summary(previews: &ChannelSecretPreviews) -> String {
@@ -152,6 +154,61 @@ fn credential_summary(previews: &ChannelSecretPreviews) -> String {
     }
 }
 
+fn permission_summary(perms: &[ChannelPermissionInfo]) -> String {
+    if perms.is_empty() {
+        return "-".to_owned();
+    }
+    let mut available = 0usize;
+    let mut unavailable = 0usize;
+    let mut unknown = 0usize;
+    let mut disabled = 0usize;
+    for perm in perms {
+        match perm.status {
+            ChannelPermissionStatus::Available => available += 1,
+            ChannelPermissionStatus::Unavailable => unavailable += 1,
+            ChannelPermissionStatus::Unknown => unknown += 1,
+            ChannelPermissionStatus::Disabled => disabled += 1,
+        }
+    }
+    let mut parts = vec![format!("{available} 可用")];
+    if unavailable > 0 {
+        parts.push(format!("{unavailable} 不可用"));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} 未检测"));
+    }
+    if disabled > 0 {
+        parts.push(format!("{disabled} 已关闭"));
+    }
+    parts.join("/")
+}
+
+fn render_permission_details(rows: &[StatusRow]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        if row.platform_permissions.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("平台权限（{}）：{}\n", row.id, row.permissions));
+        for perm in &row.platform_permissions {
+            let code = perm.code.as_deref().unwrap_or("");
+            let detail = perm.detail.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "  [{:<6}] {} {} {}\n",
+                perm.status.label(),
+                perm.label,
+                if code.is_empty() {
+                    String::new()
+                } else {
+                    format!("({code})")
+                },
+                detail
+            ));
+        }
+    }
+    out
+}
+
 fn rows_from_daemon(items: Vec<ChannelStatusInfo>) -> Vec<StatusRow> {
     items
         .into_iter()
@@ -160,12 +217,19 @@ fn rows_from_daemon(items: Vec<ChannelStatusInfo>) -> Vec<StatusRow> {
             if !info.config.enabled {
                 state = format!("{state}(disabled)");
             }
+            let permissions = if info.platform_permissions.is_empty() {
+                "-".to_owned()
+            } else {
+                permission_summary(&info.platform_permissions)
+            };
             StatusRow {
                 id: info.config.id,
                 platform: info.config.platform,
                 state,
                 summary: credential_summary(&info.previews),
+                permissions,
                 last_error: info.last_error.unwrap_or_else(|| "-".to_owned()),
+                platform_permissions: info.platform_permissions,
             }
         })
         .collect()
@@ -185,7 +249,9 @@ fn rows_from_local(configs: Vec<ChannelConfig>) -> Vec<StatusRow> {
                 platform: cfg.platform,
                 state,
                 summary: credential_summary(&previews),
+                permissions: "-".to_owned(),
                 last_error: "-".to_owned(),
+                platform_permissions: Vec::new(),
             }
         })
         .collect()
@@ -210,9 +276,13 @@ fn print_rows(rows: &[StatusRow], daemon_online: bool) {
     );
     for row in rows {
         println!(
-            "{:<20} {:<13} {:<26} {:<30} {}",
-            row.id, row.platform, row.state, row.summary, row.last_error
+            "{:<20} {:<13} {:<26} {:<30} {:<24} {}",
+            row.id, row.platform, row.state, row.summary, row.permissions, row.last_error
         );
+    }
+    let details = render_permission_details(rows);
+    if !details.is_empty() {
+        print!("{details}");
     }
     println!("提示：凭证摘要已脱敏；私聊默认需配对审批，可用 `blora channels pairing list` 查看。");
 }
@@ -639,6 +709,24 @@ fn print_channel_state(info: &ChannelStatusInfo, action_label: &str) {
         "已{action_label}渠道 {}，当前状态：{}",
         info.config.id, info.state
     );
+    if !info.platform_permissions.is_empty() {
+        println!(
+            "平台权限：{}",
+            permission_summary(&info.platform_permissions)
+        );
+        for perm in &info.platform_permissions {
+            if perm.status == ChannelPermissionStatus::Unavailable {
+                println!(
+                    "  不可用：{}{}",
+                    perm.label,
+                    perm.detail
+                        .as_deref()
+                        .map(|detail| format!("（{detail}）"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
     if let Some(error) = info.last_error.as_deref().filter(|s| !s.is_empty()) {
         println!("最近错误：{error}");
     }
@@ -968,6 +1056,45 @@ mod tests {
 
         store.delete("wecom").unwrap();
         assert!(store.get("wecom").unwrap().is_none());
+    }
+
+    #[test]
+    fn channels_permission_summary_and_details_render_statuses() {
+        let mut cfg = ChannelConfig::new("qq", "qq-perm");
+        cfg.enabled = true;
+        let status = ChannelStatusInfo {
+            config: cfg,
+            previews: ChannelSecretPreviews::default(),
+            state: "online".to_owned(),
+            last_error: None,
+            connected_at: None,
+            platform_permissions: vec![
+                ChannelPermissionInfo::new(
+                    "qq.group_base",
+                    "基础事件",
+                    ChannelPermissionStatus::Available,
+                )
+                .with_code("1<<25")
+                .with_detail("已连接"),
+                ChannelPermissionInfo::new(
+                    "qq.interaction_events",
+                    "互动事件",
+                    ChannelPermissionStatus::Unavailable,
+                )
+                .with_code("1<<26")
+                .with_detail("未开通"),
+            ],
+            group_permissions: Default::default(),
+        };
+        let rows = rows_from_daemon(vec![status]);
+        assert_eq!(rows[0].permissions, "1 可用/1 不可用");
+        let details = render_permission_details(&rows);
+        assert!(details.contains("平台权限（qq-perm）"));
+        assert!(details.contains("互动事件"));
+        assert!(details.contains("1<<26"));
+        assert!(details.contains("未开通"));
+        let local = rows_from_local(vec![ChannelConfig::new("qq", "qq-local")]);
+        assert_eq!(local[0].permissions, "-");
     }
 
     #[test]

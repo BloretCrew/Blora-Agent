@@ -825,6 +825,8 @@ async fn qq_status(Extension(mgr): Extension<Arc<ChannelManager>>) -> axum::resp
             "wakeClassifierProvider": info.config.wake_classifier_provider,
             "wakeClassifierModel": info.config.wake_classifier_model,
             "arkTemplateId": info.config.ark_template_id,
+            "platformPermissions": info.platform_permissions,
+            "groupPermissions": info.group_permissions,
         }));
     }
     (

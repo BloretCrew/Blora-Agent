@@ -103,17 +103,101 @@
     }
   }
 
-  function planStatusPatch(currentDomIds, nextItems) {
+  const PERMISSION_STATUS_META = {
+    available: { label: '可用', tone: 'ok' },
+    unavailable: { label: '不可用', tone: 'danger' },
+    unknown: { label: '未检测', tone: 'busy' },
+    disabled: { label: '已关闭', tone: 'muted' },
+  };
+
+  function permissionStatusMeta(status) {
+    return PERMISSION_STATUS_META[String(status || '').toLowerCase()] || { label: '未检测', tone: 'muted' };
+  }
+
+  function renderPermissionBadge(status) {
+    const meta = permissionStatusMeta(status);
+    return '<span class="ba-settings-badge ba-settings-permission-badge" data-tone="' + meta.tone
+      + '" data-permission-status="' + escapeHtml(String(status || '').toLowerCase()) + '">'
+      + escapeHtml(meta.label) + '</span>';
+  }
+
+  function permissionCounts(perms) {
+    const counts = { available: 0, unavailable: 0, unknown: 0, disabled: 0 };
+    for (const perm of (perms || [])) {
+      const key = String((perm && perm.status) || 'unknown').toLowerCase();
+      if (key in counts) counts[key] += 1;
+      else counts.unknown += 1;
+    }
+    return counts;
+  }
+
+  function permissionSummaryText(perms) {
+    if (!Array.isArray(perms) || !perms.length) return '未检测';
+    const counts = permissionCounts(perms);
+    const parts = [counts.available + ' 可用'];
+    if (counts.unavailable) parts.push(counts.unavailable + ' 不可用');
+    if (counts.unknown) parts.push(counts.unknown + ' 未检测');
+    if (counts.disabled) parts.push(counts.disabled + ' 已关闭');
+    return parts.join(' · ');
+  }
+
+  function renderPermissionList(perms) {
+    if (!Array.isArray(perms) || !perms.length) {
+      return '<p class="ba-settings-muted">暂无平台权限数据（渠道尚未连接或该平台暂不支持）。</p>';
+    }
+    return '<div class="ba-settings-permission-list">' + perms.map(perm => {
+      const p = perm || {};
+      const meta = permissionStatusMeta(p.status);
+      const code = p.code ? '<code>' + escapeHtml(p.code) + '</code>' : '';
+      const detail = p.detail ? '<div class="ba-settings-permission-row__detail">' + escapeHtml(p.detail) + '</div>' : '';
+      return '<div class="ba-settings-permission-row" data-permission-id="' + escapeHtml(p.id || '') + '">'
+        + '<div class="ba-settings-permission-row__head">'
+        + renderPermissionBadge(p.status)
+        + '<strong>' + escapeHtml(p.label || p.id || '') + '</strong>'
+        + code
+        + '</div>'
+        + detail
+        + '</div>';
+    }).join('') + '</div>';
+  }
+
+  function cardPermissionSummaryHtml(item, expanded) {
+    const cfg = (item && item.config) || {};
+    const perms = (item && item.platformPermissions) || [];
+    if (cfg.platform !== 'qq' && !perms.length) return '';
+    const id = escapeHtml(cfg.id || '');
+    const summary = escapeHtml(permissionSummaryText(perms));
+    const toggle = perms.length
+      ? ' <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="toggle-permissions" data-id="' + id + '">'
+        + (expanded ? '收起权限' : '查看权限') + '</button>'
+      : '';
+    return '平台权限：' + summary + toggle;
+  }
+
+  function cardPermissionPanelHtml(item) {
+    const perms = (item && item.platformPermissions) || [];
+    if (!perms.length) return '';
+    return renderPermissionList(perms);
+  }
+
+  function planStatusPatch(currentDomIds, nextItems, expandedPermissions) {
     const ids = (nextItems || []).map(item => (item.config && item.config.id) || '');
     if (!Array.isArray(currentDomIds) || currentDomIds.length !== ids.length) return null;
     for (let i = 0; i < ids.length; i += 1) {
       if (currentDomIds[i] !== ids[i]) return null;
     }
-    return (nextItems || []).map(item => ({
-      id: (item.config && item.config.id) || '',
-      badgeHtml: renderBadge(stateBadge(item.state)),
-      errorHtml: item.lastError ? escapeHtml(item.lastError) : '',
-    }));
+    const expandedMap = expandedPermissions || {};
+    return (nextItems || []).map(item => {
+      const id = (item.config && item.config.id) || '';
+      const expanded = Boolean(expandedMap[id]);
+      return {
+        id,
+        badgeHtml: renderBadge(stateBadge(item.state)),
+        errorHtml: item.lastError ? escapeHtml(item.lastError) : '',
+        permissionSummaryHtml: cardPermissionSummaryHtml(item, expanded),
+        permissionPanelHtml: expanded ? cardPermissionPanelHtml(item) : '',
+      };
+    });
   }
 
   function cleanSvg(svg) {
@@ -386,6 +470,15 @@
           + ' · 群聊：' + escapeHtml(cfg.groupPolicy || 'disabled')
           + (cfg.enabled === false ? ' · <strong>配置已停用</strong>' : '') + '</div>'
           + '<div class="ba-settings-error-text" data-error-cell="' + escapeHtml(cfg.id) + '"' + (item.lastError ? '' : ' hidden') + '>' + (item.lastError ? escapeHtml(item.lastError) : '') + '</div>'
+          + (cfg.platform === 'qq' || ((item.platformPermissions || []).length > 0)
+            ? '<div class="ba-settings-permission-summary" data-permission-cell="' + escapeHtml(cfg.id) + '">'
+              + cardPermissionSummaryHtml(item, Boolean(state.expandedPermissions && state.expandedPermissions[cfg.id]))
+              + '</div>'
+              + (state.expandedPermissions && state.expandedPermissions[cfg.id] && (item.platformPermissions || []).length > 0
+                ? '<div class="ba-settings-permissions-panel" data-permissions-panel="' + escapeHtml(cfg.id) + '">'
+                  + cardPermissionPanelHtml(item) + '</div>'
+                : '')
+            : '')
           + '</div>'
           + '<div class="ba-settings-card__actions">'
           + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="edit-channel" data-id="' + escapeHtml(cfg.id) + '">编辑</button>'
@@ -565,6 +658,17 @@
         credFields = '';
     }
 
+    let qqPermissionsSection = '';
+    if (f.platform === 'qq') {
+      const item = (state.items || []).find(i => i.config && i.config.id === f.id);
+      const perms = (item && item.platformPermissions) || [];
+      qqPermissionsSection = '<section class="ba-settings-card ba-settings-form-section" data-qq-permissions>'
+        + '<div class="ba-connect-card__head"><strong>QQ 平台权限</strong></div>'
+        + renderPermissionList(perms)
+        + '<p class="ba-settings-hint">权限由 QQ 开放平台网关与群设置决定；未开通时会自动降级，不影响群聊/单聊基础能力。在 q.qq.com 申请或调整群设置后，重启渠道即可重新探测。</p>'
+        + '</section>';
+    }
+
     return '<div class="ba-settings-toolbar">'
       + '<div><h3 class="ba-settings-heading">' + (state.formIsEdit ? '编辑渠道' : '添加' + escapeHtml(meta.label)) + '</h3>'
       + '<p class="ba-settings-muted">' + escapeHtml(meta.label) + (state.formIsEdit ? ' · 保存后自动热重启该渠道' : ' · 带 * 的常用项配置好即可，高级项可保持默认') + '</p></div>'
@@ -582,6 +686,7 @@
       + '<div class="ba-connect-card__head"><strong>接入凭证</strong></div>'
       + credFields
       + '</section>'
+      + qqPermissionsSection
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-card__head"><strong>权限与访问策略</strong></div>'
       + '<div class="ba-settings-form-grid">'
@@ -912,6 +1017,7 @@
       formIsEdit: false,
       formPreviews: null,
       qr: null,
+      expandedPermissions: {},
     };
 
     let starTick = 0;
@@ -1285,6 +1391,14 @@
         case 'refresh':
           await refreshAll(true);
           break;
+        case 'toggle-permissions': {
+          const id = ds.id || '';
+          if (!id) break;
+          if (!state.expandedPermissions) state.expandedPermissions = {};
+          state.expandedPermissions[id] = !state.expandedPermissions[id];
+          render();
+          break;
+        }
         case 'edit-channel': {
           const item = (state.items || []).find(i => i.config && i.config.id === ds.id);
           if (!item) return;
@@ -1600,7 +1714,7 @@
         const host = bodyHost();
         const nodes = host && host.querySelectorAll ? Array.from(host.querySelectorAll('[data-channel-card]')) : [];
         const currentIds = nodes.map(n => n.getAttribute('data-channel-card'));
-        const patches = planStatusPatch(currentIds, nextItems);
+        const patches = planStatusPatch(currentIds, nextItems, state.expandedPermissions);
         let applied = Boolean(patches);
         if (patches && host) {
           for (const p of patches) {
@@ -1613,6 +1727,15 @@
               errCell.innerHTML = p.errorHtml;
               errCell.hidden = !p.errorHtml;
             }
+            const permCell = host.querySelector('[data-permission-cell="' + safeId + '"]');
+            if (permCell) {
+              permCell.innerHTML = p.permissionSummaryHtml || '';
+            } else if (p.permissionSummaryHtml) {
+              applied = false;
+              break;
+            }
+            const panel = host.querySelector('[data-permissions-panel="' + safeId + '"]');
+            if (panel && p.permissionPanelHtml) panel.innerHTML = p.permissionPanelHtml;
           }
         } else {
           applied = false;
@@ -1810,6 +1933,12 @@
       starChar,
       stateBadge,
       planStatusPatch,
+      permissionStatusMeta,
+      renderPermissionBadge,
+      permissionSummaryText,
+      renderPermissionList,
+      cardPermissionSummaryHtml,
+      cardPermissionPanelHtml,
       cleanSvg,
       parseListText,
       uniqueChannelId,

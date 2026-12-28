@@ -3,7 +3,9 @@
 
 //! Platform adapter contract shared by all IM integrations.
 
+use blora_types::channels::ChannelPermissionInfo;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -155,12 +157,17 @@ impl ChannelState {
     }
 }
 
+pub type PlatformPermissionsCallback = Arc<
+    dyn Fn(Vec<ChannelPermissionInfo>, BTreeMap<String, Vec<ChannelPermissionInfo>>) + Send + Sync,
+>;
+
 pub struct AdapterRunContext {
     pub channel_id: String,
     pub daemon_base: String,
     pub inbound: mpsc::Sender<ChannelEvent>,
     pub stop: watch::Receiver<bool>,
     pub status: Arc<dyn Fn(ChannelState, Option<String>) + Send + Sync>,
+    pub permissions: PlatformPermissionsCallback,
 }
 
 impl Clone for AdapterRunContext {
@@ -171,6 +178,7 @@ impl Clone for AdapterRunContext {
             inbound: self.inbound.clone(),
             stop: self.stop.clone(),
             status: self.status.clone(),
+            permissions: self.permissions.clone(),
         }
     }
 }
@@ -178,6 +186,14 @@ impl Clone for AdapterRunContext {
 impl AdapterRunContext {
     pub fn set_status(&self, state: ChannelState, error: Option<String>) {
         (self.status)(state, error);
+    }
+
+    pub fn set_permissions(
+        &self,
+        platform: Vec<ChannelPermissionInfo>,
+        groups: BTreeMap<String, Vec<ChannelPermissionInfo>>,
+    ) {
+        (self.permissions)(platform, groups);
     }
 }
 

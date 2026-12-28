@@ -15,13 +15,16 @@
 
 use super::super::adapter::{
     AdapterError, AdapterRunContext, BoxFuture, ChannelAdapter, ChannelEvent, ChannelState,
-    ChatTarget, ChatType, InboundMessage, SendOptions, SendReceipt, chunk_text, truncate,
+    ChatTarget, ChatType, InboundMessage, PlatformPermissionsCallback, SendOptions, SendReceipt,
+    chunk_text, truncate,
 };
 use super::super::ws_util::{connect_ws, http_agent, send_text, set_read_timeout};
 use base64::Engine;
-use blora_types::channels::ChannelConfig;
+use blora_types::channels::{
+    ChannelConfig, ChannelPermissionInfo, ChannelPermissionStatus, ChannelStore, GroupStore,
+};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +48,20 @@ const INTENT_INTERACTION: u64 = 1 << 26;
 const DEFAULT_EXTRA_INTENTS: u64 = INTENT_GROUP_MEMBER | INTENT_INTERACTION;
 const SUPPORTED_EXTRA_INTENTS: u64 = INTENT_GROUP_MEMBER | INTENT_INTERACTION;
 const EXTRA_INTENTS_ENV: &str = "BLORA_QQ_EXTRA_INTENTS";
+
+const PERM_GROUP_BASE: &str = "qq.group_base";
+const PERM_GROUP_MEMBER: &str = "qq.group_member_events";
+const PERM_INTERACTION: &str = "qq.interaction_events";
+const PERM_GROUP_FULL_MESSAGES: &str = "qq.group_full_messages";
+const PERM_PROACTIVE: &str = "qq.proactive_messages";
+const PERM_RICH_MEDIA: &str = "qq.rich_media";
+const PERM_MARKDOWN: &str = "qq.markdown";
+const PERM_BUTTONS: &str = "qq.message_buttons";
+const PERM_GROUP_INFO: &str = "qq.group_info";
+const PERM_GROUP_MEMBERS_API: &str = "qq.group_members_api";
+const PERM_JOIN_REQUEST_APPROVAL: &str = "qq.join_request_approval";
+const PERM_GROUP_ADMIN: &str = "qq.group_admin_permissions";
+const PERM_PANELS: &str = "qq.command_panels";
 
 /// 解析 `BLORA_QQ_EXTRA_INTENTS`：支持 `none`/`off`/`0` 关闭扩展订阅，
 /// 或逗号/空格分隔的 `group_member`、`interaction` 及 bit 序号（24/26）。
@@ -1160,9 +1177,14 @@ fn sync_command_panels(api: &QqApi, shared: &QqShared) {
         return;
     }
     let mut all_ok = true;
+    let mut any_ok = false;
+    let mut last_err: Option<AdapterError> = None;
     for scope in ["c2c", "group"] {
         match sync_command_panel(api, scope) {
-            Ok(()) => tracing::info!(scope, "QQ 斜杠命令面板已同步"),
+            Ok(()) => {
+                any_ok = true;
+                tracing::info!(scope, "QQ 斜杠命令面板已同步");
+            }
             Err(err) => {
                 all_ok = false;
                 tracing::warn!(
@@ -1170,8 +1192,14 @@ fn sync_command_panels(api: &QqApi, shared: &QqShared) {
                     error = %err.message,
                     "QQ 斜杠命令面板同步失败（不影响消息收发，将在重连时重试）"
                 );
+                last_err = Some(err);
             }
         }
+    }
+    if any_ok {
+        shared.record_api_ok(PERM_PANELS);
+    } else if let Some(err) = last_err {
+        shared.record_api_error(Some(PERM_PANELS), &err);
     }
     if all_ok {
         shared.commands_synced.store(true, Ordering::Relaxed);
@@ -1214,6 +1242,7 @@ fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Optio
     let path = format!("/v2/groups/{}/info", url_segment(group_openid));
     let resolved = match api.authorized_call("GET", &path, None) {
         Ok(v) => {
+            shared.record_api_ok(PERM_GROUP_INFO);
             let info = parse_group_info(&v);
             if info.is_none() {
                 tracing::debug!(
@@ -1225,6 +1254,7 @@ fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Optio
             info
         }
         Err(err) => {
+            shared.record_api_error(Some(PERM_GROUP_INFO), &err);
             tracing::debug!(group_openid, error = %err, "QQ 群信息查询失败（继续处理消息）");
             None
         }
@@ -1235,6 +1265,96 @@ fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Optio
     }
     cache.insert(group_openid.to_owned(), (resolved.clone(), Instant::now()));
     resolved
+}
+
+fn parse_group_bot_state(v: &Value) -> QqGroupPermissionState {
+    let recv_msg_setting = nonempty_str(v, "recv_msg_setting").map(str::to_owned);
+    let allow_proactive_msg = v.get("allow_proactive_msg").and_then(Value::as_bool);
+    let member_role = nonempty_str(v, "member_role").map(str::to_owned);
+    let admin_permissions = v
+        .get("admin_permissions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let permission = nonempty_str(item, "permission")?;
+                    let enabled = item
+                        .get("group_authorized")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some((permission.to_owned(), enabled))
+                })
+                .collect::<Vec<_>>()
+        });
+    let admin_permissions_known = admin_permissions.is_some();
+    QqGroupPermissionState {
+        recv_msg_setting,
+        allow_proactive_msg,
+        member_role,
+        admin_permissions: admin_permissions.unwrap_or_default(),
+        admin_permissions_known,
+        join_request_seen: false,
+        fetched_at: Some(Instant::now()),
+    }
+}
+
+fn parse_admin_permissions_snapshot(v: &Value) -> Option<Vec<(String, bool)>> {
+    let items = v.get("admin_permissions")?.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| {
+                let permission = nonempty_str(item, "permission")?;
+                let enabled = item
+                    .get("group_authorized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some((permission.to_owned(), enabled))
+            })
+            .collect(),
+    )
+}
+
+fn fetch_group_bot_state(api: &QqApi, shared: &QqShared, group_openid: &str) {
+    if group_openid.trim().is_empty() {
+        return;
+    }
+    let path = format!("/v2/groups/{}/bot_state", url_segment(group_openid));
+    match api.authorized_call("GET", &path, None) {
+        Ok(v) => {
+            let parsed = parse_group_bot_state(&v);
+            shared.update_permissions(|tracker| {
+                let state = tracker.group_mut(group_openid);
+                let join_request_seen = state.join_request_seen;
+                let fetched_at = Some(Instant::now());
+                *state = parsed;
+                state.join_request_seen = join_request_seen;
+                state.fetched_at = fetched_at;
+                tracker.record_api_ok(PERM_GROUP_INFO);
+            });
+            tracing::debug!(group_openid, "QQ 群内状态已同步");
+        }
+        Err(err) => {
+            shared.record_api_error(Some(PERM_GROUP_INFO), &err);
+            shared.update_permissions(|tracker| {
+                tracker.touch_group(group_openid);
+            });
+            tracing::debug!(
+                group_openid,
+                error = %err,
+                "QQ 群内状态查询失败（继续处理消息）"
+            );
+        }
+    }
+}
+
+fn refresh_group_bot_states(api: &QqApi, shared: &QqShared, known_groups: &[String]) {
+    for group_openid in known_groups.iter().take(20) {
+        if shared.needs_group_refresh(group_openid) {
+            fetch_group_bot_state(api, shared, group_openid);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,6 +1450,647 @@ impl IntentNegotiation {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct QqGroupPermissionState {
+    recv_msg_setting: Option<String>,
+    allow_proactive_msg: Option<bool>,
+    member_role: Option<String>,
+    admin_permissions: Vec<(String, bool)>,
+    admin_permissions_known: bool,
+    join_request_seen: bool,
+    fetched_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct QqPlatformPermission {
+    status: ChannelPermissionStatus,
+    detail: Option<String>,
+}
+
+fn adapter_error_code(err: &AdapterError) -> Option<i64> {
+    let marker = "err_code=";
+    let start = err.message.find(marker)? + marker.len();
+    let rest = &err.message[start..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+fn permission_info(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    status: ChannelPermissionStatus,
+    detail: Option<String>,
+    code: Option<&str>,
+) -> ChannelPermissionInfo {
+    ChannelPermissionInfo {
+        id: id.into(),
+        label: label.into(),
+        status,
+        detail,
+        code: code.map(str::to_owned),
+    }
+}
+
+fn role_label(role: Option<&str>) -> &'static str {
+    match role {
+        Some("owner") => "群主",
+        Some("admin") => "管理员",
+        Some("member") => "普通成员",
+        _ => "未知",
+    }
+}
+
+const ADMIN_PERMISSION_KEYS: &[(&str, &str)] = &[
+    ("remove_member", "移除群成员"),
+    ("recall_others_message", "撤回他人消息"),
+    ("at_all_members", "@全体成员"),
+];
+
+struct QqPermissionTracker {
+    base_status: ChannelPermissionStatus,
+    base_detail: Option<String>,
+    platform: HashMap<&'static str, QqPlatformPermission>,
+    groups: HashMap<String, QqGroupPermissionState>,
+}
+
+impl Default for QqPermissionTracker {
+    fn default() -> Self {
+        let mut platform = HashMap::new();
+        let mut add = |id: &'static str, status: ChannelPermissionStatus, detail: &str| {
+            platform.insert(
+                id,
+                QqPlatformPermission {
+                    status,
+                    detail: Some(detail.to_owned()),
+                },
+            );
+        };
+        add(
+            PERM_GROUP_FULL_MESSAGES,
+            ChannelPermissionStatus::Unknown,
+            "需群主在群设置中开启「获取全部群聊消息」；连接后会同步群状态",
+        );
+        add(
+            PERM_PROACTIVE,
+            ChannelPermissionStatus::Unknown,
+            "按群/用户开关决定；群主或用户可在资料卡开启主动消息",
+        );
+        add(
+            PERM_RICH_MEDIA,
+            ChannelPermissionStatus::Available,
+            "平台默认支持；发送失败时会自动更新",
+        );
+        add(
+            PERM_MARKDOWN,
+            ChannelPermissionStatus::Available,
+            "平台默认开放；发送失败时会自动更新",
+        );
+        add(
+            PERM_BUTTONS,
+            ChannelPermissionStatus::Available,
+            "平台默认开放；发送失败时会自动更新",
+        );
+        add(
+            PERM_GROUP_INFO,
+            ChannelPermissionStatus::Unknown,
+            "收到群消息后自动检测",
+        );
+        add(
+            PERM_GROUP_MEMBERS_API,
+            ChannelPermissionStatus::Unknown,
+            "平台内邀能力，尚未检测；调用返回 11253 表示无接口权限",
+        );
+        add(
+            PERM_JOIN_REQUEST_APPROVAL,
+            ChannelPermissionStatus::Unknown,
+            "需要机器人为群管理员；同步群状态后更新",
+        );
+        add(
+            PERM_GROUP_ADMIN,
+            ChannelPermissionStatus::Unknown,
+            "按群同步管理员权限（移除成员/撤回他人消息/@全体成员）",
+        );
+        add(
+            PERM_PANELS,
+            ChannelPermissionStatus::Unknown,
+            "连接后同步斜杠命令面板时更新",
+        );
+        Self {
+            base_status: ChannelPermissionStatus::Unknown,
+            base_detail: Some("等待连接 QQ 网关".to_owned()),
+            platform,
+            groups: HashMap::new(),
+        }
+    }
+}
+
+impl QqPermissionTracker {
+    fn set_capability(
+        &mut self,
+        id: &'static str,
+        status: ChannelPermissionStatus,
+        detail: Option<String>,
+    ) -> bool {
+        let Some(entry) = self.platform.get_mut(id) else {
+            return false;
+        };
+        if entry.status == status && entry.detail == detail {
+            return false;
+        }
+        entry.status = status;
+        entry.detail = detail;
+        true
+    }
+
+    fn record_api_ok(&mut self, capability: &'static str) -> bool {
+        match capability {
+            PERM_PANELS => self.set_capability(
+                PERM_PANELS,
+                ChannelPermissionStatus::Available,
+                Some("斜杠命令面板同步成功".to_owned()),
+            ),
+            PERM_GROUP_INFO => self.set_capability(
+                PERM_GROUP_INFO,
+                ChannelPermissionStatus::Available,
+                Some("群资料/群内状态查询可用".to_owned()),
+            ),
+            PERM_GROUP_MEMBERS_API => self.set_capability(
+                PERM_GROUP_MEMBERS_API,
+                ChannelPermissionStatus::Available,
+                Some("群成员接口可用".to_owned()),
+            ),
+            PERM_RICH_MEDIA => self.set_capability(
+                PERM_RICH_MEDIA,
+                ChannelPermissionStatus::Available,
+                Some("富媒体上传/发送成功".to_owned()),
+            ),
+            PERM_MARKDOWN => self.set_capability(
+                PERM_MARKDOWN,
+                ChannelPermissionStatus::Available,
+                Some("Markdown 消息发送成功".to_owned()),
+            ),
+            PERM_BUTTONS => self.set_capability(
+                PERM_BUTTONS,
+                ChannelPermissionStatus::Available,
+                Some("消息按钮发送成功".to_owned()),
+            ),
+            _ => false,
+        }
+    }
+
+    fn record_api_error(&mut self, capability: Option<&'static str>, err: &AdapterError) -> bool {
+        let Some(code) = adapter_error_code(err) else {
+            return false;
+        };
+        let (target, detail) = match code {
+            11253 => {
+                let Some(cap) = capability else {
+                    return false;
+                };
+                (
+                    cap,
+                    "应用无接口访问权限（err_code=11253），请在 QQ 开放平台申请对应接口权限"
+                        .to_owned(),
+                )
+            }
+            304037 => (
+                PERM_BUTTONS,
+                "没有发消息按钮组件权限（err_code=304037）".to_owned(),
+            ),
+            40034127 => (
+                PERM_MARKDOWN,
+                "无 Markdown 模板权限（err_code=40034127）".to_owned(),
+            ),
+            40034105 => (
+                PERM_PROACTIVE,
+                "群聊主动消息开关未开启（err_code=40034105），需群主或管理员在群资料卡开启「机器人主动在群聊内发言」"
+                    .to_owned(),
+            ),
+            40054013 | 40034102 => (
+                PERM_PROACTIVE,
+                format!("用户已关闭主动消息推送（err_code={code}）"),
+            ),
+            40054009 | 40034143 | 40034144 => (
+                PERM_GROUP_ADMIN,
+                format!("无 @全体成员 权限（err_code={code}）"),
+            ),
+            40064007 | 40064008 => (
+                PERM_GROUP_ADMIN,
+                format!("未获授权撤回他人消息（err_code={code}）"),
+            ),
+            40093005 => (
+                PERM_RICH_MEDIA,
+                "仅群主和管理员可上传文件（err_code=40093005）".to_owned(),
+            ),
+            40103006 => (
+                PERM_GROUP_ADMIN,
+                "群管理操作无权限（err_code=40103006）".to_owned(),
+            ),
+            _ => return false,
+        };
+        self.set_capability(target, ChannelPermissionStatus::Unavailable, Some(detail))
+    }
+
+    fn aggregate_recv_scope(&self) -> Option<(ChannelPermissionStatus, Option<String>)> {
+        let known: Vec<&str> = self
+            .groups
+            .values()
+            .filter_map(|g| g.recv_msg_setting.as_deref())
+            .collect();
+        if known.is_empty() {
+            return None;
+        }
+        let all = known.iter().filter(|s| **s == "all").count();
+        if all > 0 {
+            Some((
+                ChannelPermissionStatus::Available,
+                Some(format!(
+                    "{all}/{} 个已同步群允许接收全部群聊消息",
+                    known.len()
+                )),
+            ))
+        } else {
+            Some((
+                ChannelPermissionStatus::Unavailable,
+                Some(
+                    "已同步群仅接收 @ 机器人消息；需群主在群设置中开启「获取全部群聊消息」"
+                        .to_owned(),
+                ),
+            ))
+        }
+    }
+
+    fn aggregate_proactive(&self) -> Option<(ChannelPermissionStatus, Option<String>)> {
+        let known: Vec<bool> = self
+            .groups
+            .values()
+            .filter_map(|g| g.allow_proactive_msg)
+            .collect();
+        if known.is_empty() {
+            return None;
+        }
+        let enabled = known.iter().filter(|v| **v).count();
+        if enabled > 0 {
+            Some((
+                ChannelPermissionStatus::Available,
+                Some(format!(
+                    "{enabled}/{} 个已同步群允许机器人主动发言",
+                    known.len()
+                )),
+            ))
+        } else {
+            Some((
+                ChannelPermissionStatus::Unavailable,
+                Some("已同步群均未开启机器人主动发言；需群主或管理员在群资料卡开启".to_owned()),
+            ))
+        }
+    }
+
+    fn aggregate_join_request(&self) -> Option<(ChannelPermissionStatus, Option<String>)> {
+        if self.groups.values().any(|g| g.join_request_seen) {
+            return Some((
+                ChannelPermissionStatus::Available,
+                Some("已收到入群申请事件（机器人具备群管理员身份）".to_owned()),
+            ));
+        }
+        let known: Vec<&str> = self
+            .groups
+            .values()
+            .filter_map(|g| g.member_role.as_deref())
+            .collect();
+        if known.is_empty() {
+            return None;
+        }
+        let admins = known
+            .iter()
+            .filter(|r| matches!(**r, "admin" | "owner"))
+            .count();
+        if admins > 0 {
+            Some((
+                ChannelPermissionStatus::Available,
+                Some(format!(
+                    "{admins}/{} 个已同步群机器人为管理员或群主",
+                    known.len()
+                )),
+            ))
+        } else {
+            Some((
+                ChannelPermissionStatus::Unavailable,
+                Some("机器人不是群管理员，无法收到入群申请事件".to_owned()),
+            ))
+        }
+    }
+
+    fn aggregate_admin_permissions(&self) -> Option<(ChannelPermissionStatus, Option<String>)> {
+        let known: Vec<&QqGroupPermissionState> = self
+            .groups
+            .values()
+            .filter(|g| g.admin_permissions_known)
+            .collect();
+        if known.is_empty() {
+            return None;
+        }
+        let mut authorized = 0usize;
+        let mut total = 0usize;
+        for group in &known {
+            for (key, _) in ADMIN_PERMISSION_KEYS {
+                total += 1;
+                if group
+                    .admin_permissions
+                    .iter()
+                    .any(|(permission, enabled)| permission == key && *enabled)
+                {
+                    authorized += 1;
+                }
+            }
+        }
+        if authorized > 0 {
+            Some((
+                ChannelPermissionStatus::Available,
+                Some(format!("已授权 {authorized}/{total} 项（按已同步群统计）")),
+            ))
+        } else {
+            Some((
+                ChannelPermissionStatus::Unavailable,
+                Some("已同步群均未授权群管理权限（移除成员/撤回他人消息/@全体成员）".to_owned()),
+            ))
+        }
+    }
+
+    fn effective_platform(&self, id: &'static str) -> (ChannelPermissionStatus, Option<String>) {
+        let aggregate = match id {
+            PERM_GROUP_FULL_MESSAGES => self.aggregate_recv_scope(),
+            PERM_PROACTIVE => self.aggregate_proactive(),
+            PERM_JOIN_REQUEST_APPROVAL => self.aggregate_join_request(),
+            PERM_GROUP_ADMIN => self.aggregate_admin_permissions(),
+            _ => None,
+        };
+        if let Some(result) = aggregate {
+            return result;
+        }
+        self.platform
+            .get(id)
+            .map(|entry| (entry.status, entry.detail.clone()))
+            .unwrap_or((ChannelPermissionStatus::Unknown, None))
+    }
+
+    fn intent_permission(
+        &self,
+        neg: &IntentNegotiation,
+        bit: u64,
+        id: &'static str,
+        label: &'static str,
+        code: &str,
+    ) -> ChannelPermissionInfo {
+        let (status, detail) = if neg.desired & bit == 0 {
+            (
+                ChannelPermissionStatus::Disabled,
+                Some("已通过 BLORA_QQ_EXTRA_INTENTS 关闭".to_owned()),
+            )
+        } else if neg.denied & bit != 0 {
+            (
+                ChannelPermissionStatus::Unavailable,
+                Some(
+                    "网关返回 4014：平台未开通该事件权限；请在 QQ 开放平台(q.qq.com)申请后重启渠道"
+                        .to_owned(),
+                ),
+            )
+        } else if self.base_status == ChannelPermissionStatus::Unavailable {
+            (
+                ChannelPermissionStatus::Unknown,
+                Some("基础事件权限不可用，暂无法探测扩展权限".to_owned()),
+            )
+        } else if neg.probing {
+            (
+                ChannelPermissionStatus::Unknown,
+                Some("正在探测网关订阅权限".to_owned()),
+            )
+        } else if neg.active & bit != 0 && self.base_status == ChannelPermissionStatus::Available {
+            (
+                ChannelPermissionStatus::Available,
+                Some("网关已接受订阅".to_owned()),
+            )
+        } else {
+            (
+                ChannelPermissionStatus::Unknown,
+                Some("等待连接 QQ 网关".to_owned()),
+            )
+        };
+        permission_info(id, label, status, detail, Some(code))
+    }
+
+    fn snapshot(&self, neg: &IntentNegotiation) -> Vec<ChannelPermissionInfo> {
+        let mut out = Vec::with_capacity(13);
+        out.push(permission_info(
+            PERM_GROUP_BASE,
+            "群聊/C2C 基础事件",
+            self.base_status,
+            self.base_detail.clone(),
+            Some("1<<25"),
+        ));
+        out.push(self.intent_permission(
+            neg,
+            INTENT_GROUP_MEMBER,
+            PERM_GROUP_MEMBER,
+            "群成员变动/入群申请事件",
+            "1<<24",
+        ));
+        out.push(self.intent_permission(
+            neg,
+            INTENT_INTERACTION,
+            PERM_INTERACTION,
+            "消息按钮/快捷菜单互动事件",
+            "1<<26",
+        ));
+        for (id, label, code) in [
+            (
+                PERM_GROUP_FULL_MESSAGES,
+                "群聊全量消息",
+                "GROUP_MESSAGE_CREATE",
+            ),
+            (PERM_PROACTIVE, "主动消息", "proactive_msg"),
+            (
+                PERM_RICH_MEDIA,
+                "富媒体消息（图片/视频/语音/文件）",
+                "msg_type=7",
+            ),
+            (PERM_MARKDOWN, "Markdown 消息", "msg_type=2"),
+            (PERM_BUTTONS, "消息按钮/键盘", "keyboard"),
+            (
+                PERM_GROUP_INFO,
+                "群资料/群内状态查询",
+                "GET /v2/groups/{id}/info",
+            ),
+            (
+                PERM_GROUP_MEMBERS_API,
+                "群成员列表/详情",
+                "GET /v2/groups/{id}/members",
+            ),
+            (
+                PERM_JOIN_REQUEST_APPROVAL,
+                "入群申请审批",
+                "GROUP_JOIN_REQUEST",
+            ),
+            (
+                PERM_GROUP_ADMIN,
+                "群管理权限（移除成员/撤回他人消息/@全体成员）",
+                "admin_permissions",
+            ),
+            (PERM_PANELS, "斜杠命令面板", "GET/POST/PUT /v2/panels"),
+        ] {
+            let (status, detail) = self.effective_platform(id);
+            out.push(permission_info(id, label, status, detail, Some(code)));
+        }
+        out
+    }
+
+    fn group_snapshot(&self) -> BTreeMap<String, Vec<ChannelPermissionInfo>> {
+        let mut out = BTreeMap::new();
+        for (group_id, group) in &self.groups {
+            let mut items = Vec::new();
+            let (status, detail) = match group.recv_msg_setting.as_deref() {
+                Some("all") => (
+                    ChannelPermissionStatus::Available,
+                    Some("群主已允许机器人接收全部群聊消息".to_owned()),
+                ),
+                Some("only_mention") => (
+                    ChannelPermissionStatus::Unavailable,
+                    Some("仅接收 @ 机器人消息".to_owned()),
+                ),
+                Some("mention_and_context") => (
+                    ChannelPermissionStatus::Unavailable,
+                    Some("仅接收 @ 机器人及上下文消息".to_owned()),
+                ),
+                Some(other) => (
+                    ChannelPermissionStatus::Unknown,
+                    Some(format!("群消息范围：{other}")),
+                ),
+                None => (
+                    ChannelPermissionStatus::Unknown,
+                    Some("尚未同步群状态".to_owned()),
+                ),
+            };
+            items.push(permission_info(
+                "qq.group.recv_scope",
+                "群聊全量消息",
+                status,
+                detail,
+                Some("GROUP_MESSAGE_CREATE"),
+            ));
+
+            let (status, detail) = match group.allow_proactive_msg {
+                Some(true) => (
+                    ChannelPermissionStatus::Available,
+                    Some("群主已允许机器人主动在群内发言".to_owned()),
+                ),
+                Some(false) => (
+                    ChannelPermissionStatus::Unavailable,
+                    Some("群主未开启机器人主动发言，可在群资料卡中开启".to_owned()),
+                ),
+                None => (
+                    ChannelPermissionStatus::Unknown,
+                    Some("尚未同步群状态".to_owned()),
+                ),
+            };
+            items.push(permission_info(
+                "qq.group.proactive",
+                "群内主动消息",
+                status,
+                detail,
+                Some("allow_proactive_msg"),
+            ));
+
+            let is_admin = matches!(group.member_role.as_deref(), Some("admin" | "owner"));
+            let (status, detail) = if group.join_request_seen || is_admin {
+                (
+                    ChannelPermissionStatus::Available,
+                    Some(format!("机器人角色：{}", role_label(group.member_role.as_deref()))),
+                )
+            } else if group.member_role.is_some() {
+                (
+                    ChannelPermissionStatus::Unavailable,
+                    Some(format!(
+                        "机器人角色：{}；需要群管理员身份才能收到入群申请",
+                        role_label(group.member_role.as_deref())
+                    )),
+                )
+            } else {
+                (
+                    ChannelPermissionStatus::Unknown,
+                    Some("尚未同步群内角色".to_owned()),
+                )
+            };
+            items.push(permission_info(
+                "qq.group.join_request_approval",
+                "入群申请审批",
+                status,
+                detail,
+                Some("GROUP_JOIN_REQUEST"),
+            ));
+
+            for (key, label) in ADMIN_PERMISSION_KEYS {
+                let (status, detail) = if !group.admin_permissions_known {
+                    (
+                        ChannelPermissionStatus::Unknown,
+                        Some("尚未同步管理员权限".to_owned()),
+                    )
+                } else if let Some((_, enabled)) = group
+                    .admin_permissions
+                    .iter()
+                    .find(|(permission, _)| permission == key)
+                {
+                    if *enabled {
+                        (
+                            ChannelPermissionStatus::Available,
+                            Some("群主已授权".to_owned()),
+                        )
+                    } else {
+                        (
+                            ChannelPermissionStatus::Unavailable,
+                            Some("群主未授权该项管理员权限".to_owned()),
+                        )
+                    }
+                } else {
+                    (
+                        ChannelPermissionStatus::Unavailable,
+                        Some("机器人当前不是群管理员".to_owned()),
+                    )
+                };
+                items.push(permission_info(
+                    format!("qq.group.admin.{key}"),
+                    *label,
+                    status,
+                    detail,
+                    Some(*key),
+                ));
+            }
+            out.insert(group_id.clone(), items);
+        }
+        out
+    }
+
+    fn needs_group_refresh(&self, group_id: &str) -> bool {
+        self.groups
+            .get(group_id)
+            .and_then(|g| g.fetched_at)
+            .map_or(true, |at| at.elapsed() > Duration::from_secs(5 * 60))
+    }
+
+    fn touch_group(&mut self, group_id: &str) {
+        self.groups
+            .entry(group_id.to_owned())
+            .or_default()
+            .fetched_at = Some(Instant::now());
+    }
+
+    fn group_mut(&mut self, group_id: &str) -> &mut QqGroupPermissionState {
+        self.groups.entry(group_id.to_owned()).or_default()
+    }
+}
+
 #[derive(Default)]
 struct QqShared {
     out: Mutex<OutboundState>,
@@ -1342,6 +2103,10 @@ struct QqShared {
     group_info: Mutex<HashMap<String, (Option<QqGroupInfo>, Instant)>>,
     /// Extra intent negotiation state across reconnects.
     intents: Mutex<IntentNegotiation>,
+    /// Structured QQ platform permission state.
+    permissions: Mutex<QqPermissionTracker>,
+    /// Publisher wired by `QqAdapter::run` to push permission snapshots to ChannelManager.
+    permissions_cb: Mutex<Option<PlatformPermissionsCallback>>,
     /// Whether the bot command panels were already registered in this process.
     commands_synced: AtomicBool,
 }
@@ -1409,6 +2174,101 @@ impl QqShared {
         slot.next_seq += 1;
         Some(seq)
     }
+
+    fn known_group_ids(&self) -> Vec<String> {
+        self.out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kinds
+            .iter()
+            .filter(|(_, kind)| **kind == QqChatKind::Group)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn set_permissions_publisher(&self, cb: PlatformPermissionsCallback) {
+        *self
+            .permissions_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        self.publish_permissions();
+    }
+
+    fn publish_permissions(&self) {
+        let cb = self
+            .permissions_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(cb) = cb else {
+            return;
+        };
+        let neg = self
+            .intents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (platform, groups) = {
+            let tracker = self
+                .permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (tracker.snapshot(&neg), tracker.group_snapshot())
+        };
+        cb(platform, groups);
+    }
+
+    fn update_permissions(&self, f: impl FnOnce(&mut QqPermissionTracker)) {
+        {
+            let mut tracker = self
+                .permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&mut tracker);
+        }
+        self.publish_permissions();
+    }
+
+    fn update_group_permissions(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&mut QqGroupPermissionState),
+    ) {
+        if group_id.trim().is_empty() {
+            return;
+        }
+        self.update_permissions(|tracker| {
+            let state = tracker.group_mut(group_id);
+            f(state);
+        });
+    }
+
+    fn needs_group_refresh(&self, group_id: &str) -> bool {
+        self.permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .needs_group_refresh(group_id)
+    }
+
+    fn set_base_permission(&self, status: ChannelPermissionStatus, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.update_permissions(|tracker| {
+            tracker.base_status = status;
+            tracker.base_detail = Some(detail);
+        });
+    }
+
+    fn record_api_ok(&self, capability: &'static str) {
+        self.update_permissions(|tracker| {
+            tracker.record_api_ok(capability);
+        });
+    }
+
+    fn record_api_error(&self, capability: Option<&'static str>, err: &AdapterError) {
+        self.update_permissions(|tracker| {
+            tracker.record_api_error(capability, err);
+        });
+    }
 }
 
 pub(crate) struct QqAdapter {
@@ -1416,10 +2276,20 @@ pub(crate) struct QqAdapter {
     api: QqApi,
     ws_url_override: Option<String>,
     shared: Arc<QqShared>,
+    store: Option<Arc<ChannelStore>>,
 }
 
 impl QqAdapter {
+    #[allow(dead_code)]
     pub fn new(cfg: &ChannelConfig) -> Self {
+        Self::new_with_store_opt(cfg, None)
+    }
+
+    pub fn new_with_store(cfg: &ChannelConfig, store: Arc<ChannelStore>) -> Self {
+        Self::new_with_store_opt(cfg, Some(store))
+    }
+
+    fn new_with_store_opt(cfg: &ChannelConfig, store: Option<Arc<ChannelStore>>) -> Self {
         let app_id = cfg.app_id.clone().unwrap_or_default().trim().to_owned();
         let app_secret = cfg.app_secret.clone().unwrap_or_default().trim().to_owned();
         let is_custom_base = cfg
@@ -1452,7 +2322,19 @@ impl QqAdapter {
             api,
             ws_url_override: cfg.websocket_url.clone().filter(|s| !s.trim().is_empty()),
             shared: Arc::new(shared),
+            store,
         }
+    }
+
+    fn known_group_ids(&self) -> Vec<String> {
+        let mut ids = self.shared.known_group_ids();
+        if let Some(store) = &self.store {
+            let group_store = GroupStore::load(store.root());
+            ids.extend(group_store.approved_group_ids(&self.cfg.id));
+        }
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     fn chat_kind_and_url(&self, target: &ChatTarget) -> (QqChatKind, String) {
@@ -1613,17 +2495,23 @@ fn handle_interaction_event(api: &QqApi, shared: &QqShared, ctx: &AdapterRunCont
     if parsed.needs_ack {
         let path = format!("/interactions/{}", url_segment(&parsed.id));
         match api.authorized_call("PUT", &path, Some(&json!({"code": 0}))) {
-            Ok(_) => tracing::info!(
-                channel_id = %ctx.channel_id,
-                interaction_id = %parsed.id,
-                "QQ 已回应互动事件（code=0）"
-            ),
-            Err(err) => tracing::warn!(
-                channel_id = %ctx.channel_id,
-                interaction_id = %parsed.id,
-                error = %err,
-                "QQ 回应互动事件失败（仍继续处理，用户侧可能显示超时）"
-            ),
+            Ok(_) => {
+                shared.record_api_ok(PERM_INTERACTION);
+                tracing::info!(
+                    channel_id = %ctx.channel_id,
+                    interaction_id = %parsed.id,
+                    "QQ 已回应互动事件（code=0）"
+                );
+            }
+            Err(err) => {
+                shared.record_api_error(Some(PERM_INTERACTION), &err);
+                tracing::warn!(
+                    channel_id = %ctx.channel_id,
+                    interaction_id = %parsed.id,
+                    error = %err,
+                    "QQ 回应互动事件失败（仍继续处理，用户侧可能显示超时）"
+                );
+            }
         }
     }
 
@@ -1654,6 +2542,7 @@ fn run_ws_session_blocking(
     api: &QqApi,
     ws_url_override: Option<&str>,
     shared: &QqShared,
+    known_groups: &[String],
     mut ctx: AdapterRunContext,
 ) -> Result<(), AdapterError> {
     let ws_url = match ws_url_override {
@@ -1789,6 +2678,10 @@ fn run_ws_session_blocking(
                                     neg.on_ready();
                                     neg.warning()
                                 };
+                                shared.set_base_permission(
+                                    ChannelPermissionStatus::Available,
+                                    "已连接 QQ 网关（基础 intent 1<<25 已接受）",
+                                );
                                 last_ack = Instant::now();
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
@@ -1804,6 +2697,7 @@ fn run_ws_session_blocking(
                                     );
                                 }
                                 ctx.set_status(ChannelState::Online, warning);
+                                refresh_group_bot_states(api, shared, known_groups);
                             }
                             "RESUMED" => {
                                 let warning = shared
@@ -1811,12 +2705,17 @@ fn run_ws_session_blocking(
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .warning();
+                                shared.set_base_permission(
+                                    ChannelPermissionStatus::Available,
+                                    "会话已恢复（基础 intent 1<<25）",
+                                );
                                 last_ack = Instant::now();
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     "QQ 网关 RESUMED（会话恢复成功）"
                                 );
                                 ctx.set_status(ChannelState::Online, warning);
+                                refresh_group_bot_states(api, shared, known_groups);
                             }
                             "GROUP_AT_MESSAGE_CREATE"
                             | "GROUP_MESSAGE_CREATE"
@@ -1834,6 +2733,19 @@ fn run_ws_session_blocking(
                                     {
                                         parsed.message.chat_name = info.name;
                                         parsed.message.chat_member_count = info.member_count;
+                                    }
+                                    if parsed.kind == QqChatKind::Group
+                                        && !parsed.message.chat_id.is_empty()
+                                    {
+                                        let group_id = parsed.message.chat_id.clone();
+                                        if t == "GROUP_MESSAGE_CREATE" {
+                                            shared.update_group_permissions(&group_id, |group| {
+                                                group.recv_msg_setting = Some("all".to_owned());
+                                            });
+                                        }
+                                        if shared.needs_group_refresh(&group_id) {
+                                            fetch_group_bot_state(api, shared, &group_id);
+                                        }
                                     }
                                     tracing::info!(
                                         channel_id = %ctx.channel_id,
@@ -1880,51 +2792,128 @@ fn run_ws_session_blocking(
                                 );
                                 if !group_openid.is_empty() {
                                     shared.invalidate_group_info(group_openid);
+                                    if t == "GROUP_DEL_ROBOT" {
+                                        shared.update_permissions(|tracker| {
+                                            tracker.groups.remove(group_openid);
+                                        });
+                                    }
                                 }
                             }
                             "GROUP_BOT_RECV_SCOPE_CHANGE" => {
+                                let group_openid =
+                                    nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
+                                let recv_msg_setting = nonempty_str(&d, "recv_msg_setting")
+                                    .map(str::to_owned);
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid = %group_openid,
                                     op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
-                                    recv_msg_setting = nonempty_str(&d, "recv_msg_setting").unwrap_or(""),
+                                    recv_msg_setting = recv_msg_setting.as_deref().unwrap_or(""),
                                     previous_recv_msg_setting = nonempty_str(&d, "previous_recv_msg_setting").unwrap_or(""),
                                     "QQ 群接收消息范围变更事件"
                                 );
+                                if !group_openid.is_empty() {
+                                    shared.update_group_permissions(&group_openid, |group| {
+                                        group.recv_msg_setting = recv_msg_setting;
+                                    });
+                                }
                             }
                             "GROUP_BOT_PROACTIVE_MSG_CHANGE" => {
+                                let group_openid =
+                                    nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
+                                let allow = d
+                                    .get("allow_proactive_msg")
+                                    .and_then(serde_json::Value::as_bool);
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid = %group_openid,
                                     op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
-                                    allow_proactive_msg = d.get("allow_proactive_msg").and_then(serde_json::Value::as_bool),
+                                    allow_proactive_msg = allow,
                                     previous_allow_proactive_msg = d.get("previous_allow_proactive_msg").and_then(serde_json::Value::as_bool),
                                     "QQ 群主动消息开关变更事件"
                                 );
+                                if !group_openid.is_empty() {
+                                    shared.update_group_permissions(&group_openid, |group| {
+                                        group.allow_proactive_msg = allow;
+                                    });
+                                }
                             }
                             "GROUP_BOT_PERMISSION_CHANGE" => {
+                                let group_openid =
+                                    nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
+                                let changes = d
+                                    .get("changes")
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(|item| {
+                                                let permission = nonempty_str(item, "permission")?;
+                                                let enabled = item
+                                                    .get("enabled")
+                                                    .and_then(serde_json::Value::as_bool)
+                                                    .unwrap_or(false);
+                                                Some((permission.to_owned(), enabled))
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid = %group_openid,
                                     op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
                                     changes = %d.get("changes").cloned().unwrap_or(serde_json::Value::Null),
                                     "QQ 机器人群管理权限变更事件"
                                 );
+                                if !group_openid.is_empty()
+                                    && let Some(changes) = changes
+                                {
+                                    shared.update_group_permissions(&group_openid, |group| {
+                                        group.admin_permissions_known = true;
+                                        for (permission, enabled) in changes {
+                                            if let Some(existing) = group
+                                                .admin_permissions
+                                                .iter_mut()
+                                                .find(|(p, _)| *p == permission)
+                                            {
+                                                existing.1 = enabled;
+                                            } else {
+                                                group.admin_permissions.push((permission, enabled));
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             "GROUP_MEMBER_ROLE_CHANGE" => {
+                                let group_openid =
+                                    nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
+                                let member_role =
+                                    nonempty_str(&d, "member_role").map(str::to_owned);
+                                let admin_permissions =
+                                    parse_admin_permissions_snapshot(&d);
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid = %group_openid,
                                     op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
-                                    member_role = nonempty_str(&d, "member_role").unwrap_or(""),
+                                    member_role = member_role.as_deref().unwrap_or(""),
                                     previous_member_role = nonempty_str(&d, "previous_member_role").unwrap_or(""),
                                     admin_permissions = %d.get("admin_permissions").cloned().unwrap_or(serde_json::Value::Null),
                                     "QQ 机器人群内角色变更事件"
                                 );
+                                if !group_openid.is_empty() {
+                                    shared.update_group_permissions(&group_openid, |group| {
+                                        if member_role.is_some() {
+                                            group.member_role = member_role;
+                                        }
+                                        if let Some(permissions) = admin_permissions {
+                                            group.admin_permissions = permissions;
+                                            group.admin_permissions_known = true;
+                                        }
+                                    });
+                                }
                             }
                             "GROUP_MEMBER_ADD" | "GROUP_MEMBER_REMOVE" => {
                                 let group_openid = nonempty_str(&d, "group_openid").unwrap_or("");
@@ -1950,10 +2939,12 @@ fn run_ws_session_blocking(
                                     .get("verify_info")
                                     .cloned()
                                     .unwrap_or(serde_json::Value::Null);
+                                let group_openid =
+                                    nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid = %group_openid,
                                     join_request_id = nonempty_str(&d, "join_request_id").unwrap_or(""),
                                     member_openid = nonempty_str(&d, "member_openid").unwrap_or(""),
                                     union_openid = nonempty_str(&d, "union_openid").unwrap_or(""),
@@ -1969,6 +2960,11 @@ fn run_ws_session_blocking(
                                     auto_approved = %d.get("auto_approved").cloned().unwrap_or(serde_json::Value::Null),
                                     "QQ 收到入群申请事件（仅记录日志，未自动审批）"
                                 );
+                                if !group_openid.is_empty() {
+                                    shared.update_group_permissions(&group_openid, |group| {
+                                        group.join_request_seen = true;
+                                    });
+                                }
                             }
                             "INTERACTION_CREATE" => {
                                 handle_interaction_event(api, shared, &ctx, &d);
@@ -2068,6 +3064,7 @@ fn run_ws_session_blocking(
                     if downgraded {
                         // 清除旧会话，确保下次重连用降级后的 intents 重新 Identify。
                         *shared.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        shared.publish_permissions();
                         tracing::warn!(
                             channel_id = %ctx.channel_id,
                             code,
@@ -2087,7 +3084,16 @@ fn run_ws_session_blocking(
                         return Err(AdapterError::retryable(msg));
                     }
                 }
-                return Err(classify_ws_close(code, &reason, &shared.session));
+                let err = classify_ws_close(code, &reason, &shared.session);
+                if matches!(code, 4013 | 4014) && !err.retryable {
+                    shared.set_base_permission(
+                        ChannelPermissionStatus::Unavailable,
+                        format!(
+                            "QQ 基础事件权限不足（关闭码 {code}: {reason}）。请到 QQ 开放平台（q.qq.com）控制台为机器人开通「QQ 群聊 / C2C 单聊」能力后重启渠道（基础 intent 为 1<<25 群聊与单聊事件）。"
+                        ),
+                    );
+                }
+                return Err(err);
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(ref e))
@@ -2154,6 +3160,8 @@ impl ChannelAdapter for QqAdapter {
         let api = self.api.clone();
         let ws_url_override = self.ws_url_override.clone();
         let shared = Arc::clone(&self.shared);
+        let known_groups = self.known_group_ids();
+        shared.set_permissions_publisher(ctx.permissions.clone());
         Box::pin(async move {
             if let Err(e) = cfg.validate(true) {
                 ctx.set_status(ChannelState::Error, Some(e.clone()));
@@ -2162,7 +3170,13 @@ impl ChannelAdapter for QqAdapter {
             ctx.set_status(ChannelState::Starting, None);
             tokio::task::spawn_blocking(move || {
                 sync_command_panels(&api, &shared);
-                run_ws_session_blocking(&api, ws_url_override.as_deref(), &shared, ctx)
+                run_ws_session_blocking(
+                    &api,
+                    ws_url_override.as_deref(),
+                    &shared,
+                    &known_groups,
+                    ctx,
+                )
             })
             .await
             .map_err(|e| AdapterError::retryable(format!("QQ WS 工作线程异常: {e}")))?
@@ -2492,6 +3506,7 @@ fn resolve_media(
 
 fn upload_qq_media(
     api: &QqApi,
+    shared: &QqShared,
     kind: QqChatKind,
     message_path: &str,
     file_type: u8,
@@ -2509,10 +3524,27 @@ fn upload_qq_media(
         "file_name": file_name,
         "srv_send_msg": false,
     });
-    let v = api.authorized_call("POST", &files_path, Some(&body))?;
-    nonempty_str(&v, "file_info")
-        .map(str::to_owned)
-        .ok_or_else(|| AdapterError::fatal("QQ 富媒体上传响应缺少 file_info"))
+    match api.authorized_call("POST", &files_path, Some(&body)) {
+        Ok(v) => {
+            shared.record_api_ok(PERM_RICH_MEDIA);
+            nonempty_str(&v, "file_info")
+                .map(str::to_owned)
+                .ok_or_else(|| AdapterError::fatal("QQ 富媒体上传响应缺少 file_info"))
+        }
+        Err(err) => {
+            shared.record_api_error(Some(PERM_RICH_MEDIA), &err);
+            Err(err)
+        }
+    }
+}
+
+fn capability_for_message_body(body: &Value) -> Option<&'static str> {
+    match body.get("msg_type").and_then(Value::as_u64) {
+        Some(2) => Some(PERM_MARKDOWN),
+        Some(7) => Some(PERM_RICH_MEDIA),
+        _ if body.get("keyboard").is_some() => Some(PERM_BUTTONS),
+        _ => None,
+    }
 }
 
 fn send_media_message(
@@ -2532,11 +3564,12 @@ fn send_media_message(
             body["msg_seq"] = json!(seq);
         }
     }
-    try_send_once(api, path, &body, "")
+    try_send_once(api, shared, path, &body, "")
 }
 
 fn try_send_ark(
     api: &QqApi,
+    shared: &QqShared,
     path: &str,
     template_id: &str,
     text: &str,
@@ -2555,7 +3588,7 @@ fn try_send_ark(
         "template_id": template_value,
         "kv": [ { "key": "#TEXT#", "value": text } ],
     });
-    try_send_once(api, path, &body, text)
+    try_send_once(api, shared, path, &body, text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2584,7 +3617,7 @@ fn send_text_variant(
 
     if kind == QqChatKind::Group
         && let Some(template_id) = ark_template_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(receipt) = try_send_ark(api, path, template_id, text, &base)
+        && let Ok(receipt) = try_send_ark(api, shared, path, template_id, text, &base)
     {
         return Ok(receipt);
     }
@@ -2602,7 +3635,7 @@ fn send_text_variant(
             md_body["msg_type"] = json!(2);
             md_body["markdown"] = json!({ "content": md_text });
             if !md_text.trim().is_empty()
-                && let Ok(receipt) = try_send_once(api, path, &md_body, &md_text)
+                && let Ok(receipt) = try_send_once(api, shared, path, &md_body, &md_text)
             {
                 return Ok(receipt);
             }
@@ -2612,7 +3645,9 @@ fn send_text_variant(
                     let mut legacy_body = base.clone();
                     legacy_body["msg_type"] = json!(0);
                     legacy_body["content"] = json!(legacy_text);
-                    if let Ok(mut receipt) = try_send_once(api, path, &legacy_body, &legacy_text) {
+                    if let Ok(mut receipt) =
+                        try_send_once(api, shared, path, &legacy_body, &legacy_text)
+                    {
                         receipt.degraded.push(
                             "markdown mention send failed; used legacy mention text".to_owned(),
                         );
@@ -2751,7 +3786,7 @@ fn post_message_rich(
             RichSegment::Image { alt, src } => {
                 match resolve_media(options.workspace.as_deref(), &src, MAX_IMAGE_BYTES) {
                     Ok((bytes, file_name)) => {
-                        let sent = upload_qq_media(api, kind, path, 1, &bytes, &file_name)
+                        let sent = upload_qq_media(api, shared, kind, path, 1, &bytes, &file_name)
                             .and_then(|file_info| {
                                 send_media_message(
                                     api, shared, kind, path, &file_info, anchor, limit,
@@ -2848,7 +3883,7 @@ fn post_message_rich(
                         } else {
                             name.clone()
                         };
-                        let sent = upload_qq_media(api, kind, path, 4, &bytes, &resolved_name)
+                        let sent = upload_qq_media(api, shared, kind, path, 4, &bytes, &resolved_name)
                             .and_then(|file_info| {
                                 send_media_message(
                                     api, shared, kind, path, &file_info, anchor, limit,
@@ -2924,7 +3959,7 @@ fn send_plain_body(
     limit: u32,
     reserved: Option<u32>,
 ) -> Result<SendReceipt, AdapterError> {
-    match try_send_once(api, path, &body, &text) {
+    match try_send_once(api, shared, path, &body, &text) {
         Ok(receipt) => Ok(receipt),
         Err(err) => {
             if err.message.contains("err_code=40054010") && text.contains("http") {
@@ -2952,11 +3987,13 @@ fn send_plain_body(
 
 fn try_send_once(
     api: &QqApi,
+    shared: &QqShared,
     path: &str,
     body: &Value,
     _plain: &str,
 ) -> Result<SendReceipt, AdapterError> {
-    match api.authorized_call("POST", path, Some(body)) {
+    let capability = capability_for_message_body(body);
+    let result = match api.authorized_call("POST", path, Some(body)) {
         Ok(v) => Ok(SendReceipt {
             message_id: nonempty_str(&v, "id").map(str::to_owned),
             ..SendReceipt::default()
@@ -2971,18 +4008,32 @@ fn try_send_once(
                     obj.remove("msg_id");
                     obj.remove("msg_seq");
                 }
-                let v = api.authorized_call("POST", path, Some(&b))?;
-                return Ok(SendReceipt {
-                    message_id: nonempty_str(&v, "id").map(str::to_owned),
-                    degraded: vec![
-                        "passive anchor expired; resent as proactive message".to_owned(),
-                    ],
-                    ..SendReceipt::default()
-                });
+                match api.authorized_call("POST", path, Some(&b)) {
+                    Ok(v) => Ok(SendReceipt {
+                        message_id: nonempty_str(&v, "id").map(str::to_owned),
+                        degraded: vec![
+                            "passive anchor expired; resent as proactive message".to_owned(),
+                        ],
+                        ..SendReceipt::default()
+                    }),
+                    Err(retry_err) => Err(retry_err),
+                }
+            } else {
+                Err(err)
             }
-            Err(err)
+        }
+    };
+    match &result {
+        Ok(_) => {
+            if let Some(cap) = capability {
+                shared.record_api_ok(cap);
+            }
+        }
+        Err(err) => {
+            shared.record_api_error(capability, err);
         }
     }
+    result
 }
 
 #[cfg(test)]
@@ -3663,5 +4714,103 @@ mod tests {
                 && body.contains("/group")
                 && body.contains(QQ_COMMAND_PANEL_REMARK)
         }));
+    }
+
+    #[test]
+    fn permission_tracker_maps_intents_errors_and_group_state() {
+        let shared = QqShared {
+            intents: Mutex::new(IntentNegotiation::new(DEFAULT_EXTRA_INTENTS)),
+            ..QqShared::default()
+        };
+        shared.set_base_permission(ChannelPermissionStatus::Available, "READY");
+        {
+            let mut neg = shared.intents.lock().unwrap();
+            neg.on_rejected(INTENT_GROUP_MEMBER | INTENT_INTERACTION);
+            neg.on_rejected(INTENT_GROUP_MEMBER);
+            neg.on_ready();
+        }
+        shared.publish_permissions();
+
+        let panel_err = AdapterError {
+            message: "QQ 接口 /v2/panels 返回错误 (HTTP 200, err_code=11253): 无权限".to_owned(),
+            retryable: false,
+            session_expired: false,
+        };
+        shared.record_api_error(Some(PERM_PANELS), &panel_err);
+        let proactive_err = AdapterError {
+            message: "QQ 接口 /v2/groups/G1/messages 返回错误 (HTTP 200, err_code=40034105): 主动消息开关未开"
+                .to_owned(),
+            retryable: false,
+            session_expired: false,
+        };
+        shared.record_api_error(None, &proactive_err);
+        shared.update_group_permissions("G1", |group| {
+            group.recv_msg_setting = Some("only_mention".to_owned());
+            group.allow_proactive_msg = Some(false);
+            group.member_role = Some("admin".to_owned());
+            group.admin_permissions = vec![("remove_member".to_owned(), true)];
+            group.admin_permissions_known = true;
+        });
+
+        let tracker = shared.permissions.lock().unwrap();
+        let neg = shared.intents.lock().unwrap();
+        let snapshot = tracker.snapshot(&neg);
+        let by_id = |id: &str| snapshot.iter().find(|p| p.id == id).unwrap().clone();
+        assert_eq!(
+            by_id(PERM_GROUP_BASE).status,
+            ChannelPermissionStatus::Available
+        );
+        assert_eq!(
+            by_id(PERM_GROUP_MEMBER).status,
+            ChannelPermissionStatus::Unavailable
+        );
+        assert_eq!(
+            by_id(PERM_INTERACTION).status,
+            ChannelPermissionStatus::Available
+        );
+        assert_eq!(
+            by_id(PERM_GROUP_FULL_MESSAGES).status,
+            ChannelPermissionStatus::Unavailable
+        );
+        assert_eq!(
+            by_id(PERM_JOIN_REQUEST_APPROVAL).status,
+            ChannelPermissionStatus::Available
+        );
+        assert_eq!(
+            by_id(PERM_GROUP_ADMIN).status,
+            ChannelPermissionStatus::Available
+        );
+        assert_eq!(
+            by_id(PERM_PANELS).status,
+            ChannelPermissionStatus::Unavailable
+        );
+        assert_eq!(
+            by_id(PERM_PROACTIVE).status,
+            ChannelPermissionStatus::Unavailable
+        );
+
+        let groups = tracker.group_snapshot();
+        let g1 = &groups["G1"];
+        assert!(g1.iter().any(|p| p.label == "移除群成员"
+            && p.status == ChannelPermissionStatus::Available));
+        assert!(g1.iter().any(|p| p.label == "撤回他人消息"
+            && p.status == ChannelPermissionStatus::Unavailable));
+    }
+
+    #[test]
+    fn parse_group_bot_state_reads_fields() {
+        let state = parse_group_bot_state(&json!({
+            "recv_msg_setting": "all",
+            "allow_proactive_msg": true,
+            "member_role": "owner",
+            "admin_permissions": [
+                {"permission": "at_all_members", "group_authorized": true}
+            ]
+        }));
+        assert_eq!(state.recv_msg_setting.as_deref(), Some("all"));
+        assert_eq!(state.allow_proactive_msg, Some(true));
+        assert_eq!(state.member_role.as_deref(), Some("owner"));
+        assert!(state.admin_permissions_known);
+        assert_eq!(state.admin_permissions[0], ("at_all_members".to_owned(), true));
     }
 }

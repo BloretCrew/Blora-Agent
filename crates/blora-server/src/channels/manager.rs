@@ -13,10 +13,10 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use blora_types::channels::{
-    ChannelConfig, ChannelStatusInfo, ChannelStore, GroupStore, PairingStore, SessionMapStore,
+    ChannelConfig, ChannelPermissionInfo, ChannelStatusInfo, ChannelStore, GroupStore, PairingStore, SessionMapStore,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +51,20 @@ struct RuntimeStatus {
     state: ChannelState,
     last_error: Option<String>,
     connected_at: Option<String>,
+    platform_permissions: Vec<ChannelPermissionInfo>,
+    group_permissions: BTreeMap<String, Vec<ChannelPermissionInfo>>,
+}
+
+impl RuntimeStatus {
+    fn initial(state: ChannelState) -> Self {
+        Self {
+            state,
+            last_error: None,
+            connected_at: None,
+            platform_permissions: Vec::new(),
+            group_permissions: BTreeMap::new(),
+        }
+    }
 }
 
 impl ChannelManager {
@@ -133,11 +147,9 @@ impl ChannelManager {
 
     fn update_status(&self, channel_id: &str, f: impl FnOnce(&mut RuntimeStatus)) {
         let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(channel_id.to_owned()).or_insert(RuntimeStatus {
-            state: ChannelState::Stopped,
-            last_error: None,
-            connected_at: None,
-        });
+        let entry = map
+            .entry(channel_id.to_owned())
+            .or_insert_with(|| RuntimeStatus::initial(ChannelState::Stopped));
         f(entry);
     }
 
@@ -171,17 +183,31 @@ impl ChannelManager {
         let status_cb: Arc<dyn Fn(ChannelState, Option<String>) + Send + Sync> =
             Arc::new(move |state: ChannelState, err: Option<String>| {
                 let mut map = statuses.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = map.entry(id_for_cb.clone()).or_insert(RuntimeStatus {
-                    state: ChannelState::Starting,
-                    last_error: None,
-                    connected_at: None,
-                });
+                let entry = map
+                    .entry(id_for_cb.clone())
+                    .or_insert_with(|| RuntimeStatus::initial(ChannelState::Starting));
                 entry.state = state;
                 entry.last_error = err;
                 if state == ChannelState::Online && entry.connected_at.is_none() {
                     entry.connected_at = Some(chrono::Utc::now().to_rfc3339());
                 }
             });
+
+        let permissions_statuses = self.statuses.clone();
+        let id_for_permissions = channel_id.clone();
+        let permissions_cb: super::adapter::PlatformPermissionsCallback = Arc::new(
+            move |platform: Vec<ChannelPermissionInfo>,
+                  groups: BTreeMap<String, Vec<ChannelPermissionInfo>>| {
+                let mut map = permissions_statuses
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = map
+                    .entry(id_for_permissions.clone())
+                    .or_insert_with(|| RuntimeStatus::initial(ChannelState::Starting));
+                entry.platform_permissions = platform;
+                entry.group_permissions = groups;
+            },
+        );
 
         let id_for_loop = channel_id.clone();
         let handle = tokio::spawn(async move {
@@ -197,6 +223,7 @@ impl ChannelManager {
                     inbound: event_tx.clone(),
                     stop: stop_rx.clone(),
                     status: status_cb.clone(),
+                    permissions: permissions_cb.clone(),
                 };
                 let res = adapter_for_task.run(ctx).await;
                 if *stop_rx.borrow() {
@@ -390,17 +417,38 @@ impl ChannelManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(&cfg.id)
             .cloned();
-        let (state, last_error, connected_at) = match status {
-            Some(s) => (s.state.as_str().to_owned(), s.last_error, s.connected_at),
-            None if running => ("starting".to_owned(), None, None),
-            None => ("stopped".to_owned(), None, None),
-        };
+        let (state, last_error, connected_at, platform_permissions, group_permissions) =
+            match status {
+                Some(s) => (
+                    s.state.as_str().to_owned(),
+                    s.last_error,
+                    s.connected_at,
+                    s.platform_permissions,
+                    s.group_permissions,
+                ),
+                None if running => (
+                    "starting".to_owned(),
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                ),
+                None => (
+                    "stopped".to_owned(),
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                ),
+            };
         ChannelStatusInfo {
             config: redacted,
             previews,
             state,
             last_error,
             connected_at,
+            platform_permissions,
+            group_permissions,
         }
     }
 

@@ -7,8 +7,8 @@ use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::view::{Hit, SettingsDialog};
 use blora_storage::{GroupMessageRecord, GroupWakeLogRecord};
 use blora_types::channels::{
-    ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, GroupAuthView, GroupSettingsPatch,
-    GroupSnapshot, PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
+    ChannelConfig, ChannelPermissionInfo, ChannelSecretPreviews, ChannelStatusInfo, GroupAuthView,
+    GroupSettingsPatch, GroupSnapshot, PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qrcode::QrCode;
@@ -38,6 +38,7 @@ const QR_RESTART_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) enum ChannelsScreen {
     List,
     Detail,
+    Permissions,
     DeleteConfirm,
     AddPlatform,
     AddFeishuMode,
@@ -94,6 +95,7 @@ pub(crate) enum ChannelsRow {
     GroupField(usize),
     PairingApproveBtn(usize),
     PairingRevokeBtn(usize),
+    Permission(usize),
     /// Clickable quick-action button in the settings quick bar.
     Quick(ChannelsQuick),
 }
@@ -165,6 +167,7 @@ enum DetailItem {
     ToggleRunning,
     Edit,
     QrLogin,
+    Permissions,
     Pairing,
     Delete,
     Back,
@@ -947,6 +950,7 @@ pub(crate) struct ChannelsState {
     pub items: Vec<ChannelStatusInfo>,
     pub selected: usize,
     pub detail_cursor: usize,
+    pub permissions_cursor: usize,
     pub confirm_cursor: usize,
     pub platform_cursor: usize,
     pub feishu_mode_cursor: usize,
@@ -1021,6 +1025,7 @@ impl ChannelsState {
             items: Vec::new(),
             selected: 0,
             detail_cursor: 0,
+            permissions_cursor: 0,
             confirm_cursor: 1,
             platform_cursor: 0,
             feishu_mode_cursor: 0,
@@ -1138,6 +1143,9 @@ impl ChannelsState {
                 }
                 _ => {}
             }
+            if !item.platform_permissions.is_empty() || item.config.platform == PLATFORM_QQ {
+                menu.push((DetailItem::Permissions, "查看平台权限"));
+            }
         }
         menu.push((DetailItem::Pairing, "配对与授权管理"));
         menu.push((DetailItem::Delete, "删除渠道"));
@@ -1190,6 +1198,9 @@ impl ChannelsState {
         self.detail_cursor = self
             .detail_cursor
             .min(self.detail_actions().len().saturating_sub(1));
+        self.permissions_cursor = self
+            .permissions_cursor
+            .min(self.selected_permissions().len().saturating_sub(1));
         self.pairing_cursor = self
             .pairing_cursor
             .min(self.active_pairing_len().saturating_sub(1));
@@ -1221,6 +1232,26 @@ impl ChannelsState {
         self.selected_group()
             .map(|g| format!("{}::{}", g.channel_id, g.group_id))
     }
+
+    pub(crate) fn selected_permissions(&self) -> &[ChannelPermissionInfo] {
+        self.selected_item()
+            .map(|item| item.platform_permissions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn group_permissions_for(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+    ) -> &[ChannelPermissionInfo] {
+        self.items
+            .iter()
+            .find(|item| item.config.id == channel_id)
+            .and_then(|item| item.group_permissions.get(group_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
 }
 
 pub(crate) const GROUP_FIELD_COUNT: usize = 11;
@@ -1229,6 +1260,7 @@ fn screen_menu_len(dialog: &ChannelsState) -> usize {
     match dialog.screen {
         ChannelsScreen::List => dialog.items.len(),
         ChannelsScreen::Detail => dialog.detail_actions().len(),
+        ChannelsScreen::Permissions => dialog.selected_permissions().len(),
         ChannelsScreen::DeleteConfirm => 2,
         ChannelsScreen::AddPlatform => SUPPORTED_PLATFORMS.len(),
         ChannelsScreen::AddFeishuMode => 2,
@@ -1244,6 +1276,7 @@ fn screen_cursor_mut(dialog: &mut ChannelsState) -> Option<&mut usize> {
     match dialog.screen {
         ChannelsScreen::List => Some(&mut dialog.selected),
         ChannelsScreen::Detail => Some(&mut dialog.detail_cursor),
+        ChannelsScreen::Permissions => Some(&mut dialog.permissions_cursor),
         ChannelsScreen::DeleteConfirm => Some(&mut dialog.confirm_cursor),
         ChannelsScreen::AddPlatform => Some(&mut dialog.platform_cursor),
         ChannelsScreen::AddFeishuMode => Some(&mut dialog.feishu_mode_cursor),
@@ -1280,6 +1313,14 @@ fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
         | ChannelsScreen::Group
         | ChannelsScreen::AddPlatform => {
             dialog.screen = ChannelsScreen::List;
+            dialog.status.clear();
+        }
+        ChannelsScreen::Permissions => {
+            dialog.screen = if dialog.selected_item().is_some() {
+                ChannelsScreen::Detail
+            } else {
+                ChannelsScreen::List
+            };
             dialog.status.clear();
         }
         ChannelsScreen::DeleteConfirm => {
@@ -1996,6 +2037,11 @@ fn execute_detail_action(
             }
         }
         DetailItem::Edit => open_selected_edit_form(dialog, EditReturn::Detail),
+        DetailItem::Permissions => {
+            dialog.screen = ChannelsScreen::Permissions;
+            dialog.permissions_cursor = 0;
+            dialog.error = None;
+        }
         DetailItem::QrLogin => match dialog.selected_item() {
             Some(item) if item.config.platform == PLATFORM_WEIXIN => {
                 let target = Some(item.config.id.clone());
@@ -2838,6 +2884,22 @@ pub(crate) fn handle_channels_key(
             }
             _ => {}
         },
+        ChannelsScreen::Permissions => match key.code {
+            KeyCode::Up => scroll_channels(dialog, true),
+            KeyCode::Down => scroll_channels(dialog, false),
+            KeyCode::Esc => return step_back(dialog),
+            _ if plain_char(key, 'r') => {
+                spawn_list_refresh(dialog, client, true);
+                dialog.status = "正在刷新平台权限…".to_owned();
+            }
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            _ => {}
+        },
         ChannelsScreen::DeleteConfirm => match key.code {
             KeyCode::Up | KeyCode::Left => {
                 dialog.confirm_cursor = dialog.confirm_cursor.saturating_sub(1);
@@ -2994,6 +3056,11 @@ pub(crate) fn handle_channels_pointer(
                         execute_detail_action(dialog, action, client);
                     }
                 }
+            }
+        }
+        (ChannelsRow::Permission(index), ChannelsScreen::Permissions) => {
+            if index < dialog.selected_permissions().len() {
+                dialog.permissions_cursor = index;
             }
         }
         (ChannelsRow::Menu(index), ChannelsScreen::DeleteConfirm) => {
@@ -3178,6 +3245,7 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
             "↑↓ 选择 · Enter 管理 · a 新增 · p 配对 · g 群授权 · r 刷新 · Esc 关闭"
         }
         ChannelsScreen::Detail => "↑↓ 选择 · Enter 执行 · Esc 返回列表",
+        ChannelsScreen::Permissions => "↑↓ 浏览权限 · r 刷新 · Esc 返回详情",
         ChannelsScreen::DeleteConfirm => "↑↓ 选择 · Enter 确认/取消 · Esc 取消删除",
         ChannelsScreen::AddPlatform => "↑↓ 选择平台 · Enter 下一步 · Esc 返回列表 · Tab 切页",
         ChannelsScreen::AddFeishuMode => "↑↓ 选择方式 · Enter 下一步 · Esc 返回 · Tab 切页",
@@ -3221,6 +3289,8 @@ mod tests {
             state: state.to_owned(),
             last_error: None,
             connected_at: None,
+            platform_permissions: Vec::new(),
+            group_permissions: Default::default(),
         }
     }
 
@@ -3318,6 +3388,88 @@ mod tests {
             !text.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
             "rendered text must not contain braille spinner characters: {text}"
         );
+    }
+
+    #[test]
+    fn channels_permissions_screen_and_group_permissions_render() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let mut item = sample_info("qq-1", PLATFORM_QQ, "online");
+        item.platform_permissions = vec![
+            ChannelPermissionInfo::new(
+                "qq.group_base",
+                "群聊/C2C 基础事件",
+                blora_types::channels::ChannelPermissionStatus::Available,
+            )
+            .with_code("1<<25"),
+            ChannelPermissionInfo::new(
+                "qq.interaction_events",
+                "消息按钮互动事件",
+                blora_types::channels::ChannelPermissionStatus::Unavailable,
+            )
+            .with_code("1<<26")
+            .with_detail("4014 未开通"),
+        ];
+        item.group_permissions.insert(
+            "G1".to_owned(),
+            vec![
+                ChannelPermissionInfo::new(
+                    "qq.group.recv_scope",
+                    "群聊全量消息",
+                    blora_types::channels::ChannelPermissionStatus::Unknown,
+                )
+                .with_detail("待同步"),
+            ],
+        );
+        settings.channels.items = vec![item];
+        let list_text = render_channels(&settings, 0);
+        assert!(list_text.contains("权限1可用"), "{list_text}");
+        assert!(list_text.contains("1不可用"), "{list_text}");
+
+        settings.channels.screen = ChannelsScreen::Detail;
+        let detail_text = render_channels(&settings, 0);
+        assert!(detail_text.contains("平台权限"), "{detail_text}");
+        assert!(detail_text.contains("查看平台权限"), "{detail_text}");
+
+        let mut status = String::new();
+        let menu = settings.channels.detail_menu_labels();
+        let perm_idx = menu
+            .iter()
+            .position(|label| *label == "查看平台权限")
+            .expect("permissions menu item");
+        settings.channels.detail_cursor = perm_idx;
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Permissions);
+        let perm_text = render_channels(&settings, 0);
+        assert_no_braille(&perm_text);
+        assert!(perm_text.contains("群聊/C2C基础事件"), "{perm_text}");
+        assert!(perm_text.contains("1<<26"), "{perm_text}");
+
+        handle_channels_key(&mut settings, key(KeyCode::Down), None, &mut status);
+        let second_perm_text = render_channels(&settings, 0);
+        assert!(
+            second_perm_text.contains("4014未开通"),
+            "{second_perm_text}"
+        );
+
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Detail);
+
+        // Group page renders per-group permission items.
+        settings.page = crate::settings::GROUP_SETTINGS_PAGE;
+        settings.channels.screen = ChannelsScreen::Group;
+        settings.channels.group_online = true;
+        settings.channels.groups.approved = vec![GroupAuthView {
+            channel_id: "qq-1".to_owned(),
+            platform: PLATFORM_QQ.to_owned(),
+            group_id: "G1".to_owned(),
+            status: "approved".to_owned(),
+            member_scope: "all".to_owned(),
+            group_mode: "mention".to_owned(),
+            ..GroupAuthView::default()
+        }];
+        let group_text = render_channels(&settings, 0);
+        assert!(group_text.contains("平台权限（QQ群内）"), "{group_text}");
+        assert!(group_text.contains("群聊全量消息"), "{group_text}");
     }
 
     #[test]

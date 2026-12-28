@@ -4,7 +4,7 @@
 //! Shared IM channel configuration, 0600 JSON storage, session mapping, and pairing store.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -407,6 +407,73 @@ pub struct ChannelSecretPreviews {
     pub password_preview: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelPermissionStatus {
+    Available,
+    Unavailable,
+    Unknown,
+    Disabled,
+}
+
+impl ChannelPermissionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "可用",
+            Self::Unavailable => "不可用",
+            Self::Unknown => "未检测",
+            Self::Disabled => "已关闭",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPermissionInfo {
+    pub id: String,
+    pub label: String,
+    pub status: ChannelPermissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl ChannelPermissionInfo {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        status: ChannelPermissionStatus,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            status,
+            detail: None,
+            code: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelStatusInfo {
@@ -418,6 +485,10 @@ pub struct ChannelStatusInfo {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_at: Option<String>,
+    #[serde(default)]
+    pub platform_permissions: Vec<ChannelPermissionInfo>,
+    #[serde(default)]
+    pub group_permissions: BTreeMap<String, Vec<ChannelPermissionInfo>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1608,6 +1679,18 @@ impl GroupStore {
             .cloned()
     }
 
+    /// Return all approved group IDs for a channel (used by platform adapters to
+    /// refresh per-group permission state).
+    pub fn approved_group_ids(&self, channel_id: &str) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|g| g.channel_id == channel_id && g.status == "approved")
+            .map(|g| g.group_id.clone())
+            .collect()
+    }
+
     /// Record a group authorization request from a DM-authorized user.
     /// Does not touch `member_scope` if the entry already exists.
     pub fn register_pending(
@@ -2123,5 +2206,54 @@ mod group_store_tests {
         assert_eq!(cfg.timeline_retention_days, 7);
         assert_eq!(cfg.timeline_max_messages_per_group, 2000);
         assert!(cfg.ark_template_id.is_none());
+    }
+
+    #[test]
+    fn channel_status_info_serializes_platform_permissions() {
+        let mut status = ChannelStatusInfo {
+            config: ChannelConfig::new("qq", "qq-perm"),
+            previews: ChannelSecretPreviews::default(),
+            state: "online".to_owned(),
+            last_error: None,
+            connected_at: None,
+            platform_permissions: vec![
+                ChannelPermissionInfo::new(
+                    "qq.group_base",
+                    "群聊/C2C 基础事件",
+                    ChannelPermissionStatus::Available,
+                )
+                .with_code("1<<25"),
+                ChannelPermissionInfo::new(
+                    "qq.interaction_events",
+                    "互动事件",
+                    ChannelPermissionStatus::Unavailable,
+                )
+                .with_detail("4014"),
+            ],
+            group_permissions: BTreeMap::from([(
+                "G1".to_owned(),
+                vec![ChannelPermissionInfo::new(
+                    "qq.group.proactive",
+                    "群内主动消息",
+                    ChannelPermissionStatus::Disabled,
+                )],
+            )]),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["platformPermissions"][0]["status"], "available");
+        assert_eq!(json["platformPermissions"][1]["status"], "unavailable");
+        assert_eq!(json["groupPermissions"]["G1"][0]["status"], "disabled");
+        let roundtrip: ChannelStatusInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip.platform_permissions.len(), 2);
+
+        status.platform_permissions.clear();
+        status.group_permissions.clear();
+        let empty_json = serde_json::to_value(&status).unwrap();
+        assert!(empty_json.get("platformPermissions").is_some());
+        let legacy: ChannelStatusInfo = serde_json::from_str(
+            r#"{"config":{"id":"qq-perm","platform":"qq"},"state":"stopped"}"#,
+        )
+        .unwrap();
+        assert!(legacy.platform_permissions.is_empty());
     }
 }

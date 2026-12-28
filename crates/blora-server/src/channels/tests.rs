@@ -740,6 +740,7 @@ async fn wecom_mock_ws_subscribe_callback_and_passive_reply() {
                     inbound: in_tx,
                     stop: stop_rx,
                     status: Arc::new(|_: ChannelState, _: Option<String>| {}),
+                    permissions: Arc::new(|_, _| {}),
                 })
                 .await
         })
@@ -1001,6 +1002,7 @@ async fn feishu_mock_rest_ws_event_card_ack_and_reply_fallback() {
                     inbound: in_tx,
                     stop: stop_rx,
                     status: Arc::new(|_: ChannelState, _: Option<String>| {}),
+                    permissions: Arc::new(|_, _| {}),
                 })
                 .await
         })
@@ -1569,7 +1571,17 @@ impl QqWsMockHandle {
 struct QqWsIntentMockHandle {
     stop: Arc<AtomicBool>,
     identifies: Arc<Mutex<Vec<Value>>>,
+    pending_dispatches: Arc<Mutex<Vec<(i64, String, Value)>>>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QqWsIntentMockHandle {
+    fn push_dispatch(&self, seq: i64, event: &str, data: Value) {
+        self.pending_dispatches
+            .lock()
+            .unwrap()
+            .push((seq, event.to_owned(), data));
+    }
 }
 
 /// Multi-connection mock gateway that rejects Identify requests containing any
@@ -1580,8 +1592,10 @@ fn start_qq_ws_intent_mock(
 ) -> QqWsIntentMockHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let identifies = Arc::new(Mutex::new(Vec::new()));
+    let pending_dispatches = Arc::new(Mutex::new(Vec::new()));
     let stop_c = stop.clone();
     let ids_c = identifies.clone();
+    let pending_c = pending_dispatches.clone();
     let join = std::thread::spawn(move || {
         ws_listener
             .set_nonblocking(true)
@@ -1603,7 +1617,19 @@ fn start_qq_ws_intent_mock(
                             .to_string()
                             .into(),
                     ));
+                    let mut ready = false;
                     while !stop_c.load(Ordering::SeqCst) {
+                        if ready {
+                            let batch: Vec<(i64, String, Value)> =
+                                std::mem::take(&mut *pending_c.lock().unwrap());
+                            for (seq, event, data) in batch {
+                                let _ = ws.send(WsMessage::Text(
+                                    json!({"op": 0, "s": seq, "t": event, "d": data})
+                                        .to_string()
+                                        .into(),
+                                ));
+                            }
+                        }
                         match ws.read() {
                             Ok(WsMessage::Text(t)) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&t) {
@@ -1636,6 +1662,7 @@ fn start_qq_ws_intent_mock(
                                             .to_string()
                                             .into(),
                                         ));
+                                        ready = true;
                                     } else if op == 1 {
                                         let _ = ws.send(WsMessage::Text(
                                             json!({"op": 11}).to_string().into(),
@@ -1670,6 +1697,7 @@ fn start_qq_ws_intent_mock(
     QqWsIntentMockHandle {
         stop,
         identifies,
+        pending_dispatches,
         join: Some(join),
     }
 }
@@ -1721,6 +1749,29 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
                     "group_name": format!("测试群-{gid}"),
                     "group_member_num": 42,
                     "owner_openid": "OWNER_1"
+                }))
+            }),
+        )
+        .route(
+            "/v2/groups/{gid}/bot_state",
+            get(|AxumPath(gid): AxumPath<String>| async move {
+                if gid.starts_with("G_NOMEM") {
+                    return Json(json!({
+                        "err_code": 11253,
+                        "message": "应用无接口访问权限"
+                    }));
+                }
+                Json(json!({
+                    "member_openid": "BOT_OPEN_1",
+                    "joined_at": "2026-12-01T00:00:00+08:00",
+                    "allow_proactive_msg": !gid.starts_with("G_NOACT"),
+                    "recv_msg_setting": if gid.starts_with("G_MENTION") { "only_mention" } else { "all" },
+                    "member_role": if gid.starts_with("G_ADMIN") { "admin" } else { "member" },
+                    "admin_permissions": [
+                        {"permission": "remove_member", "group_authorized": gid.starts_with("G_ADMIN")},
+                        {"permission": "recall_others_message", "group_authorized": false},
+                        {"permission": "at_all_members", "group_authorized": false}
+                    ]
                 }))
             }),
         )
@@ -1842,6 +1893,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         status: Arc::new(move |s: ChannelState, _| {
             statuses_c.lock().unwrap().push(s.as_str().to_owned())
         }),
+        permissions: Arc::new(|_, _| {}),
     };
     let run_adapter = adapter.clone();
     let run_handle = tokio::spawn(async move { run_adapter.run(ctx).await });
@@ -2180,6 +2232,135 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
     http_task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qq_platform_permissions_surface_via_channel_manager_and_api() {
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state, ws_port)).await;
+    let mut ws_mock = start_qq_ws_intent_mock(ws_listener, (1u64 << 25) | (1u64 << 24));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = ChannelManager::new(
+        dir.path().join("channels"),
+        dir.path().to_path_buf(),
+        "http://127.0.0.1:1".to_owned(),
+    );
+    let mut cfg = ChannelConfig::new("qq", "qq-perm");
+    cfg.enabled = true;
+    cfg.app_id = Some("102099887".to_owned());
+    cfg.app_secret = Some("qq-client-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    mgr.store.save(&cfg).unwrap();
+    mgr.groups
+        .approve_group("qq-perm", "qq", "G_ADMIN", Some("all"), None, now_ms())
+        .unwrap();
+    mgr.groups
+        .approve_group("qq-perm", "qq", "G_MENTION", Some("all"), None, now_ms())
+        .unwrap();
+    mgr.groups
+        .approve_group("qq-perm", "qq", "G_NOACT", Some("all"), None, now_ms())
+        .unwrap();
+    mgr.groups
+        .approve_group("qq-perm", "qq", "G_NOMEM", Some("all"), None, now_ms())
+        .unwrap();
+    mgr.start_channel(cfg.clone()).await;
+
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            let info = mgr.status_info("qq-perm").await;
+            info.map(|i| !i.platform_permissions.is_empty()).unwrap_or(false)
+        })
+        .await,
+        "expected platform permissions to populate"
+    );
+
+    // Trigger a full group message to update recv_scope for that group.
+    ws_mock.push_dispatch(
+        50,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "MSG_FULL_1",
+            "group_openid": "G_ADMIN",
+            "content": "群全量消息",
+            "author": {"member_openid": "M1", "member_role": "member"}
+        }),
+    );
+    ws_mock.push_dispatch(
+        51,
+        "GROUP_BOT_RECV_SCOPE_CHANGE",
+        json!({
+            "group_openid": "G_MENTION",
+            "recv_msg_setting": "only_mention"
+        }),
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let Some(info) = mgr.status_info("qq-perm").await else {
+                return false;
+            };
+            let has_denied_interaction = info.platform_permissions.iter().any(|p| {
+                p.id == "qq.interaction_events"
+                    && p.status == blora_types::channels::ChannelPermissionStatus::Unavailable
+            });
+            let g_admin_perms = info
+                .group_permissions
+                .get("G_ADMIN")
+                .map(|list| {
+                    list.iter().any(|p| {
+                        p.id == "qq.group.recv_scope"
+                            && p.status == blora_types::channels::ChannelPermissionStatus::Available
+                    }) && list.iter().any(|p| {
+                        p.id == "qq.group.admin.remove_member"
+                            && p.status
+                                == blora_types::channels::ChannelPermissionStatus::Available
+                    })
+                })
+                .unwrap_or(false);
+            let others_synced = ["G_NOACT", "G_NOMEM"]
+                .iter()
+                .all(|id| info.group_permissions.get(*id).is_some());
+            has_denied_interaction && g_admin_perms && others_synced
+        })
+        .await,
+        "expected permission states to reflect negotiation and group bot_state"
+    );
+
+    let info = mgr.status_info("qq-perm").await.unwrap();
+    let find = |id: &str| {
+        info.platform_permissions
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing permission {id}"))
+    };
+    use blora_types::channels::ChannelPermissionStatus as PStatus;
+    assert_eq!(find("qq.group_base").status, PStatus::Available);
+    assert_eq!(find("qq.group_member_events").status, PStatus::Available);
+    assert_eq!(find("qq.interaction_events").status, PStatus::Unavailable);
+    assert_eq!(find("qq.proactive_messages").status, PStatus::Available);
+    assert!(info.group_permissions["G_NOACT"].iter().any(|p| {
+        p.id == "qq.group.proactive" && p.status == PStatus::Unavailable
+    }));
+    assert!(info.group_permissions["G_NOMEM"].iter().any(|p| {
+        p.id == "qq.group.join_request_approval" && p.status == PStatus::Unknown
+    }));
+
+    mgr.stop_channel("qq-perm").await;
+    let _ = ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}
+
 #[tokio::test]
 async fn qq_extra_intents_degrade_to_base_when_platform_denies_permission() {
     let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2226,6 +2407,7 @@ async fn qq_extra_intents_degrade_to_base_when_platform_denies_permission() {
                             .push((state.as_str().to_owned(), err));
                     }
                 }),
+                permissions: Arc::new(|_, _| {}),
             };
             match adapter_c.run(ctx).await {
                 Ok(()) => return Ok(()),
@@ -3216,6 +3398,24 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
             .unwrap_or("")
             .contains("GROUP_MESSAGE_CREATE")
     );
+    assert!(status_body["channels"][0].get("platformPermissions").is_some());
+    assert!(status_body["channels"][0].get("groupPermissions").is_some());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels/qq-main")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let channel_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(channel_body.get("platformPermissions").is_some());
+    assert!(channel_body.get("groupPermissions").is_some());
 
     // 更新群设置。
     let resp = app

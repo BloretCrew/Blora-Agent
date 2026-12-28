@@ -57,3 +57,31 @@ test('group page helpers expose labels, online visibility and settings payload',
   assert.ok(meta.includes('未读'));
   assert.ok(meta.includes('m1'));
 });
+
+test('groupPermissionsFor and renderGroupPermissionsHtml render group permission items safely', () => {
+  const status = {
+    channels: [{
+      id: 'qq-1',
+      groupPermissions: {
+        G1: [
+          { id: 'qq.group.recv_scope', label: '群聊全量消息', status: 'available', detail: '全部消息' },
+          { id: 'qq.group.proactive', label: '主动消息 <img src=x>', status: 'unavailable', detail: '未开启' },
+        ],
+      },
+    }],
+  };
+  const perms = mod.groupPermissionsFor(status, 'qq-1', 'G1');
+  assert.equal(perms.length, 2);
+  assert.deepEqual(mod.groupPermissionsFor(status, 'qq-1', 'MISSING'), []);
+  assert.deepEqual(mod.groupPermissionsFor(null, 'qq-1', 'G1'), []);
+
+  const html = mod.renderGroupPermissionsHtml(perms);
+  assert.ok(html.includes('data-group-permission-id="qq.group.recv_scope"'));
+  assert.ok(html.includes('可用'));
+  assert.ok(html.includes('不可用'));
+  assert.ok(!html.includes('<img src=x>'));
+  assert.ok(html.includes('&lt;img src=x&gt;'));
+
+  const emptyHtml = mod.renderGroupPermissionsHtml([]);
+  assert.ok(emptyHtml.includes('尚未同步群内权限'));
+});
