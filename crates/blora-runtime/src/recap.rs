@@ -675,7 +675,7 @@ fn recap_prompt(packet: &str, cycle: u32) -> String {
 这是第 {cycle} 次复核。
 
 ## 你的唯一任务
-阅读下面的会话材料，判断“最近一轮任务”是否已经真正完成并满足用户的明确要求，然后输出一个 JSON 结论。
+阅读下面的会话材料，判断“最近一轮任务”是否已经完成并满足用户的明确要求，然后输出一个 JSON 结论。
 
 ## 判定标准
 - completed：用户的每一条明确要求都有证据（工具结果、文件内容、命令输出）证明已经完成；必要的构建/测试/运行已经执行，或已明确说明为什么无法验证；没有可继续执行的遗留步骤。
@@ -701,7 +701,7 @@ fn recap_prompt(packet: &str, cycle: u32) -> String {
 只输出一个 JSON 对象，不要输出 JSON 之外的任何文字，不要使用 Markdown 代码围栏：
 {{
   "status": "completed" | "incomplete" | "paused" | "impossible",
-  "summary": "给用户看的 1-2 句中文总结",
+  "summary": "判定结论，1-2 句",
   "reasons": ["判定理由"],
   "remaining": ["incomplete 时下一步要做的具体工作"],
   "needed_from_user": "paused 时需要用户提供什么",
@@ -738,7 +738,7 @@ fn parse_recap_outcome(text: &str) -> Result<RecapOutcome> {
         value
             .get("summary")
             .and_then(Value::as_str)
-            .unwrap_or("完成度复核结束"),
+            .unwrap_or("未给出结论"),
         MAX_SUMMARY_CHARS,
     );
     let reasons = string_list(value.get("reasons"), MAX_REASON_CHARS);

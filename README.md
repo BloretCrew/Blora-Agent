@@ -2,8 +2,6 @@
 
 从零实现的本地优先 Agent Harness，覆盖 **Code**、**Work** 和 **Agent** 三种工作模式。
 
-本仓库是全新代码，不 Fork、不改造、不拼接任何现有 Harness。同目录下的其他项目只作设计对照。
-
 **许可证：GNU GPL v3 或更高版本。** 见 [`LICENSE`](LICENSE)。
 
 ## 能力
@@ -35,7 +33,7 @@
 ```bash
 cargo test --workspace
 cargo run -p blora-cli --                  # TUI
-cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787（仅回环；端口占用时可释放端口/随机端口/强行打开，默认随机端口）
+cargo run -p blora-cli -- --web            # Web UI，默认随机端口（仅回环）
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- user add me      # 创建网关用户，打印一次性令牌 blt_…
 cargo run -p blora-cli -- gateway          # 多用户网关，默认 0.0.0.0:8787，需令牌
@@ -172,5 +170,3 @@ web/              Web UI
 docs/             架构、ADR、研究材料
 scripts/check.sh
 ```
-
-对照用源码（不是本项目实现）仍放在 `grok-build/`、`hermes-agent/` 等目录。
