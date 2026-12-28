@@ -715,7 +715,7 @@ impl InputAction {
             Self::Cancel if dialog.github_editor.input_editing() => {
                 dialog.github_stop_input(false);
             }
-            Self::Cancel => return InputOutcome::Close,
+            Self::Cancel | Self::Back => return InputOutcome::Close,
             Self::NextPage => {
                 dialog.github_stop_input(false);
                 dialog.next_page(SETTINGS_PAGE_COUNT);
