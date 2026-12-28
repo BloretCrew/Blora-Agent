@@ -1990,7 +1990,40 @@
       const previousAvailable = previousModel && (this.mode === 'imagine'
         ? previousModel.output_kind === 'image'
         : previousModel.output_kind !== 'image');
-      this.setModel(previousAvailable ? previous : models[0]?.id || '');
+      if (previousAvailable) {
+        this.setModel(previous);
+        return;
+      }
+      const preferred = this._defaultSessionModelId?.() || '';
+      if (preferred && models.some(model => model && String(model.id) === preferred)) {
+        this.setModel(preferred);
+        return;
+      }
+      this.setModel(models[0]?.id || '');
+    },
+
+    _defaultSessionModelId() {
+      const p = this._newSessionDefaults || {};
+      const provider = String(p.new_session_provider || '').trim();
+      const modelName = String(p.new_session_model || '').trim();
+      if (!modelName) return '';
+      const combined = provider ? `${provider}::${modelName}` : modelName;
+      const models = Array.isArray(this.models) ? this.models : [];
+      const target = models.find(m => m && (
+        m.id === combined
+        || (provider && m.provider_id === provider && m.model_id === modelName)
+        || (!provider && m.model_id === modelName)
+      ));
+      return target ? target.id : '';
+    },
+
+    _resolveSessionModelId() {
+      const selected = this.selectedModel();
+      if (selected) return selected;
+      const preferred = this._defaultSessionModelId();
+      if (preferred) return preferred;
+      const first = this.modelsForMode()[0];
+      return first ? first.id : '';
     },
 
     modelPickerLabel(model, id) {
@@ -4370,14 +4403,30 @@
       this.syncLocalPermission(p.new_session_permission_mode || 'auto');
       const provider = String(p.new_session_provider || '').trim();
       const modelName = String(p.new_session_model || '').trim();
-      if (modelName) {
-        const combined = provider ? `${provider}::${modelName}` : modelName;
-        const target = (Array.isArray(this.models) ? this.models : []).find(m => m && (
-          m.id === combined
-          || (provider && m.provider_id === provider && m.model_id === modelName)
-          || (!provider && m.model_id === modelName)
-        ));
-        if (target) this.setModel(target.id);
+      if (!modelName) {
+        this._syncModelSelectFallback();
+        return;
+      }
+      const combined = provider ? `${provider}::${modelName}` : modelName;
+      const models = Array.isArray(this.models) ? this.models : [];
+      const target = models.find(m => m && (
+        m.id === combined
+        || (provider && m.provider_id === provider && m.model_id === modelName)
+        || (!provider && m.model_id === modelName)
+      ));
+      if (target) {
+        this.setModel(target.id);
+      } else {
+        // Keep the configured default visible even before a model list is
+        // available so the first message uses the selected model.
+        this.setModel(combined);
+      }
+    },
+
+    _syncModelSelectFallback() {
+      if (!this.selectedModel()) {
+        const first = this.modelsForMode()[0];
+        if (first) this.setModel(first.id);
       }
     },
 
@@ -6281,7 +6330,7 @@
         this.appendError(t('附件还在上传，请稍候'));
         return;
       }
-      const model = this.selectedModel();
+      const model = this._resolveSessionModelId();
       if (!model) {
         this.appendError(this.mode === 'imagine' ? t('还没有图像模型。管理员可以在 Manage 里把模型标成图像。') : t('请先选择模型'));
         return;
@@ -7398,7 +7447,7 @@
     },
 
     async startLocalRunWithRecovery(threadId, requestId, prompt, attachments = []) {
-      const model = this.selectedModel();
+      const model = this._resolveSessionModelId();
       const permission = this.selectedPermission();
       const recap = this.connectorById(this.connectorId)?.supportsRecap ? this.recapOverride ?? undefined : undefined;
       const confirmed = permission === 'bypassPermissions' && this.confirmedBypassFor === threadId;

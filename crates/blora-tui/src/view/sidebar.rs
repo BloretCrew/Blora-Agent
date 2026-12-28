@@ -294,7 +294,15 @@ pub(crate) fn is_empty_session(
                     && session.parent_session_id.is_none()
             })
         },
-        |proj| proj.transcript.is_empty() && proj.runs.is_empty(),
+        |proj| {
+            // Configuring the initial routing (for example from the
+            // new-conversation defaults) appends a routing notice; it does not
+            // make the conversation any less empty.
+            proj.transcript
+                .iter()
+                .all(|item| matches!(item, blora_session::TranscriptItem::Routing { .. }))
+                && proj.runs.is_empty()
+        },
     )
 }
 

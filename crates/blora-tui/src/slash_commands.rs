@@ -281,7 +281,25 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             }
             outcome
         }
-        "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
+        "new" => {
+            let mode = runtime
+                .new_session_defaults()
+                .ok()
+                .map(|d| d.mode)
+                .filter(|m| !m.trim().is_empty())
+                .and_then(|m| Mode::parse(m.trim()).ok())
+                .unwrap_or(Mode::Code);
+            open_session(
+                runtime,
+                workspace,
+                sessions,
+                index,
+                mode,
+                "tui",
+                permission_mode,
+                permission_confirmation,
+            )
+        }
         "sessions" => SlashOutcome::SessionPicker,
         "goto" => goto_session(sessions, index, args),
         "status" => SlashOutcome::Status(format!(
@@ -494,16 +512,50 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 )
             } else {
                 match Mode::parse(args) {
-                    Ok(mode) => {
-                        open_session(runtime, workspace, sessions, index, mode, mode.as_str())
-                    }
+                    Ok(mode) => open_session(
+                        runtime,
+                        workspace,
+                        sessions,
+                        index,
+                        mode,
+                        mode.as_str(),
+                        permission_mode,
+                        permission_confirmation,
+                    ),
                     Err(err) => SlashOutcome::Status(err.to_string()),
                 }
             }
         }
-        "code" => open_session(runtime, workspace, sessions, index, Mode::Code, "code"),
-        "work" => open_session(runtime, workspace, sessions, index, Mode::Work, "work"),
-        "agent" => open_session(runtime, workspace, sessions, index, Mode::Agent, "agent"),
+        "code" => open_session(
+            runtime,
+            workspace,
+            sessions,
+            index,
+            Mode::Code,
+            "code",
+            permission_mode,
+            permission_confirmation,
+        ),
+        "work" => open_session(
+            runtime,
+            workspace,
+            sessions,
+            index,
+            Mode::Work,
+            "work",
+            permission_mode,
+            permission_confirmation,
+        ),
+        "agent" => open_session(
+            runtime,
+            workspace,
+            sessions,
+            index,
+            Mode::Agent,
+            "agent",
+            permission_mode,
+            permission_confirmation,
+        ),
         "imagine" => open_session(
             runtime,
             workspace,
@@ -511,8 +563,19 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             index,
             Mode::Imagine,
             "imagine",
+            permission_mode,
+            permission_confirmation,
         ),
-        "group" => open_session(runtime, workspace, sessions, index, Mode::Group, "group"),
+        "group" => open_session(
+            runtime,
+            workspace,
+            sessions,
+            index,
+            Mode::Group,
+            "group",
+            permission_mode,
+            permission_confirmation,
+        ),
         "exec" => SlashOutcome::Status(env_flag("BLORA_EXEC", "local")),
         "worktree" => SlashOutcome::Status(format!(
             "BLORA_WORKTREE={}",

@@ -48,7 +48,7 @@ pub(crate) enum Command {
     Create(Option<SessionId>, Option<Mode>),
     CreateAt {
         workspace: String,
-        mode: Mode,
+        mode: Option<Mode>,
     },
     Submit(
         bool,
@@ -1347,7 +1347,11 @@ impl Worker {
                 Command::CreateAt { workspace, mode } => {
                     let body = self
                         .client
-                        .create_session_with_options(None, Some(&workspace), Some(mode.as_str()))
+                        .create_session_with_options(
+                            None,
+                            Some(&workspace),
+                            mode.as_ref().map(|m| m.as_str()),
+                        )
                         .map_err(text)?;
                     let id = SessionId::parse(body["id"].as_str().ok_or("daemon 未返回会话 ID")?)
                         .map_err(text)?;
@@ -4517,7 +4521,13 @@ impl Ui {
                                 daemon,
                                 Command::CreateAt {
                                     workspace: path.to_owned(),
-                                    mode: Mode::Code,
+                                    mode: crate::settings::apply_new_session_ui_defaults(
+                                        dialogs.display_preferences,
+                                        permission,
+                                        &mut *dialogs.confirmed_permission,
+                                        &mut *dialogs.provider,
+                                        &mut *dialogs.model,
+                                    ),
                                 },
                             ) {
                                 *status = error;
@@ -5144,8 +5154,8 @@ impl Ui {
                                 dialogs.display_preferences,
                                 permission,
                                 &mut *dialogs.confirmed_permission,
-                                &mut *dialogs.model,
                                 &mut *dialogs.provider,
+                                &mut *dialogs.model,
                             ),
                         ))
                     }
@@ -5320,8 +5330,8 @@ impl Ui {
                                 dialogs.display_preferences,
                                 permission,
                                 &mut *dialogs.confirmed_permission,
-                                &mut *dialogs.model,
                                 &mut *dialogs.provider,
+                                &mut *dialogs.model,
                             ),
                         ))
                     }
@@ -5689,8 +5699,8 @@ impl Ui {
                                 dialogs.display_preferences,
                                 permission,
                                 &mut *dialogs.confirmed_permission,
-                                &mut *dialogs.model,
                                 &mut *dialogs.provider,
+                                &mut *dialogs.model,
                             ),
                         )),
                         "context" => id.clone().map(Command::Usage),

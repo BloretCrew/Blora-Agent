@@ -232,6 +232,13 @@ pub(super) fn apply_denormalized(
                 )
                 .map_err(BloraError::storage)?;
             }
+            KnownPayload::ModeChanged(changed) => {
+                tx.execute(
+                    "UPDATE sessions SET mode = ?1 WHERE id = ?2",
+                    params![changed.to.as_str(), event.session_id.as_str()],
+                )
+                .map_err(BloraError::storage)?;
+            }
             KnownPayload::SessionArchived(_) => {
                 tx.execute(
                     "UPDATE sessions SET status = 'archived', updated_at = ?1 WHERE id = ?2",

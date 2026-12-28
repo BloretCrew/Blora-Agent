@@ -491,11 +491,23 @@ impl RpcContext {
             }
             Some(_) => return Err(("invalid_request", "title must be a string".to_owned())),
         };
-        let mode = match params.get("mode").and_then(Value::as_str) {
-            None => Mode::Code,
+        let defaults = self
+            .app
+            .runtime
+            .new_session_defaults()
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let mode = match params
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
             Some(raw) => {
                 Mode::parse(raw).map_err(|_| ("invalid_request", "mode is invalid".to_owned()))?
             }
+            None if !defaults.mode.trim().is_empty() => Mode::parse(defaults.mode.trim())
+                .map_err(|_| ("internal_error", "stored mode is invalid".to_owned()))?,
+            None => Mode::Code,
         };
         let workspace_path = if let Some(id) = params.get("workspaceId").and_then(Value::as_str) {
             self.resolve_workspace_id(id)?
@@ -514,12 +526,23 @@ impl RpcContext {
                 parent_session_id: None,
             })
             .map_err(|e| ("internal_error", e.to_string()))?;
+        let ws_key = Path::new(&workspace_path)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(&workspace_path))
+            .to_string_lossy()
+            .into_owned();
+        let permission_mode = self
+            .app
+            .runtime
+            .apply_new_session_defaults(&id, &ws_key)
+            .map_err(|e| ("internal_error", e.to_string()))?;
         Ok(json!({
             "sessionId": id.to_string(),
             "title": title,
             "mode": mode.as_str(),
             "workspace": workspace_path,
             "workspaceId": workspace_id(&workspace_path),
+            "permissionMode": permission_mode.map(|mode| mode.as_str().to_owned()),
             "lastSequence": 0,
         }))
     }
@@ -2225,6 +2248,40 @@ mod workspace_tests {
         );
         assert_eq!(opened["mode"], "agent");
         assert_eq!(opened["workspaceId"].as_str(), Some(workspace_id.as_str()));
+    }
+
+    #[test]
+    fn sessions_create_applies_new_session_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(dir.path());
+        app.runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: "work".to_owned(),
+                permission_mode: "acceptEdits".to_owned(),
+                provider: "crewrouter".to_owned(),
+                model: "gpt-5".to_owned(),
+            })
+            .unwrap();
+        let mut rpc = RpcContext::new(app, "conn_test".to_owned(), "test".to_owned());
+        let created = result(
+            &mut rpc,
+            "sessions.create",
+            json!({"workspace": dir.path().display().to_string()}),
+        );
+        assert_eq!(created["mode"], "work");
+        assert_eq!(created["permissionMode"], "acceptEdits");
+        let session_id = SessionId::parse(created["sessionId"].as_str().unwrap()).unwrap();
+        let projection = rpc.app.runtime.show_session(&session_id).unwrap();
+        assert_eq!(projection.provider.as_deref(), Some("crewrouter"));
+        assert_eq!(projection.model.as_deref(), Some("gpt-5"));
+
+        // An explicit mode still wins.
+        let explicit = result(
+            &mut rpc,
+            "sessions.create",
+            json!({"workspace": dir.path().display().to_string(), "mode": "agent"}),
+        );
+        assert_eq!(explicit["mode"], "agent");
     }
 
     #[test]

@@ -1015,6 +1015,41 @@ mod tests {
         ));
         assert!(picker.is_some());
     }
+
+    #[test]
+    fn opening_a_project_creates_a_new_session_with_configured_defaults() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: "agent".to_owned(),
+                permission_mode: "plan".to_owned(),
+                provider: "crewrouter".to_owned(),
+                model: "gpt-5".to_owned(),
+            })
+            .unwrap();
+        let mut sessions = Vec::new();
+        let mut index = 0;
+        let mut cached = None;
+        let mut status = String::new();
+        open_project(
+            &runtime,
+            workspace.path(),
+            &mut sessions,
+            &mut index,
+            &mut cached,
+            &mut status,
+        );
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].mode, Mode::Agent);
+        let projection = runtime.show_session(&sessions[0].id).unwrap();
+        assert_eq!(projection.provider.as_deref(), Some("crewrouter"));
+        assert_eq!(projection.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            runtime.session_permission_setting(&sessions[0].id).unwrap(),
+            Some(blora_policy::PermissionMode::Plan)
+        );
+    }
 }
 
 pub(crate) fn open_project(
@@ -1025,8 +1060,17 @@ pub(crate) fn open_project(
     cached: &mut Option<(SessionId, blora_session::SessionProjection)>,
     status: &mut String,
 ) {
-    match create_session(runtime, path, Mode::Code, None) {
+    let defaults = runtime.new_session_defaults().ok();
+    let mode = defaults
+        .as_ref()
+        .map(|d| d.mode.trim())
+        .filter(|m| !m.is_empty())
+        .and_then(|m| Mode::parse(m).ok())
+        .unwrap_or(Mode::Code);
+    match create_session(runtime, path, mode, None) {
         Ok(id) => {
+            let ws_key = crate::slash_support::workspace_preference_key(path);
+            let _ = runtime.apply_new_session_defaults(&id, &ws_key);
             refresh_sessions_from(runtime, sessions, index);
             *index = sessions
                 .iter()

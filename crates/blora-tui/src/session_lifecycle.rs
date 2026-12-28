@@ -353,6 +353,31 @@ pub(crate) fn sync_session_routing_overrides(
     true
 }
 
+pub(crate) fn sync_projection_routing(
+    selected_session: Option<&SessionId>,
+    projection: Option<&blora_session::SessionProjection>,
+    applied: &mut Option<(SessionId, String, String)>,
+    provider_override: &mut String,
+    model_override: &mut String,
+) -> bool {
+    let (Some(session), Some(projection)) = (selected_session, projection) else {
+        return false;
+    };
+    if !has_session_routing(projection) {
+        return false;
+    }
+    let provider = projection.provider.clone().unwrap_or_default();
+    let model = projection.model.clone().unwrap_or_default();
+    let key = (session.clone(), provider.clone(), model.clone());
+    if applied.as_ref() == Some(&key) {
+        return false;
+    }
+    *applied = Some(key);
+    *provider_override = provider;
+    *model_override = model;
+    true
+}
+
 /// Whether a session carries a usable routing pair. A provider alone (for
 /// example after a failed run recorded `model = ""`) is not routing; treating
 /// it as such would stop workspace defaults from ever applying.
@@ -621,8 +646,37 @@ pub(crate) fn initialize_sessions(
             sessions = runtime.list_sessions()?;
         }
         if sessions.is_empty() {
-            create_session(runtime, workspace, Mode::Code, None)?;
+            let defaults = runtime.new_session_defaults().ok();
+            let mode = defaults
+                .as_ref()
+                .map(|d| d.mode.trim())
+                .filter(|m| !m.is_empty())
+                .and_then(|m| Mode::parse(m).ok())
+                .unwrap_or(Mode::Code);
+            let id = create_session(runtime, workspace, mode, None)?;
+            let ws_key = crate::slash_support::workspace_preference_key(workspace);
+            let _ = runtime.apply_new_session_defaults(&id, &ws_key);
             sessions = runtime.list_sessions()?;
+        } else if let Some(initial) = sessions.get(initial_session_index(&sessions)) {
+            // An empty session restored on startup should still inherit the
+            // configured new-conversation defaults.
+            let projection = runtime.show_session(&initial.id).ok();
+            if crate::view::is_empty_session(projection.as_ref(), Some(initial)) {
+                let ws_key = crate::slash_support::workspace_preference_key(Path::new(
+                    &initial.workspace_path,
+                ));
+                let _ = runtime.apply_new_session_defaults(&initial.id, &ws_key);
+                if let Ok(defaults) = runtime.new_session_defaults() {
+                    let mode = defaults.mode.trim();
+                    if !mode.is_empty()
+                        && let Ok(parsed) = Mode::parse(mode)
+                        && parsed != initial.mode
+                    {
+                        let _ = runtime.set_session_mode(&initial.id, parsed);
+                    }
+                }
+                sessions = runtime.list_sessions()?;
+            }
         }
     }
     Ok((sessions, initial_command))
@@ -1647,5 +1701,96 @@ mod tests {
             &mut visuals,
         ));
         assert_eq!(stack.as_slice(), &[Settings]);
+    }
+
+    #[test]
+    fn projection_routing_syncs_when_session_gains_or_changes_routing() {
+        let first = SessionId::generate();
+        let mut projection = blora_session::SessionProjection::new();
+        projection.provider = Some("crewrouter".to_owned());
+        projection.model = Some("gpt-5".to_owned());
+        let mut applied = None;
+        let mut provider = "old-provider".to_owned();
+        let mut model = "old-model".to_owned();
+
+        // The first frame with a routed projection applies it.
+        assert!(sync_projection_routing(
+            Some(&first),
+            Some(&projection),
+            &mut applied,
+            &mut provider,
+            &mut model,
+        ));
+        assert_eq!(provider, "crewrouter");
+        assert_eq!(model, "gpt-5");
+
+        // Repeating the same routing is a no-op.
+        assert!(!sync_projection_routing(
+            Some(&first),
+            Some(&projection),
+            &mut applied,
+            &mut provider,
+            &mut model,
+        ));
+
+        // A later routing change on the same session is applied as well.
+        projection.model = Some("anthropic/claude-sonnet-4".to_owned());
+        assert!(sync_projection_routing(
+            Some(&first),
+            Some(&projection),
+            &mut applied,
+            &mut provider,
+            &mut model,
+        ));
+        assert_eq!(model, "anthropic/claude-sonnet-4");
+    }
+
+    #[test]
+    fn initialize_sessions_applies_new_session_defaults_to_created_and_restored_empty_sessions() {
+        let store = blora_storage::SqliteStore::open_in_memory().unwrap();
+        let runtime = Runtime::new(store);
+        let workspace = tempfile::tempdir().unwrap();
+        runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: "work".to_owned(),
+                permission_mode: "acceptEdits".to_owned(),
+                provider: "crewrouter".to_owned(),
+                model: "gpt-5".to_owned(),
+            })
+            .unwrap();
+
+        // Fresh start with no sessions creates an empty session that already
+        // carries the configured defaults.
+        let backend: &dyn SessionPickerBackend = &runtime;
+        let (sessions, _) = initialize_sessions(backend, Some(&runtime), workspace.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let created = &sessions[0];
+        assert_eq!(created.mode, Mode::Work);
+        let projection = runtime.show_session(&created.id).unwrap();
+        assert_eq!(projection.provider.as_deref(), Some("crewrouter"));
+        assert_eq!(projection.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            runtime.session_permission_setting(&created.id).unwrap(),
+            Some(PermissionMode::AutoEdit)
+        );
+
+        // A restored session that was never used also gets the defaults.
+        runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: "agent".to_owned(),
+                permission_mode: "plan".to_owned(),
+                provider: "openai".to_owned(),
+                model: "gpt-4o".to_owned(),
+            })
+            .unwrap();
+        let (sessions, _) = initialize_sessions(backend, Some(&runtime), workspace.path()).unwrap();
+        let restored = runtime.show_session(&sessions[0].id).unwrap();
+        assert_eq!(sessions[0].mode, Mode::Agent);
+        assert_eq!(restored.provider.as_deref(), Some("openai"));
+        assert_eq!(restored.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            runtime.session_permission_setting(&sessions[0].id).unwrap(),
+            Some(PermissionMode::Plan)
+        );
     }
 }

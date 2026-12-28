@@ -832,15 +832,16 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
             context.sessions.get(*context.index),
         ) {
             *context.status = "当前已是新对话".to_owned();
-        } else {
-            let _ = session_lifecycle::create_new_session(
-                context.runtime,
-                context.settings_values.picker_backend,
-                context.workspace,
-                context.sessions,
-                context.index,
-                context.status,
-            );
+        } else if let Some(next_permission) = session_lifecycle::create_new_session(
+            context.runtime,
+            context.settings_values.picker_backend,
+            context.workspace,
+            context.sessions,
+            context.index,
+            context.status,
+        ) {
+            *context.permission_mode = next_permission;
+            *context.confirmed_permission = next_permission;
         }
         return PointerOutcome::Consumed;
     }

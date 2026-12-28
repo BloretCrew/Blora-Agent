@@ -279,6 +279,7 @@ fn run_main(
     let mut last_slash_token = String::new();
     let mut model_override = String::new();
     let mut provider_override = String::new();
+    let mut applied_projection_routing: Option<(SessionId, String, String)> = None;
     let mut git_status: Option<view::GitStatusInfo> = None;
     let mut notice: Option<String> = None;
     let mut tick = 0u64;
@@ -804,6 +805,26 @@ fn run_main(
                 refresh_projection,
             );
             projection_refresh_pending = false;
+            let projection = cached.as_ref().map(|(_, projection)| projection);
+            if session_lifecycle::sync_projection_routing(
+                session_id.as_ref(),
+                projection,
+                &mut applied_projection_routing,
+                &mut provider_override,
+                &mut model_override,
+            ) {
+                needs_redraw = true;
+            }
+            if let Some(projection) = projection
+                && let Some(saved) = projection.permission_mode.as_deref()
+                && let Some(perm) = PermissionMode::parse(saved)
+            {
+                if permission_mode != perm {
+                    permission_mode = perm;
+                    confirmed_permission = perm;
+                    needs_redraw = true;
+                }
+            }
             // New sessions in a workspace inherit that workspace's last
             // explicit choice. Sessions that already declare routing keep it.
             if last_workspace.as_deref() != Some(workspace_key.as_str()) {
@@ -845,7 +866,6 @@ fn run_main(
                     workspace_sync_pending = true;
                 }
             }
-            let projection = cached.as_ref().map(|(_, projection)| projection);
             let (question_opened, question_frame) = question::sync_for_frame(
                 &right_panel,
                 projection,

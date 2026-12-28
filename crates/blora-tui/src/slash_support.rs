@@ -31,10 +31,26 @@ pub(super) fn open_session(
     index: &mut usize,
     mode: Mode,
     title: &str,
+    permission_mode: &mut PermissionMode,
+    permission_confirmation: &mut PermissionMode,
 ) -> SlashOutcome {
     match create_session(runtime, workspace, mode, Some(title)) {
         Ok(id) => {
             select_session(runtime, sessions, index, &id);
+            let ws_key = workspace_preference_key(workspace);
+            match runtime.apply_new_session_defaults(&id, &ws_key) {
+                Ok(Some(perm)) => {
+                    *permission_mode = perm;
+                    *permission_confirmation = perm;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return SlashOutcome::Status(format!(
+                        "created {id} ({}) · 默认设置应用失败：{err}",
+                        mode.as_str()
+                    ));
+                }
+            }
             SlashOutcome::Status(format!("created {id} ({})", mode.as_str()))
         }
         Err(err) => SlashOutcome::Status(err.to_string()),
