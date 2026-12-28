@@ -16,8 +16,8 @@ use blora_runtime::{PermissionMode, RunOptions};
 use blora_session::SessionProjection;
 use blora_storage::{ApprovalRecord, CreateSession, GroupMessageRecord, GroupWakeLogRecord};
 use blora_types::channels::{
-    ChannelConfig, GROUP_MODE_MENTION, GROUP_MODE_PROACTIVE, GROUP_SCOPE_ALL, GroupAuthView,
-    quiet_hours_active,
+    ChannelConfig, GROUP_MODE_MENTION, GROUP_MODE_OBSERVE, GROUP_MODE_PROACTIVE, GROUP_SCOPE_ALL,
+    GroupAuthView, quiet_hours_active,
 };
 use blora_types::group_timeline::{
     GROUP_TIMELINE_CLOSE, GROUP_TIMELINE_OPEN, is_silent_marker, strip_group_timeline,
@@ -1840,14 +1840,16 @@ async fn ensure_session(
     };
     let created = tokio::task::spawn_blocking({
         let runtime = app_state.runtime.clone();
+        let workspace_path = workspace_path.clone();
         move || {
             let id = runtime.create_session(CreateSession {
                 title: Some(title),
-                workspace_path,
+                workspace_path: workspace_path.clone(),
                 mode,
                 parent_session_id: None,
             })?;
             runtime.set_session_im_context(&id, &memory_scope, &im_ctx_json)?;
+            runtime.apply_new_session_defaults(&id, &workspace_path)?;
             Ok::<SessionId, blora_types::BloraError>(id)
         }
     })
@@ -2614,5 +2616,90 @@ mod tests {
         assert!(dm_help.contains("/new（或 /reset）"));
         assert!(dm_help.contains("群聊内另有 /group"));
         assert!(!dm_help.contains("/group 查看本群授权状态"));
+    }
+
+    #[tokio::test]
+    async fn new_qq_group_session_applies_new_session_defaults() {
+        use crate::AppState;
+        use blora_runtime::{Runtime, RuntimeConfig};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let runtime = Arc::new(Runtime::with_config(
+            blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+            RuntimeConfig::legacy(),
+        ));
+        runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: String::new(),
+                permission_mode: "acceptEdits".to_owned(),
+                provider: "crewrouter".to_owned(),
+                model: "gpt-5".to_owned(),
+            })
+            .unwrap();
+        let state = AppState {
+            runtime: runtime.clone(),
+            workspace: ws.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
+            connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
+        };
+        let mgr = ChannelManager::new(
+            dir.path().join("channels"),
+            ws.clone(),
+            "http://127.0.0.1".to_owned(),
+        );
+        mgr.groups
+            .approve_group("qq-main", "qq", "G1", None, None, 1)
+            .unwrap();
+        mgr.groups
+            .set_group_mode("qq-main", "G1", GROUP_MODE_OBSERVE)
+            .unwrap();
+        let mut cfg = ChannelConfig::new("qq", "qq-main");
+        cfg.workspace = Some(ws.to_string_lossy().to_string());
+        let msg = InboundMessage {
+            channel_id: "qq-main".to_owned(),
+            platform: "qq".to_owned(),
+            chat_id: "G1".to_owned(),
+            chat_type: ChatType::Group,
+            thread_id: None,
+            user_id: "U1".to_owned(),
+            user_name: Some("Alice".to_owned()),
+            message_id: "m1".to_owned(),
+            text: "hi".to_owned(),
+            reply_to_message_id: None,
+            mentioned_bot: true,
+            sender_role: None,
+            chat_name: Some("测试群".to_owned()),
+            chat_member_count: Some(3),
+        };
+        let session_key = session_key_for(&mgr, &msg);
+        let sid = ensure_session(&state, &mgr, &cfg, &session_key, &msg)
+            .await
+            .unwrap();
+        let proj = runtime.show_session(&sid).unwrap();
+        assert_eq!(proj.session.as_ref().unwrap().mode, Mode::Group);
+        assert_eq!(proj.provider.as_deref(), Some("crewrouter"));
+        assert_eq!(proj.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            runtime.session_permission_setting(&sid).unwrap(),
+            Some(PermissionMode::AutoEdit)
+        );
     }
 }
