@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 /*
- * SnowLuma 一键部署与完整图形化分步向导（嵌入 Web 设置中心）。
+ * SnowLuma 部署与图形化分步向导（嵌入 Web 设置中心）。
  * - 纯 HTML 渲染函数可直接在 Node 测试中调用。
  * - 所有加载/等待指示统一使用与 TUI 相同的 20 字符星动画序列。
  * - 向导七步：环境检测 → 安装选项与协议同意 → 连接模式与渠道配置 → 下载校验安装 →
@@ -157,7 +157,7 @@
       if (method === 'native' && !f.localPackage) {
         const os = (f.os || '') + '/' + (f.arch || '');
         if (f.knownUnsupported) {
-          return '当前平台（' + os + '）暂不支持原生发行包一键部署，请选择「Docker 部署」或改用离线安装包。';
+          return '当前平台（' + os + '）暂不支持原生发行包部署，请选择「Docker 部署」或改用离线安装包。';
         }
       }
     }
@@ -186,10 +186,10 @@
     const id = String(f.channelId || 'snowluma-main');
     const url = base + '/webhooks/snowluma/' + id + '/<回调令牌>';
     if (f.mode === 'websocket-reverse') {
-      return '反向 WebSocket：Blora 自动监听上述路径的 WS 升级；一键部署会自动把完整含令牌的地址写入 SnowLuma wsClients。\n路径：' + url.replace(/^http/, 'ws');
+      return '反向 WebSocket：Blora 监听上述路径的 WS 升级；部署时会写入含令牌的完整地址到 SnowLuma wsClients。\n路径：' + url.replace(/^http/, 'ws');
     }
     if (f.mode === 'http-webhook') {
-      return 'HTTP 上报：SnowLuma httpClients 会向该地址 POST 事件并带 HMAC-SHA1 签名（X-Signature）。一键部署会自动写入完整配置。\n' + url;
+      return 'HTTP 上报：SnowLuma httpClients 会向该地址 POST 事件并带 HMAC-SHA1 签名（X-Signature）。部署时会写入完整配置。\n' + url;
     }
     if (f.mode === 'http-sse') {
       return 'HTTP SSE：Blora 调用 ' + 'http://127.0.0.1:' + (f.httpPort || 3000) + '/<action> 发送动作，并订阅 http://127.0.0.1:' + (f.httpPort || 3000) + '/_events 接收事件（自动支持重放游标）。';
@@ -272,7 +272,7 @@
       + '<div class="ba-connect-card__head"><strong>第 1 步 · 环境检测</strong></div>'
       + '<div class="ba-connect-detail__grid">'
       + '<span>操作系统 / 架构</span><span>' + escapeHtml((p.os || '?') + ' / ' + (p.arch || '?')) + '</span>'
-      + '<span>原生发行包支持</span><span>' + (p.nativeSupported === false ? '不支持（请选 Docker 或离线包）' : '支持一键下载发行包') + '</span>'
+      + '<span>原生发行包支持</span><span>' + (p.nativeSupported === false ? '不支持（请选 Docker 或离线包）' : '支持下载发行包') + '</span>'
       + '<span>系统 Node.js</span><span>' + (node.available ? escapeHtml('已安装 ' + node.version + '（Lite 版需 Node 24.22.1+ / 26.12.1+）') : '未检测到（完整版优先使用自带运行时或需安装 Node 24+）') + '</span>'
       + '<span>Docker</span><span>' + (docker.available ? '可用（可选择 Docker 部署）' : '未检测到 Docker') + '</span>'
       + '<span>当前已安装实例</span><span>' + (s.installed ? ('v' + escapeHtml(s.version || '?') + (s.running ? ' · 运行中' : ' · 已停止')) : '未安装') + '</span>'
@@ -282,7 +282,7 @@
       + field('OneBot HTTP 端口', 'httpPort', form.httpPort, { type: 'number', hint: (ports.http ? '端口当前被占用，将自动选择空闲端口' : 'http-sse / http-webhook 模式使用，默认 3000') })
       + field('OneBot WebSocket 端口', 'wsPort', form.wsPort, { type: 'number', hint: (ports.ws ? '端口当前被占用，将自动选择空闲端口' : 'websocket 模式使用，默认 3001') })
       + '</div>'
-      + '<p class="ba-settings-hint">SnowLuma 会把 QQ 原生会话转换为 OneBot v11 服务。Blora 负责下载/校验/配置与托管 SnowLuma 进程，随后自动创建对应的 Blora IM 渠道。</p>'
+      + '<p class="ba-settings-hint">SnowLuma 会把 QQ 原生会话转换为 OneBot v11 服务。Blora 负责下载、校验、配置与托管 SnowLuma 进程，随后自动创建对应的 Blora IM 渠道。</p>'
       + '</section>';
   }
 
@@ -307,7 +307,7 @@
       + field('Docker 镜像（Docker 模式使用）', 'dockerImage', f.dockerImage, { placeholder: 'motricseven7/snowluma' })
       + '</div>'
       + '<div class="ba-settings-consent-box">'
-      + '<h4>许可协议与合规提示</h4>'
+      + '<h4>许可协议</h4>'
       + '<p>SnowLuma 是独立第三方项目，采用<strong>源码可见非商业许可</strong>（非 OSI 开源许可），与腾讯/QQ 无隶属或授权关系。商业使用或公开发布修改版需事先取得书面授权。</p>'
       + '<p class="ba-settings-muted">协议原文：EULA.md · PRIVACY.md · LICENSE（<code>https://github.com/SnowLuma/SnowLuma</code>）</p>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="acceptEula"' + (f.acceptEula ? ' checked' : '') + '><span>我已阅读并同意 SnowLuma《最终用户许可协议》（EULA）</span></label>'
@@ -378,8 +378,8 @@
 
   function renderStepDownload(state) {
     return '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong>第 4 步 · 下载、SHA-256 校验与安全解压</strong></div>'
-      + '<p class="ba-settings-hint">Blora 将获取 SnowLuma 官方 Release 元数据，校验下载包的 SHA-256 摘要，并在独立 staging 目录安全解压（拒绝路径穿越和符号链接逃逸）后原子安装。</p>'
+      + '<div class="ba-connect-card__head"><strong>第 4 步 · 下载与校验安装</strong></div>'
+      + '<p class="ba-settings-hint">下载后校验 SHA-256，在临时目录解压并替换安装。</p>'
       + '</section>'
       + renderProgress(state);
   }
@@ -447,7 +447,7 @@
       + '<span>连接模式</span><span>' + escapeHtml(s.mode || f.mode) + '</span>'
       + '<span>OneBot 状态</span><span>' + (s.running ? 'SnowLuma 进程运行中' : 'SnowLuma 未运行') + '</span>'
       + '</div>'
-      + '<p class="ba-settings-hint">接下来可直接在 QQ 私聊机器人或群内 @ 机器人使用 Blora Agent。首次私聊的用户按你设置的策略完成配对审批（可在「IM 渠道 → 配对审批」中一键批准）。</p>'
+      + '<p class="ba-settings-hint">接下来可直接在 QQ 私聊机器人或群内 @ 机器人使用 Blora Agent。首次私聊的用户按你设置的策略完成配对审批（可在「IM 渠道 → 配对审批」批准）。</p>'
       + '<div class="ba-settings-actions">'
       + (webui ? '<button type="button" class="blora-button" data-variant="primary" data-sl-action="open-webui" data-url="' + escapeHtml(webui) + '">打开 SnowLuma WebUI</button>' : '')
       + '<button type="button" class="blora-button" data-variant="outline" data-sl-action="goto-channels">前往 Blora 渠道管理</button>'
@@ -473,7 +473,7 @@
     if (step === 1 || step === 2 || step === 3) {
       nav = '<div class="ba-settings-sticky-bar">'
         + (step > 1 ? '<button type="button" class="blora-button" data-variant="outline" data-sl-action="prev-step">上一步</button>' : '<button type="button" class="blora-button" data-variant="ghost" data-sl-action="back-panel">取消并返回</button>')
-        + '<button type="button" class="blora-button" data-variant="primary" data-sl-action="next-step">' + (step === 3 ? '开始一键部署' : '下一步') + '</button>'
+        + '<button type="button" class="blora-button" data-variant="primary" data-sl-action="next-step">' + (step === 3 ? '安装并配置' : '下一步') + '</button>'
         + '</div>';
     } else if (step === 4) {
       nav = '<div class="ba-settings-sticky-bar">'
@@ -507,7 +507,7 @@
     const installed = Boolean(s.installed);
     const busy = Boolean(state.panelBusy);
     const actions = [];
-    actions.push('<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-sl-action="open-wizard">' + (installed ? '重新配置 / 安装向导' : '一键部署 SnowLuma 向导') + '</button>');
+    actions.push('<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-sl-action="open-wizard">' + (installed ? '重新配置 / 安装向导' : '安装 SnowLuma') + '</button>');
     if (installed) {
       actions.push('<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="process-start"' + (busy || running ? ' disabled' : '') + '>启动</button>');
       actions.push('<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="process-stop"' + (busy || !running ? ' disabled' : '') + '>停止</button>');
@@ -537,7 +537,7 @@
 
     return '<div class="ba-sl-panel" data-sl-panel>'
       + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">SnowLuma（QQ OneBot v11）部署与管理</h3>'
-      + '<p class="ba-settings-muted">直接在 Blora Agent 内一键下载、校验、安装并托管 SnowLuma，自动写入 OneBot 网络配置与 Blora 渠道。</p></div>'
+      + '<p class="ba-settings-muted">在 Blora Agent 内安装并托管 SnowLuma，同时写入 OneBot 配置和 Blora 渠道。</p></div>'
       + '<div class="ba-settings-actions">'
       + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="refresh-status">' + (state.loading ? starHtml() + ' ' : '') + '刷新</button>'
       + '</div></div>'

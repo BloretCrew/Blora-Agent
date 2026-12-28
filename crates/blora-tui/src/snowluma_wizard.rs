@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! SnowLuma 一键部署完整图形化向导（7 步）与部署管理面板（嵌入 `/settings` 渠道分页）。
+//! SnowLuma 部署图形化向导（7 步）与部署管理面板（嵌入 `/settings` 渠道分页）。
 //!
 //! 与 Web 端向导一致的步骤：
 //! 1 环境检测 → 2 安装选项与协议 → 3 连接配置 → 4 下载安装 → 5 启动就绪 → 6 QQ 接入 → 7 完成。
@@ -404,7 +404,7 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
     match action {
         SlAction::Next => {
             if state.sl_wizard.step == 3 {
-                "开始一键部署并继续 →".to_owned()
+                "继续部署 →".to_owned()
             } else {
                 "下一步 →".to_owned()
             }

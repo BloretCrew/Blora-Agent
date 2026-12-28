@@ -227,7 +227,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ChannelsCommands,
     },
-    /// SnowLuma 一键部署、进程托管与升级回滚（QQ OneBot v11）。
+    /// SnowLuma 部署、进程托管与升级回滚（QQ OneBot v11）。
     Snowluma {
         #[command(subcommand)]
         command: SnowlumaCommands,
@@ -302,7 +302,7 @@ pub(crate) enum UpdateCommands {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SnowlumaCommands {
-    /// 一键下载、校验、安装、配置并启动 SnowLuma 与 Blora 渠道。
+    /// 下载、校验、安装、配置并启动 SnowLuma 与 Blora 渠道。
     Deploy {
         /// 连接模式：websocket / websocket-reverse / http-sse / http-webhook。
         #[arg(long)]
@@ -684,7 +684,7 @@ pub(crate) struct AddChannelArgs {
     /// 环境/站点：飞书填 feishu 或 lark；QQ 填 sandbox 启用沙箱（默认正式环境）。
     #[arg(long)]
     pub(crate) domain: Option<String>,
-    /// 飞书扫码免填 App ID 一键创建并授权应用（需要 daemon 运行）。
+    /// 飞书扫码创建并授权应用，免填 App ID（需要 daemon 运行）。
     #[arg(long)]
     pub(crate) qr: bool,
     /// 企业微信 AI Bot 的 botId（也可用 BLORA_WECOM_BOT_ID）。
@@ -717,13 +717,13 @@ pub(crate) struct AddChannelArgs {
     /// SnowLuma 连接模式：websocket / websocket-reverse / http-sse / http-webhook。
     #[arg(long)]
     pub(crate) connection_mode: Option<String>,
-    /// SnowLuma 一键部署本机实例并自动配置该渠道（需要 daemon 运行）。
+    /// 部署 SnowLuma 本机实例并自动配置该渠道（需要 daemon 运行）。
     #[arg(long)]
     pub(crate) deploy: bool,
-    /// SnowLuma 一键部署包类型：full（完整版）或 lite（Lite 版）。
+    /// SnowLuma 部署包类型：full（完整版）或 lite（Lite 版）。
     #[arg(long, value_parser = ["full", "lite"])]
     pub(crate) flavor: Option<String>,
-    /// 一键部署前确认同意 SnowLuma 的 EULA 与隐私政策。
+    /// 部署前确认同意 SnowLuma 的 EULA 与隐私政策。
     #[arg(long = "yes-consent")]
     pub(crate) yes_consent: bool,
     /// 本地 SnowLuma 压缩包路径（离线安装）。

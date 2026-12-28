@@ -79,7 +79,7 @@ test('settings page integrates snowluma platform, form, and deploy section', () 
     items: [],
   });
   assert.ok(formHtml.includes('data-field="connectionMode"'));
-  assert.ok(formHtml.includes('一键部署与图形化向导'));
+  assert.ok(formHtml.includes('部署向导'));
 
   const body = settings.renderBody({ section: 'snowluma', snowluma: { mode: 'panel', status: {}, logs: [] } });
   assert.ok(body.includes('data-sl-panel'));

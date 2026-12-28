@@ -452,7 +452,7 @@ fn build_add_config(
     cfg.validate(true).map_err(|err| {
         let example = match args.platform.as_str() {
             PLATFORM_FEISHU => {
-                "示例：blora channels add feishu --app-id <cli_xxx> --app-secret <secret> [--domain lark]（或加 --qr 扫码一键建应用）"
+                "示例：blora channels add feishu --app-id <cli_xxx> --app-secret <secret> [--domain lark]（或加 --qr 扫码建应用）"
             }
             PLATFORM_WECOM => {
                 "示例：blora channels add wecom --bot-id <bot_id> --secret <secret>"
@@ -464,7 +464,7 @@ fn build_add_config(
                 "示例：blora channels add qq --app-id <AppID> --app-secret <AppSecret> [--group-policy mention] [--domain sandbox]"
             }
             PLATFORM_SNOWLUMA => {
-                "示例：blora channels add snowluma --token <accessToken> [--connection-mode websocket] [--websocket-url ws://127.0.0.1:3001/]，或加 --deploy --yes-consent 一键部署"
+                "示例：blora channels add snowluma --token <accessToken> [--connection-mode websocket] [--websocket-url ws://127.0.0.1:3001/]，或加 --deploy --yes-consent 直接部署"
             }
             _ => "示例：blora channels add <platform> --id <id>",
         };
@@ -486,7 +486,7 @@ fn add_channel(
         }
         if args.qr {
             return Err(
-                "SnowLuma 不支持扫码登录；请使用 --token <accessToken> 或 --deploy 一键部署".into(),
+                "SnowLuma 不支持扫码登录；请使用 --token <accessToken> 或 --deploy 部署".into(),
             );
         }
     }

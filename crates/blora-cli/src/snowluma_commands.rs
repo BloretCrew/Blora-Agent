@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! `blora snowluma …`：SnowLuma 一键部署、状态与生命周期管理。
+//! `blora snowluma …`：SnowLuma 部署、状态与生命周期管理。
 
 use crate::cli_schema::SnowlumaCommands;
 use blora_tui::daemon_client::DaemonClient;
@@ -312,7 +312,7 @@ pub(crate) fn deploy_for_channel(
         .get("id")
         .and_then(Value::as_str)
         .ok_or("部署接口未返回任务 ID")?;
-    println!("已提交 SnowLuma 一键部署任务（ID: {job_id}），正在等待完成…");
+    println!("已提交 SnowLuma 部署任务（ID: {job_id}），正在等待完成…");
     let done = wait_for_job(&client, job_id, 240)?;
     println!("SnowLuma 渠道 {id} 已部署并启动。");
     if let Some(webui) = done.pointer("/detail/webuiUrl").and_then(Value::as_str) {

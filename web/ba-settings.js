@@ -27,7 +27,7 @@
       label: '飞书 / Lark',
       badge: '飞',
       tone: '#3370ff',
-      desc: '支持扫码一键创建应用（自动识别 feishu/lark），流式编辑与卡片按钮审批。',
+      desc: '扫码创建应用（自动识别 feishu/lark），支持流式编辑与卡片审批。',
     },
     wecom: {
       label: '企业微信 AI Bot',
@@ -51,7 +51,7 @@
       label: 'SnowLuma (QQ OneBot)',
       badge: 'SL',
       tone: '#7c5cff',
-      desc: '通过 SnowLuma 把 QQ 原生会话转换为 OneBot v11；支持四种连接模式，可一键部署与完整图形化向导。',
+      desc: '通过 SnowLuma 把 QQ 原生会话转换为 OneBot v11；支持四种连接模式和内置安装向导。',
     },
   };
 
@@ -555,7 +555,7 @@
       {
         platform: 'feishu',
         buttons: [
-          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="start-qr" data-kind="feishu">扫码一键建应用</button>',
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="start-qr" data-kind="feishu">扫码建应用</button>',
           '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pick-manual" data-platform="feishu">手填 App ID</button>',
         ],
       },
@@ -580,7 +580,7 @@
       {
         platform: 'snowluma',
         buttons: [
-          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">一键部署与向导（推荐）</button>',
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">部署向导（推荐）</button>',
           '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pick-manual" data-platform="snowluma">手动填写 OneBot</button>',
         ],
       },
@@ -631,7 +631,7 @@
     return fieldText(label, field, formValue, {
       type: 'password',
       placeholder: hasPreview ? ('已配置（' + preview + '），留空保持不变') : '输入后保存',
-      hint: hint || (hasPreview ? '安全提示：已保存的密钥不会回显明文；只有填入新值才会覆盖。' : '密钥将以 0600 权限保存在本机。'),
+      hint: hint || (hasPreview ? '已保存的密钥不回显；填入新值才会覆盖。' : '密钥将以 0600 权限保存在本机。'),
     });
   }
 
@@ -662,7 +662,7 @@
         break;
       case 'feishu':
         credFields = '<div class="ba-settings-inline-banner">没有现成应用？直接'
-          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="feishu"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码一键创建并授权</button>'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="feishu"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码创建并授权</button>'
           + '</div>'
           + '<div class="ba-settings-form-grid">'
           + fieldText('App ID', 'appId', f.appId, { placeholder: 'cli_xxxxxxxx' })
@@ -690,7 +690,7 @@
         break;
       case 'snowluma':
         credFields = '<div class="ba-settings-inline-banner">还没有部署 SnowLuma？'
-          + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">一键部署与图形化向导</button>'
+          + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">部署向导</button>'
           + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="switch-section" data-section="snowluma">管理已部署实例</button></div>'
           + '<div class="ba-settings-form-grid">'
           + '<label class="ba-settings-field"><span class="ba-settings-label">连接模式 *</span><select class="blora-input" data-field="connectionMode">'
@@ -729,7 +729,7 @@
       qqPermissionsSection = '<section class="ba-settings-card ba-settings-form-section" data-qq-permissions>'
         + '<div class="ba-connect-card__head"><strong>QQ 平台权限</strong></div>'
         + renderPermissionList(perms)
-        + '<p class="ba-settings-hint">权限由 QQ 开放平台网关与群设置决定；未开通时会自动降级，不影响群聊/单聊基础能力。在 q.qq.com 申请或调整群设置后，重启渠道即可重新探测。</p>'
+        + '<p class="ba-settings-hint">权限由 QQ 开放平台网关和群设置决定；未开通时会降级到基础群聊/单聊。在 q.qq.com 申请或调整群设置后，重启渠道即可重新探测。</p>'
         + '</section>';
     }
 
@@ -784,7 +784,7 @@
   function renderQrHtml(state) {
     const qr = state.qr || {};
     const isWx = qr.kind === 'weixin';
-    const title = isWx ? '微信扫码登录' : '飞书扫码一键创建应用';
+    const title = isWx ? '微信扫码登录' : '飞书扫码创建应用';
     const done = qr.status === 'confirmed';
     const failed = qr.status === 'failed' || qr.status === 'expired';
     let statusLabel = '等待扫码…';
@@ -827,7 +827,7 @@
           + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="copy-qr-url">复制扫码链接</button>'
           + (failed ? '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="retry-qr">重新生成二维码</button>' : '')
           + '</div>'
-          + '<p class="ba-settings-hint">二维码在本地由 daemon 生成，扫码链接不会发送给任何第三方服务。</p>'
+          + '<p class="ba-settings-hint">二维码由本机 daemon 生成。</p>'
         : (!done && !failed ? '<p>' + starHtml() + ' 正在准备二维码…</p>' : ''))
       + '</div></div>';
   }
@@ -949,7 +949,7 @@
     }).join('');
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">配对与授权</h3><p class="ba-settings-muted">新用户私聊机器人时会收到 8 位配对码。你可以在这里一键批准待批用户，或凭配对码批准。</p></div>'
+      + '<div><h3 class="ba-settings-heading">配对与授权</h3><p class="ba-settings-muted">新用户私聊机器人时会收到 8 位配对码。在这里批准待批用户，或凭配对码批准。</p></div>'
       + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">刷新</button>'
       + '</div>'
       + renderNotice(state)

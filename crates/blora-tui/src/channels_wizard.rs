@@ -1191,8 +1191,14 @@ impl ChannelsState {
     pub(crate) fn animating(&self) -> bool {
         let sl_busy = self.screen == ChannelsScreen::Deploy
             && (self.sl_wizard.testing
-                || self.sl_wizard.job.get("state").and_then(serde_json::Value::as_str) == Some("running"));
-        sl_busy || self.loading
+                || self
+                    .sl_wizard
+                    .job
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("running"));
+        sl_busy
+            || self.loading
             || self.busy
             || (self.screen == ChannelsScreen::Qr
                 && matches!(
@@ -1249,7 +1255,7 @@ impl ChannelsState {
                     menu.push((DetailItem::QrLogin, "微信扫码登录 / 重新扫码"));
                 }
                 PLATFORM_FEISHU => {
-                    menu.push((DetailItem::QrLogin, "飞书扫码一键建应用"));
+                    menu.push((DetailItem::QrLogin, "飞书扫码建应用"));
                 }
                 _ => {}
             }
@@ -2233,7 +2239,7 @@ fn choose_platform(dialog: &mut ChannelsState, index: usize, client: Option<&Dae
             dialog.deploy_mode = "websocket".to_owned();
             dialog.deploy_flavor = "full".to_owned();
             dialog.deploy_consent = false;
-            dialog.status = "选择 SnowLuma 接入方式（推荐一键部署）".to_owned();
+            dialog.status = "选择 SnowLuma 接入方式（推荐部署向导）".to_owned();
         }
         Some(platform) => open_new_edit_form(dialog, platform, EditReturn::AddPlatform),
         None => {}
@@ -3126,10 +3132,7 @@ pub(crate) fn handle_channels_key(
     ChannelsInputOutcome::Consumed
 }
 
-fn start_snowluma_deploy(
-    dialog: &mut ChannelsState,
-    client: Option<&DaemonClient>,
-) {
+fn start_snowluma_deploy(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     dialog.sl_wizard.default_mode = dialog.deploy_mode.clone();
     dialog.sl_wizard.panel_mode = false;
     dialog.sl_wizard.step = 1;
@@ -3138,8 +3141,14 @@ fn start_snowluma_deploy(
     dialog.sl_wizard.notice = None;
     dialog.sl_wizard.job = serde_json::Value::Null;
     dialog.sl_wizard.field_cache.clear();
-    dialog.sl_wizard.field_cache.insert("flavor".into(), dialog.deploy_flavor.clone());
-    dialog.sl_wizard.field_cache.insert("snowluma_mode".into(), dialog.deploy_mode.clone());
+    dialog
+        .sl_wizard
+        .field_cache
+        .insert("flavor".into(), dialog.deploy_flavor.clone());
+    dialog
+        .sl_wizard
+        .field_cache
+        .insert("snowluma_mode".into(), dialog.deploy_mode.clone());
     let status = dialog.deploy_status.clone();
     dialog.sl_wizard.fields = crate::snowluma_wizard::initial_step1_fields(&status);
     // Seed cached mode/flavor into step 1 fields for carry-over.
@@ -3187,14 +3196,21 @@ fn handle_snowluma_mode_key(
         KeyCode::Esc => return step_back(dialog),
         KeyCode::Enter => match dialog.platform_cursor {
             0 | 1 => {
-                dialog.deploy_flavor = if dialog.platform_cursor == 1 { "lite".to_owned() } else { "full".to_owned() };
+                dialog.deploy_flavor = if dialog.platform_cursor == 1 {
+                    "lite".to_owned()
+                } else {
+                    "full".to_owned()
+                };
                 start_snowluma_deploy(dialog, client);
             }
             _ => open_snowluma_manual_form(dialog),
         },
         _ if plain_char(key, 'm') => {
             let modes = ["websocket", "websocket-reverse", "http-sse", "http-webhook"];
-            let cur = modes.iter().position(|m| *m == dialog.deploy_mode).unwrap_or(0);
+            let cur = modes
+                .iter()
+                .position(|m| *m == dialog.deploy_mode)
+                .unwrap_or(0);
             dialog.deploy_mode = modes[(cur + 1) % modes.len()].to_owned();
         }
         _ if plain_char(key, 'o') => {
@@ -3471,7 +3487,10 @@ fn run_quick_action(
     if settings.channels.screen == ChannelsScreen::Deploy {
         let key = match action {
             ChannelsQuick::Save => KeyEvent::new(
-                if settings.channels.sl_wizard.panel_mode || settings.channels.sl_wizard.text_editing || settings.channels.sl_wizard.step <= 3 {
+                if settings.channels.sl_wizard.panel_mode
+                    || settings.channels.sl_wizard.text_editing
+                    || settings.channels.sl_wizard.step <= 3
+                {
                     KeyCode::Enter
                 } else {
                     KeyCode::Char('n')
