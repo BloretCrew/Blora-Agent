@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const sl = require('./ba-snowluma.js');
+const settings = require('./ba-settings.js');
+
+test('ba-snowluma uses star spinner and renders all seven wizard steps', () => {
+  assert.deepEqual(sl.STAR_SEQUENCE, settings.STAR_SEQUENCE);
+  const baseStatus = {
+    installed: false,
+    running: false,
+    platform: { os: 'linux', arch: 'x86_64', nativeSupported: true },
+    node: { available: true, version: 'v24.22.1' },
+    docker: { available: true },
+    ports: { webui: false, http: false, ws: false },
+    webuiUrl: 'http://127.0.0.1:5099',
+    webuiPassword: 'BaAbcdefgh123#xyz',
+  };
+  for (let step = 1; step <= 7; step += 1) {
+    const html = sl.renderBody({
+      mode: 'wizard',
+      step,
+      form: sl.initialForm(),
+      status: baseStatus,
+      job: { state: 'completed', progress: 100, message: '完成' },
+      logs: ['SnowLuma starting'],
+      testResult: { ok: true, hint: '已连接' },
+    });
+    assert.ok(html.includes('ba-sl-wizard'), 'step ' + step + ' renders wizard');
+    assert.ok(!/[⠋-⣿]/u.test(html), 'step ' + step + ' has no braille spinner');
+  }
+});
+
+test('snowluma install payload and step validation enforce consent and fields', () => {
+  const form = sl.initialForm();
+  assert.ok(sl.validateWizardStep(2, form).includes('同意'));
+  form.acceptEula = true;
+  form.acceptPrivacy = true;
+  assert.equal(sl.validateWizardStep(2, form), null);
+  assert.ok(sl.validateWizardStep(3, Object.assign({}, form, { token: 'short' })).includes('16'));
+  const payload = sl.buildInstallPayload(Object.assign(form, {
+    mode: 'http-webhook',
+    channelId: 'sl-qq',
+    httpPort: 3123,
+    groupPolicy: 'mention',
+    localPackage: '/tmp/snowluma.tar.gz',
+  }));
+  assert.equal(payload.mode, 'http-webhook');
+  assert.equal(payload.channelId, 'sl-qq');
+  assert.equal(payload.httpPort, 3123);
+  assert.equal(payload.localPackage, '/tmp/snowluma.tar.gz');
+  assert.equal(payload.acceptEula, true);
+  assert.equal(payload.acceptPrivacy, true);
+  assert.equal(payload.token, null);
+});
+
+test('settings page integrates snowluma platform, form, and deploy section', () => {
+  assert.ok(settings.PLATFORMS.snowluma);
+  assert.equal(settings.normalizeOpenArg('snowluma'), 'snowluma');
+  const picker = settings.renderAddPickerHtml();
+  assert.ok(picker.includes('data-platform="snowluma"'));
+  assert.ok(picker.includes('snowluma-wizard'));
+
+  const form = settings.emptyForm('snowluma', 'sl-1');
+  form.token = 'tok1234567890abcdef';
+  const payload = settings.buildChannelPayload(form);
+  assert.equal(payload.platform, 'snowluma');
+  assert.equal(payload.token, 'tok1234567890abcdef');
+  assert.equal(payload.connectionMode, 'websocket');
+
+  const formHtml = settings.renderFormHtml({
+    form,
+    formIsEdit: false,
+    formPreviews: { snowluma: 'tok1…cdef' },
+    items: [],
+  });
+  assert.ok(formHtml.includes('data-field="connectionMode"'));
+  assert.ok(formHtml.includes('一键部署与图形化向导'));
+
+  const body = settings.renderBody({ section: 'snowluma', snowluma: { mode: 'panel', status: {}, logs: [] } });
+  assert.ok(body.includes('data-sl-panel'));
+  const nav = settings.renderNav({ section: 'snowluma', pairing: { pending: [] } });
+  assert.ok(nav.includes('data-section="snowluma"'));
+});

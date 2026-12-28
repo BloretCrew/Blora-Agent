@@ -1,8 +1,8 @@
-# IM 渠道接入（微信、飞书、企业微信、iMessage、QQ）
+# IM 渠道接入（微信、飞书、企业微信、iMessage、QQ、SnowLuma）
 
 Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/channels/`），把外部聊天消息接入与本地 TUI/Web 相同的 **Agent 模式**（`Mode::Agent`）运行时：渠道里的每条会话都会创建真实的 Blora Agent 会话，复用工具执行、权限策略、待审批确认与 `ask_user` 提问能力。
 
-当前支持五个官方/原生平台，后续平台（Telegram、Discord、Slack、钉钉、WhatsApp Cloud 等）可在 `crates/blora-server/src/channels/platforms/mod.rs` 工厂中按同一 `ChannelAdapter` trait 扩展：
+当前支持六个平台（微信、飞书、企微、iMessage、QQ 官方、SnowLuma OneBot），后续平台（Telegram、Discord、Slack、钉钉、WhatsApp Cloud 等）可在 `crates/blora-server/src/channels/platforms/mod.rs` 工厂中按同一 `ChannelAdapter` trait 扩展：
 
 | 平台 | 渠道 `platform` 标识 | 连接方式 | 公网入站要求 | 主要能力 |
 | --- | --- | --- | --- | --- |
@@ -11,6 +11,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 企业微信 AI Bot | `wecom` | 官方 WebSocket（WSS）长连接 | 不需要 | `bot_id`/`secret` 订阅、Markdown 回复、被动回复优先 + 主动发送降级、限流保护 |
 | iMessage | `bluebubbles` | BlueBubbles Server REST + 自动注册 webhook | BlueBubbles 所在 Mac 需能访问回调地址（本机回环即可，跨机用局域网/Tailscale 地址） | 自动注册与退出注销 webhook、气泡拆段、配对审批、可选 typing/已读回执 |
 | QQ 机器人（官方开放平台） | `qq` | 官方 WebSocket 网关长连接（基础 intent `1<<25`，默认探测 `1<<24`/`1<<26` 扩展事件并在无权限时自动降级）+ 官方 OpenAPI REST | 不需要公网回调，但 QQ 后台需配置服务器公网出口 IP 白名单 | QQ 群聊 @机器人（`GROUP_AT_MESSAGE_CREATE`）、QQ 单聊私聊（`C2C_MESSAGE_CREATE`）、群成员变动/入群申请事件、消息按钮/快捷菜单互动回调、AppID/AppSecret 换取 `access_token` 并自动刷新、沙箱开关、单聊“输入中”状态 |
+| SnowLuma（QQ OneBot v11） | `snowluma` | 支持全部四种 OneBot 连接模式：正向 WebSocket（`wsServers`）、反向 WebSocket（`wsClients`）、HTTP + SSE、HTTP + 事件上报（`httpClients`） | 正向 WS / HTTP+SSE 不需要入站；反向 WS / 上报可配独立 `webhookListen` | **可在 Blora 内一键部署与完整图形化向导**（下载校验/进程托管/自动写配置/升级回滚/卸载）；QQ 私聊、群聊 @ 与全量群消息感知、临时会话、引用/@、图片/语音/视频/文件、JSON/XML/合并转发卡片，兼容 QQ 群聊 Group 模式 |
 
 ## 核心行为
 
@@ -69,6 +70,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 企业微信 | `BLORA_WECOM_BOT_ID`、`BLORA_WECOM_SECRET` |
 | BlueBubbles | `BLORA_BLUEBUBBLES_SERVER_URL`、`BLORA_BLUEBUBBLES_PASSWORD` |
 | QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改）、`BLORA_QQ_TOKEN_URL`（可选，单独覆盖凭证接口地址）、`BLORA_QQ_EXTRA_INTENTS`（可选，默认 `group_member,interaction`；设 `none` 关闭扩展事件探测） |
+| SnowLuma | `BLORA_SNOWLUMA_TOKEN`、`BLORA_SNOWLUMA_BASE_URL`、`BLORA_SNOWLUMA_WEBSOCKET_URL`、`BLORA_SNOWLUMA_CONNECTION_MODE`（`websocket`/`websocket-reverse`/`http-sse`/`http-webhook`） |
 
 ## 使用入口
 
@@ -96,6 +98,15 @@ blora channels add wecom --bot-id <botId> --secret <secret>
 blora channels add qq --app-id <AppID> --app-secret <AppSecret> --group-policy mention
 # QQ 沙箱环境联调（domain=sandbox）：
 # blora channels add qq --app-id <AppID> --app-secret <AppSecret> --domain sandbox --group-policy mention
+
+# SnowLuma（QQ OneBot v11）：一键部署（需 --yes-consent 同意其 EULA 与隐私政策）
+blora snowluma deploy --yes-consent
+blora channels add snowluma --deploy --yes-consent
+# SnowLuma 托管管理：status / start / stop / restart / upgrade / rollback / logs / uninstall
+blora snowluma status
+# 已有 SnowLuma 实例手动添加：
+blora channels add snowluma --token <accessToken> --connection-mode websocket --websocket-url ws://127.0.0.1:3001/
+# http-sse / http-webhook / websocket-reverse 模式详见 docs/operations/snowluma-deploy.md
 
 # iMessage（BlueBubbles Server 需运行在一台 Mac 上）
 blora channels add bluebubbles --server-url http://127.0.0.1:1234 --password <密码>
@@ -137,7 +148,7 @@ blora channels groups revoke <渠道ID> <群ID>
   - **渠道列表**：每行一个渠道，显示状态标记（在线 `●`、停止 `○`、异常 `!`、连接中用星动画）、名称/平台与状态摘要；QQ 渠道行尾额外显示平台权限摘要（如「权限 X 可用 · Y 不可用 · Z 未检测」）。`↑↓`（或 `j`/`k`、鼠标点击）选择，`Enter` 打开该渠道的「管理菜单」，底部只显示一行当前可用的按键提示。
   - **管理菜单（`Detail`）**：上方显示脱敏摘要（平台、名称、平台权限摘要、权限模式、私聊/群策略、工作区、密钥预览），下方是纵向菜单项：「启动渠道 / 停止渠道」「编辑配置」「重新扫码 / 扫码建应用」（按平台显示）「查看平台权限」（QQ 或有权限数据的渠道）「配对与授权管理」「删除渠道」「返回列表」。删除会进入二次确认菜单，默认选中「取消」。
   - **平台权限列表页（`Permissions`）**：在详情菜单选择「查看平台权限」进入，逐项展示状态图标与标签（`✓` 可用、`✕` 不可用、`?` 未检测、`—` 已关闭）、中文名称、权限码与底部选中项详情；`↑↓` 浏览、`r` 刷新、`Esc` 返回详情。
-  - **新增渠道**：按 `a`（或点底部「+ 新增渠道」）出现 5 个平台的简明选择页；微信直接进扫码二维码页，飞书先选「扫码一键创建（推荐）」或「手动填写凭证」，企微/iMessage/QQ 进入精简表单。
+  - **新增渠道**：按 `a`（或点底部「+ 新增渠道」）出现 6 个平台的简明选择页；微信直接进扫码二维码页，飞书先选「扫码一键创建（推荐）」或「手动填写凭证」，企微/iMessage/QQ 进入精简表单。
   - **精简编辑表单**：默认只显示名称、ID、工作区、权限模式、私聊策略、群聊开关和该平台核心凭证等少量常用字段（「群聊开关」只区分关闭/开启，具体哪些群能用统一去「群权限」页设置）；白名单等兼容项收在默认折叠的「高级设置（白名单与兼容选项，一般不用改）」里。`Enter` 编辑当前文本字段（再次 `Enter` 确认输入），`Ctrl+S` 保存并热应用。密钥留空即保持原值，绝不把掩码当新值提交。
   - **内嵌二维码**：Unicode 半块大二维码（自带白边）+ 统一星动画 `spinner(tick)` 与中文状态提示；过期自动刷新，成功后自动刷新列表并显示「渠道添加成功」。
   - **群权限页（图形化开关）**：列表页按 `g` 或点底部「群权限」进入，每个群一张双行卡片：
@@ -159,7 +170,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
   - 斜杠命令 `/settings`（或 `/channels`、`/im`，直接进入 IM 渠道分类）。
 - **渠道列表页**：每个渠道一张卡片，实时显示状态胶囊（运行中 / 启动中·带星动画 / 重连中 / 异常原因 / 已停止）、脱敏账号与密钥预览、权限与私聊/群聊策略摘要，卡片上直接提供「编辑」「启动/停止」「重启」「重新扫码」「配对」「删除」按钮。QQ 渠道卡片还显示「平台权限」摘要与「查看权限」展开区，可展开查看全部可用/不可用/未检测/已关闭权限及详情。
   - **状态无感自动刷新**：列表与配对页每 5 秒后台静默拉取一次状态；当渠道卡片集合未变化时**只就地更新状态胶囊、异常文案、权限摘要与已展开权限面板、不重绘按钮**，展开状态在刷新间保持，且鼠标正在页面上移动/点击或窗口在后台标签页时自动暂停，不打扰操作。
-- **添加渠道**：点击右上角「＋ 添加渠道」进入五平台卡片选择页（微信、飞书、企业微信、iMessage、QQ 官方机器人），扫码渠道一键进入二维码页，其余进入分区表单；QQ 表单提供 AppID、AppSecret（密码框留空保留原值）与「沙箱环境调试」勾选项。
+- **添加渠道**：点击右上角「＋ 添加渠道」进入六平台卡片选择页（微信、飞书、企业微信、iMessage、QQ 官方机器人、SnowLuma），扫码渠道一键进入二维码页，其余进入分区表单；QQ 表单提供 AppID、AppSecret（密码框留空保留原值）与「沙箱环境调试」勾选项。
 - **扫码二维码**：由后端用本地 `qrcode` crate 生成 **SVG** 返回（`qrSvg` 字段，附带原始 `qrUrl` 与复制链接按钮），280px 白底卡片内嵌展示，绝不经第三方二维码服务；二维码下方显示**有效期倒计时与剩余进度条**，状态每 2s 轮询更新，二维码刷新后倒计时同步重置，成功后自动刷新列表并返回。
 - **编辑表单**：按「基础信息 / 接入凭证 / 权限与访问策略」三张卡片分组（QQ 渠道在「接入凭证」下方额外显示只读「QQ 平台权限」卡片）；密钥输入框为密码类型（可点「显示」临时查看新输入内容），编辑时占位提示已有的脱敏预览，**留空提交 null 由后端保留原密钥**，不会把掩码当新密钥写回。`open` 策略未勾选「允许所有用户」时前端会拦截并高亮该勾选框、平滑滚动到对应位置；勾选后高亮自动消除。群策略下方按平台给出策略建议提示（如微信 iLink 以私聊为主、BlueBubbles 群 GUID 需含 `;+;` 完整填写）。
 - **配对审批**：支持在待批准卡片上一键「批准该用户」，或在顶部选择渠道输入 8 位配对码批准；已授权用户可随时「撤销授权」。点击某张渠道卡片的「配对」按钮会**自动按该渠道筛选配对记录**，顶部提示条可点「显示全部」一键清除筛选。
@@ -183,6 +194,8 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
 | POST / GET | `/api/channels/weixin/qr/start`、`/api/channels/weixin/qr/{loginId}` | 微信扫码登录状态机（支持 `scaned_but_redirect` 跳转、过期自动刷新二维码、超时上限） |
 | POST / GET | `/api/channels/feishu/onboard/start`、`/api/channels/feishu/onboard/{loginId}` | 飞书扫码一键建应用（`init`/`begin`/`poll`，识别 `tenant_brand` 自动选 `lark`/`feishu`，自动写入扫码人 `open_id` 到初始 `allowedUsers`） |
 
+- **SnowLuma 部署 API**：`/api/snowluma/deploy/*`（安装/查询/取消/启停/升级/回滚/卸载/日志/测试连接，见 `docs/operations/snowluma-deploy.md`）。
+- **SnowLuma 回调**（`/webhooks/snowluma/{channel_id}/{token}`）：支持 GET WebSocket 升级（反向 WS）与 POST 事件上报；路径 token 为 `hex(HMAC_SHA256(accessToken,"snowluma-webhook"))`，上报若带 `X-Signature` 则校验 `sha1=HMAC_SHA1(accessToken, body)`。
 - **BlueBubbles 回调**（`/webhooks/bluebubbles/{channel_id}/{token}`）：不经过 Bearer 鉴权，但路径 `token` 必须常量时间等于 `hex(HMAC_SHA256(password, "bluebubbles-webhook"))`，错误返回 401；body 上限 1MB（超限 413）；响应带 `Cache-Control: no-store` 且不落完整 URI 日志。渠道启动时自动在 BlueBubbles Server 注册回调 URL（复用相同 URL、清理指向本渠道旧 token 或含明文 `password=` 的历史 webhook），停止或删除渠道时自动 `DELETE` 注销。若配置了 `webhookListen`，会额外起一个只含 webhook 与健康检查路由的独立 HTTP 监听。
 
 ## 各平台配置步骤与已知限制
@@ -262,6 +275,16 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - WS 关闭码 `4013` / `4014`：基础群聊/单聊事件权限未开通（若仅扩展 intent `1<<24`/`1<<26` 被拒，Blora 会自动降级到 `1<<25` 并继续运行，只在日志与渠道状态 `lastError` 中提示到 q.qq.com 申请；只有基础 intent 也被拒绝时才停止自动重连并给出中文指引）。
    - WS 关闭码 `4914` / `4915`：机器人已下架仅沙箱可用（勾选沙箱环境）/ 已被封禁（去 q.qq.com 查看处罚）。
    - 频道场景兼容：代码也能解析 `AT_MESSAGE_CREATE` / `DIRECT_MESSAGE_CREATE` 并回复到 `/channels/{channel_id}/messages`，但默认不订阅频道 intent；需要时可自行扩展 intents。
+
+### SnowLuma（`snowluma`）
+
+SnowLuma 通过 OneBot v11 把 QQ 原生客户端会话接入 Blora，支持 QQ 数字群号与 QQ 号直接作为会话 ID（无需官方开放平台 OpenID 映射），并支持**一键部署**和**手动连接已有实例**两种路径：
+
+- **一键部署与完整图形化向导**：Web 设置左侧「SnowLuma 部署」提供 7 步图形向导（环境检测 → 安装选项与 EULA/隐私政策同意 → 连接模式与渠道配置 → 下载 SHA-256 校验与安全解压 → 启动与 WebUI 密码展示 → QQ 登录与 OneBot 测试 → 完成），并在管理面板提供启停、升级/回滚、日志与卸载。Blora 会托管 SnowLuma 子进程（或使用 Docker），自动生成符合 SnowLuma schema 的 `config/onebot.json` 和对应 Blora 渠道。详细说明见 [`docs/operations/snowluma-deploy.md`](snowluma-deploy.md)。
+- **四种连接模式**：`websocket`（连 SnowLuma `wsServers`）、`websocket-reverse`（SnowLuma `wsClients` 连 Blora 回调路径）、`http-sse`（HTTP 动作 + `<base>/_events` 事件流，支持游标重放）、`http-webhook`（HTTP 动作 + `httpClients` POST 事件上报，校验 HMAC-SHA1 签名）。
+- **群聊与私聊**：支持好友私聊、群临时会话（自动带 `group_id`）、群聊 @ 机器人（`mentioned_bot`）与全量群消息 `GroupObserved`（接入 Group 模式的 `observe` / `proactive` 时间线与主动发言）。SnowLuma 渠道在线时与 QQ 官方渠道一样启用「Group 群聊」入口。
+- **富媒体与卡片**：支持入站文本、@、引用、图片、语音 URL、视频、文件、`json`/`xml` 卡片、表情、合并转发、markdown、按钮等消息段及 CQ 码格式；出站支持 Markdown、`<@QQ号>` / `<@all>`、图片（URL 或工作区内 `base64://`）、语音/视频段与群/私聊文件上传（`upload_*_file`），媒体失败自动降级文本。
+- **防回环与安全**：忽略 `message_sent` 与自发消息，按消息 ID+序号去重；反向/上报回调使用 HMAC-SHA256 路径令牌与可选 HMAC-SHA1 签名校验。
 
 ## 群聊实时感知、主动发言与 Group 模式
 

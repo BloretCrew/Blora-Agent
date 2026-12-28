@@ -21,6 +21,7 @@ mod plugin_commands;
 mod port_conflict;
 mod run_commands;
 mod session_commands;
+mod snowluma_commands;
 mod startup;
 mod state_commands;
 mod task_commands;

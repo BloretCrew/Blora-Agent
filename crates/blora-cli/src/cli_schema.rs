@@ -222,10 +222,103 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ConnectCommands,
     },
-    /// 管理 IM 渠道（微信、飞书、企业微信、iMessage、QQ）与配对审批。
+    /// 管理 IM 渠道（微信、飞书、企业微信、iMessage、QQ、SnowLuma）与配对审批。
     Channels {
         #[command(subcommand)]
         command: ChannelsCommands,
+    },
+    /// SnowLuma 一键部署、进程托管与升级回滚（QQ OneBot v11）。
+    Snowluma {
+        #[command(subcommand)]
+        command: SnowlumaCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SnowlumaCommands {
+    /// 一键下载、校验、安装、配置并启动 SnowLuma 与 Blora 渠道。
+    Deploy {
+        /// 连接模式：websocket / websocket-reverse / http-sse / http-webhook。
+        #[arg(long)]
+        mode: Option<String>,
+        /// 指定版本（如 2.4.2 或 v2.4.2；默认最新正式版）。
+        #[arg(long)]
+        version: Option<String>,
+        /// 发行包类型：full 或 lite。
+        #[arg(long, value_parser = ["full", "lite"])]
+        flavor: Option<String>,
+        /// 部署方式：native（原生发行包）或 docker。
+        #[arg(long, value_parser = ["native", "docker"])]
+        method: Option<String>,
+        /// 渠道 ID（默认 snowluma-main）。
+        #[arg(long)]
+        channel_id: Option<String>,
+        /// accessToken（留空自动生成）。
+        #[arg(long)]
+        token: Option<String>,
+        /// WebUI 端口（默认 5099，冲突时自动选择空闲端口）。
+        #[arg(long)]
+        webui_port: Option<u16>,
+        /// OneBot HTTP 端口（默认 3000）。
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// OneBot WebSocket 端口（默认 3001）。
+        #[arg(long)]
+        ws_port: Option<u16>,
+        /// 自定义回调基础地址（反向 WS / HTTP 上报使用）。
+        #[arg(long)]
+        webhook_base_url: Option<String>,
+        /// 离线本地压缩包路径（.tar.gz 或 .zip）。
+        #[arg(long)]
+        local_package: Option<String>,
+        /// GitHub 镜像/代理前缀。
+        #[arg(long)]
+        mirror: Option<String>,
+        /// 确认同意 SnowLuma 的 EULA 与隐私政策（非交互必需）。
+        #[arg(long = "yes-consent")]
+        yes_consent: bool,
+        /// 轮询等待部署完成的秒数（默认 180，0 表示仅提交任务）。
+        #[arg(long, default_value_t = 180)]
+        wait: u64,
+    },
+    /// 查看 SnowLuma 部署与运行状态。
+    Status,
+    /// 启动 SnowLuma 进程。
+    Start,
+    /// 停止 SnowLuma 进程。
+    Stop,
+    /// 重启 SnowLuma 进程。
+    Restart,
+    /// 升级到最新或指定版本。
+    Upgrade {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        mirror: Option<String>,
+        #[arg(long, default_value_t = 180)]
+        wait: u64,
+    },
+    /// 回滚到上一版本。
+    Rollback,
+    /// 查看最近日志。
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+    },
+    /// 卸载 SnowLuma。
+    Uninstall {
+        /// 同时删除 data 数据目录（默认保留）。
+        #[arg(long)]
+        purge_data: bool,
+        /// 同时删除关联 Blora 渠道。
+        #[arg(long)]
+        remove_channel: bool,
+        /// 删除已安装运行时版本目录。
+        #[arg(long)]
+        delete_runtime: bool,
+        /// 确认卸载。
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -493,7 +586,7 @@ pub(crate) enum GroupCommands {
 #[derive(Debug, Args)]
 pub(crate) struct AddChannelArgs {
     /// 平台类型。
-    #[arg(value_parser = ["weixin", "feishu", "wecom", "bluebubbles", "qq"])]
+    #[arg(value_parser = ["weixin", "feishu", "wecom", "bluebubbles", "qq", "snowluma"])]
     pub(crate) platform: String,
     /// 自定义渠道 id（字母、数字、-、_）。
     #[arg(long)]
@@ -546,6 +639,30 @@ pub(crate) struct AddChannelArgs {
     /// BlueBubbles webhook 本地监听地址，格式 host:port。
     #[arg(long)]
     pub(crate) webhook_listen: Option<String>,
+    /// SnowLuma OneBot accessToken（也可用环境变量 BLORA_SNOWLUMA_TOKEN）。
+    #[arg(long)]
+    pub(crate) token: Option<String>,
+    /// HTTP 服务地址（SnowLuma 也可用 BLORA_SNOWLUMA_BASE_URL）。
+    #[arg(long)]
+    pub(crate) base_url: Option<String>,
+    /// SnowLuma WebSocket 服务地址（也可用 BLORA_SNOWLUMA_WEBSOCKET_URL）。
+    #[arg(long)]
+    pub(crate) websocket_url: Option<String>,
+    /// SnowLuma 连接模式：websocket / websocket-reverse / http-sse / http-webhook。
+    #[arg(long)]
+    pub(crate) connection_mode: Option<String>,
+    /// SnowLuma 一键部署本机实例并自动配置该渠道（需要 daemon 运行）。
+    #[arg(long)]
+    pub(crate) deploy: bool,
+    /// SnowLuma 一键部署包类型：full（完整版）或 lite（Lite 版）。
+    #[arg(long, value_parser = ["full", "lite"])]
+    pub(crate) flavor: Option<String>,
+    /// 一键部署前确认同意 SnowLuma 的 EULA 与隐私政策。
+    #[arg(long = "yes-consent")]
+    pub(crate) yes_consent: bool,
+    /// 本地 SnowLuma 压缩包路径（离线安装）。
+    #[arg(long)]
+    pub(crate) local_package: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

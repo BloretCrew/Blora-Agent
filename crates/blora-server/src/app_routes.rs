@@ -66,6 +66,7 @@ pub(super) fn build(
         .route("/js/liquid-switch.js", get(assets::liquid_switch_js))
         .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
         .route("/ba-settings.js", get(assets::ba_settings_js))
+        .route("/ba-snowluma.js", get(assets::ba_snowluma_js))
         .route("/ba-settings.css", get(assets::ba_settings_css))
         .route("/ba-group.js", get(assets::ba_group_js))
         .route("/ba-group.css", get(assets::ba_group_css))

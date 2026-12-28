@@ -9,11 +9,13 @@ use super::group_bridge::GroupBridge;
 use super::login::LoginManager;
 use super::platforms::bluebubbles::{parse_webhook, verify_webhook_token};
 use super::platforms::build_adapter;
+use super::platforms::snowluma::{self, SnowLumaRegistry, SnowLumaShared};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use blora_types::channels::{
-    ChannelConfig, ChannelPermissionInfo, ChannelStatusInfo, ChannelStore, GroupStore, PairingStore, SessionMapStore,
+    ChannelConfig, ChannelPermissionInfo, ChannelStatusInfo, ChannelStore, GroupStore,
+    PairingStore, SessionMapStore,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +40,9 @@ pub(crate) struct ChannelManager {
     dispatcher_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub group_bridge: Arc<GroupBridge>,
     runtime: Mutex<Option<Arc<blora_runtime::Runtime>>>,
+    pub(crate) snowluma_registry: Arc<SnowLumaRegistry>,
+    pub(crate) snowluma_deploy:
+        std::sync::OnceLock<Arc<super::snowluma_deploy::SnowLumaDeployManager>>,
 }
 
 struct RunningChannel {
@@ -90,6 +95,8 @@ impl ChannelManager {
             dispatcher_handle: Mutex::new(None),
             group_bridge: Arc::new(GroupBridge::new()),
             runtime: Mutex::new(None),
+            snowluma_registry: Arc::new(SnowLumaRegistry::new()),
+            snowluma_deploy: std::sync::OnceLock::new(),
         })
     }
 
@@ -163,7 +170,7 @@ impl ChannelManager {
             s.last_error = None;
         });
 
-        let adapter = match build_adapter(&cfg, self.store.clone()) {
+        let adapter = match build_adapter(&cfg, self.store.clone(), &self.snowluma_registry) {
             Ok(a) => a,
             Err(err) => {
                 self.update_status(&channel_id, |s| {
@@ -335,6 +342,9 @@ impl ChannelManager {
         for id in ids {
             self.stop_channel(&id).await;
         }
+        if let Some(deploy) = self.snowluma_deploy.get() {
+            deploy.shutdown().await;
+        }
         if let Some(handle) = self
             .dispatcher_handle
             .lock()
@@ -399,6 +409,23 @@ impl ChannelManager {
 
     pub async fn channel_config(&self, channel_id: &str) -> Option<ChannelConfig> {
         self.store.get(channel_id).ok().flatten()
+    }
+
+    /// Validate the SnowLuma callback token and return the active shared adapter state.
+    pub(crate) async fn snowluma_shared(
+        &self,
+        channel_id: &str,
+        token: &str,
+    ) -> Option<Arc<SnowLumaShared>> {
+        let cfg = self.channel_config(channel_id).await?;
+        if cfg.platform != blora_types::channels::PLATFORM_SNOWLUMA || !cfg.enabled {
+            return None;
+        }
+        let access = cfg.token.clone().unwrap_or_default();
+        if !snowluma::verify_callback_token(access.trim(), token) {
+            return None;
+        }
+        self.snowluma_registry.lookup(channel_id)
     }
 
     pub async fn status_info(&self, id: &str) -> Option<ChannelStatusInfo> {

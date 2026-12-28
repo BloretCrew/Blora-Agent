@@ -47,6 +47,12 @@
       tone: '#12b7f5',
       desc: 'QQ 开放平台官方机器人：支持 QQ 群聊 @机器人 与 QQ 单聊私聊，填 AppID/AppSecret 即可。',
     },
+    snowluma: {
+      label: 'SnowLuma (QQ OneBot)',
+      badge: 'SL',
+      tone: '#7c5cff',
+      desc: '通过 SnowLuma 把 QQ 原生会话转换为 OneBot v11；支持四种连接模式，可一键部署与完整图形化向导。',
+    },
   };
 
   const PERMISSION_MODES = [
@@ -300,6 +306,8 @@
       serverUrl: cfg.serverUrl || '',
       webhookBaseUrl: cfg.webhookBaseUrl || '',
       webhookListen: cfg.webhookListen || '',
+      websocketUrl: cfg.websocketUrl || '',
+      connectionMode: cfg.connectionMode || 'websocket',
       mentionPatternsText: (cfg.mentionPatterns || []).join(', '),
       // Never prefill with masked previews.
       token: '',
@@ -313,6 +321,9 @@
     const id = String(form.id || '').trim();
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
       return '渠道 ID 只能包含字母、数字、-、_（1~64 位）。';
+    }
+    if (form.platform === 'snowluma' && String(form.token || '').trim().length > 0 && String(form.token || '').trim().length < 16) {
+      return 'SnowLuma accessToken 长度至少 16 个字符。';
     }
     if ((form.dmPolicy === 'open' || form.groupPolicy === 'open') && !form.allowAllUsers) {
       return '私聊或群聊设为 open 时，必须同时勾选“允许所有用户”（请确认你确实希望公开使用）。';
@@ -347,6 +358,8 @@
       password: nonEmptyOrNull(form.password),
       webhookBaseUrl: nonEmptyOrNull(form.webhookBaseUrl),
       webhookListen: nonEmptyOrNull(form.webhookListen),
+      websocketUrl: nonEmptyOrNull(form.websocketUrl),
+      connectionMode: form.platform === 'snowluma' ? (form.connectionMode || 'websocket') : (form.platform === 'feishu' ? 'websocket' : form.connectionMode || 'websocket'),
       mentionPatterns: parseMentions(form.mentionPatternsText),
     };
   }
@@ -377,6 +390,18 @@
         if (cfg.appId) parts.push('App ' + cfg.appId);
         if (item.appSecretPreview) parts.push('Secret ' + item.appSecretPreview);
         break;
+      case 'snowluma': {
+        const labels = { websocket: '正向 WS', 'websocket-reverse': '反向 WS', 'http-sse': 'HTTP+SSE', 'http-webhook': 'HTTP+上报' };
+        parts.push(labels[cfg.connectionMode] || cfg.connectionMode || '正向 WS');
+        if (cfg.connectionMode === 'websocket' || !cfg.connectionMode) {
+          if (cfg.websocketUrl) parts.push(cfg.websocketUrl);
+          else parts.push('ws://127.0.0.1:3001/');
+        } else if (cfg.baseUrl) {
+          parts.push(cfg.baseUrl);
+        }
+        if (item.tokenPreview) parts.push('Token ' + item.tokenPreview);
+        break;
+      }
       default:
         break;
     }
@@ -387,6 +412,7 @@
     const pick = (value) => {
       const key = String(value || '').toLowerCase();
       if (key === 'about') return 'about';
+      if (key === 'snowluma' || key === 'sl' || key === 'snowluma-deploy') return 'snowluma';
       if (key === 'new-session' || key === 'newsession') return 'new-session';
       return 'channels';
     };
@@ -410,12 +436,16 @@
   function renderNav(state) {
     const pendingCount = (state.pairing.pending || []).length;
     const channelsActive = state.section === 'channels';
+    const snowlumaActive = state.section === 'snowluma';
     const newSessionActive = state.section === 'new-session';
     const aboutActive = state.section === 'about';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>IM 渠道</span>'
       + '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>'
+      + '</button>'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (snowlumaActive ? 'true' : 'false') + '" data-action="switch-section" data-section="snowluma">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">❄</span><span>SnowLuma 部署</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (newSessionActive ? 'true' : 'false') + '" data-action="switch-section" data-section="new-session">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>开启新对话时</span>'
@@ -443,7 +473,7 @@
     } else if (!items.length) {
       content = '<div class="ba-settings-empty-card">'
         + '<div class="ba-settings-empty-card__title">还没有接入任何 IM 渠道</div>'
-        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot、iMessage 和 QQ 官方机器人。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
+        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot、iMessage、QQ 官方机器人与 SnowLuma（QQ OneBot）。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
         + '<button type="button" class="blora-button" data-variant="primary" data-action="open-add">＋ 添加第一个渠道</button>'
         + '</div>';
     } else {
@@ -541,6 +571,13 @@
           '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pick-manual" data-platform="qq">填写 AppID 添加</button>',
         ],
       },
+      {
+        platform: 'snowluma',
+        buttons: [
+          '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">一键部署与向导（推荐）</button>',
+          '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pick-manual" data-platform="snowluma">手动填写 OneBot</button>',
+        ],
+      },
     ];
     return '<div class="ba-settings-toolbar">'
       + '<div><h3 class="ba-settings-heading">选择要接入的平台</h3><p class="ba-settings-muted">扫码方式会自动获取并保存凭证；也可以手动填写已有应用凭证。</p></div>'
@@ -597,6 +634,7 @@
     if (platform === 'feishu') return '飞书群内默认需 @机器人；若使用「白名单」策略需将发言人加入白名单或先批准配对。';
     if (platform === 'bluebubbles') return 'iMessage 群推荐 mention（提及关键词，默认 blora）或 allowlist 策略。';
     if (platform === 'qq') return 'QQ 群只推送 @机器人的消息（GROUP_AT_MESSAGE_CREATE）。推荐选 mention（@即可对话）；私聊请在上方「私聊访问策略」配置。';
+    if (platform === 'snowluma') return 'SnowLuma 接入 QQ 原生群消息：群里 @机器人 或回复引用即可对话，也可在「群授权」中开启 observe / proactive 主动群聊模式。';
     return '按需选择群聊开放范围；disabled 时机器人在群内不响应。';
   }
 
@@ -643,6 +681,26 @@
           + renderSecretField('App Secret *', 'appSecret', f.appSecret, preview, 'AppSecret（ClientSecret），保存时留空保留原密钥')
           + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="qqSandbox"' + (f.qqSandbox ? ' checked' : '') + '><span>使用 QQ 沙箱环境调试（正式群上线前请关闭）</span></label>'
           + '</div>';
+        break;
+      case 'snowluma':
+        credFields = '<div class="ba-settings-inline-banner">还没有部署 SnowLuma？'
+          + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">一键部署与图形化向导</button>'
+          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="switch-section" data-section="snowluma">管理已部署实例</button></div>'
+          + '<div class="ba-settings-form-grid">'
+          + '<label class="ba-settings-field"><span class="ba-settings-label">连接模式 *</span><select class="blora-input" data-field="connectionMode">'
+          + optionsHtml([
+              { value: 'websocket', label: 'websocket · 正向 WebSocket（连接 SnowLuma wsServers）' },
+              { value: 'websocket-reverse', label: 'websocket-reverse · 反向 WebSocket（SnowLuma 主动连 Blora）' },
+              { value: 'http-sse', label: 'http-sse · HTTP 动作 + SSE 事件流' },
+              { value: 'http-webhook', label: 'http-webhook · HTTP 动作 + 事件上报' },
+            ], f.connectionMode || 'websocket') + '</select></label>'
+          + renderSecretField('OneBot accessToken *', 'token', f.token, preview, '在 SnowLuma WebUI「OneBot 配置」中对应节点的 accessToken；编辑时留空保留原值')
+          + fieldText('WebSocket 服务地址', 'websocketUrl', f.websocketUrl, { placeholder: 'ws://127.0.0.1:3001/' })
+          + fieldText('HTTP 服务地址', 'baseUrl', f.baseUrl, { placeholder: 'http://127.0.0.1:3000' })
+          + fieldText('回调基础地址 webhookBaseUrl（反向/上报模式）', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址；跨机填 http://<Blora可达IP>:端口' })
+          + fieldText('独立回调监听 webhookListen（可选）', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765' })
+          + '</div>'
+          + '<p class="ba-settings-hint">回调路径为 /webhooks/snowluma/&lt;渠道ID&gt;/&lt;令牌&gt;；令牌由后端根据 accessToken 派生。反向 WS 需在 SnowLuma wsClients.url 填入对应 ws(s):// 地址（role 选 Universal 或 Api），HTTP 上报填入 http(s):// 地址。</p>';
         break;
       case 'bluebubbles':
         credFields = '<div class="ba-settings-form-grid">'
@@ -983,6 +1041,13 @@
   }
 
   function renderBody(state) {
+    if (state.section === 'snowluma') {
+      const slApi = (typeof window !== 'undefined' && window.BloraSnowLuma) || (typeof require === 'function' ? require('./ba-snowluma.js') : null);
+      if (slApi && typeof slApi.renderBody === 'function') {
+        return slApi.renderBody(state.snowluma || {});
+      }
+      return '<div class="ba-settings-empty">正在加载 SnowLuma 面板…</div>';
+    }
     if (state.section === 'about') return renderAboutHtml(state);
     if (state.section === 'new-session') return renderNewSessionHtml(state);
     switch (state.sub) {
@@ -1002,9 +1067,10 @@
   function createController(modal, initialSection) {
     const root = modal.element;
     const state = {
-      section: (initialSection === 'about' || initialSection === 'new-session') ? initialSection : 'channels',
+      section: (initialSection === 'about' || initialSection === 'new-session' || initialSection === 'snowluma') ? initialSection : 'channels',
       sub: 'list',
       newSession: { loading: false, saving: false, loaded: false, mode: '', permission: '', model: '', models: [] },
+      snowluma: { mode: 'panel', step: 1, form: null, status: null, job: null, logs: [], notice: null, loading: false, panelBusy: false, testing: false, revealSecret: false },
       items: [],
       pairing: { pending: [], approved: [] },
       groups: { pending: [], approved: [] },
@@ -1341,6 +1407,13 @@
         case 'switch-section':
           switchSection(ds.section);
           break;
+        case 'snowluma-wizard':
+          switchSection('snowluma');
+          await handleSlAction('open-wizard', ds || {}, trigger);
+          break;
+        case 'sl-action':
+          await handleSlAction(ds.slAction || ds.action || '', ds || {}, trigger);
+          break;
         case 'save-new-session':
           await saveNewSessionDefaults(false);
           break;
@@ -1406,7 +1479,7 @@
           state.formIsEdit = true;
           const p = item.config.platform;
           state.formPreviews = {
-            [p]: p === 'weixin' ? item.tokenPreview : p === 'feishu' ? item.appSecretPreview : p === 'wecom' ? item.secretPreview : item.passwordPreview,
+            [p]: p === 'weixin' || p === 'snowluma' ? item.tokenPreview : p === 'feishu' ? item.appSecretPreview : p === 'wecom' ? item.secretPreview : item.passwordPreview,
           };
           state.notice = null;
           state.sub = 'form';
@@ -1641,6 +1714,12 @@
     }
 
     root.addEventListener('click', event => {
+      const slBtn = event.target && event.target.closest ? event.target.closest('[data-sl-action]') : null;
+      if (slBtn && root.contains(slBtn) && slBtn.getAttribute && slBtn.getAttribute('data-sl-action')) {
+        event.preventDefault();
+        handleSlAction(slBtn.getAttribute('data-sl-action'), slBtn.dataset || {}, slBtn);
+        return;
+      }
       const btn = event.target && event.target.closest ? event.target.closest('[data-action]') : null;
       if (!btn || !root.contains(btn)) return;
       event.preventDefault();
@@ -1659,16 +1738,326 @@
       sidebarNavHost.addEventListener('click', onSidebarNavClick);
     }
 
+
+    function slApi() {
+      return (typeof window !== 'undefined' && window.BloraSnowLuma)
+        || (typeof require === 'function' ? require('./ba-snowluma.js') : null);
+    }
+
+    function ensureSlForm() {
+      const api = slApi();
+      if (!state.snowluma.form && api) {
+        state.snowluma.form = api.formFromStatus(state.snowluma.status || {});
+      }
+    }
+
+    function syncSlFromDom() {
+      ensureSlForm();
+      root.querySelectorAll('[data-sl-field]').forEach(el => {
+        const key = el.getAttribute('data-sl-field');
+        if (!(key in state.snowluma.form)) return;
+        state.snowluma.form[key] = el.type === 'checkbox' ? el.checked : el.value;
+      });
+    }
+
+    async function slRefreshStatus() {
+      state.snowluma.loading = true;
+      if (state.section === 'snowluma') render();
+      try {
+        state.snowluma.status = await request('/api/snowluma/deploy/status');
+      } catch (err) {
+        state.snowluma.notice = { text: err.message || '读取 SnowLuma 状态失败', tone: 'danger' };
+      }
+      state.snowluma.loading = false;
+      if (state.section === 'snowluma') render();
+    }
+
+    async function slRefreshLogs() {
+      try {
+        const res = await request('/api/snowluma/deploy/logs?tail=80');
+        state.snowluma.logs = (res && res.lines) || [];
+        if (state.section === 'snowluma') render();
+      } catch (_) { /* keep old logs */ }
+    }
+
+    async function slPollJobUntilDone() {
+      const sl = state.snowluma;
+      const jobId = sl.job && sl.job.id;
+      if (!jobId) return;
+      for (let i = 0; i < 600; i++) {
+        if (closed) return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        let job = null;
+        try {
+          job = await request('/api/snowluma/deploy/job/' + encodeURIComponent(jobId));
+        } catch (_) { continue; }
+        sl.job = job;
+        if (state.section === 'snowluma' && sl.step === 4) render();
+        if (job.state === 'completed') {
+          if (job.detail && job.detail.webuiPassword) {
+            sl.status = Object.assign({}, sl.status || {}, { webuiPassword: job.detail.webuiPassword });
+          }
+          sl.notice = { text: job.message || 'SnowLuma 安装完成', tone: 'success' };
+          await slRefreshStatus();
+          await slRefreshLogs();
+          try {
+            const listRes = await request('/api/channels');
+            state.items = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
+          } catch (_) { /* ignore */ }
+          sl.step = 5;
+          render();
+          return;
+        }
+        if (job.state === 'failed') {
+          sl.notice = { text: job.message || 'SnowLuma 部署失败', tone: 'danger' };
+          render();
+          return;
+        }
+      }
+    }
+
+    async function handleSlAction(action, ds, trigger) {
+      const api = slApi();
+      if (!api) return;
+      const sl = state.snowluma;
+      ensureSlForm();
+      if (action === 'toggle-secret') {
+        const row = trigger && trigger.closest ? trigger.closest('.ba-settings-input-row') : null;
+        const input = row && row.querySelector('input');
+        if (input) {
+          const next = input.type === 'password' ? 'text' : 'password';
+          input.type = next;
+          trigger.textContent = next === 'password' ? '显示' : '隐藏';
+        }
+        return;
+      }
+      syncSlFromDom();
+      if (sl.form.method === 'docker' && sl.status && sl.status.platform && sl.status.platform.nativeSupported === false) {
+        sl.form.knownUnsupported = false;
+      } else if (sl.status && sl.status.platform && sl.status.platform.nativeSupported === false) {
+        sl.form.knownUnsupported = true;
+      }
+
+      switch (action) {
+        case 'back-panel':
+          sl.mode = 'panel';
+          sl.job = null;
+          sl.notice = null;
+          await slRefreshStatus();
+          await slRefreshLogs();
+          break;
+        case 'open-wizard':
+          sl.mode = 'wizard';
+          sl.step = 1;
+          sl.job = null;
+          sl.testResult = null;
+          sl.notice = null;
+          sl.form = api.formFromStatus(sl.status || {});
+          await slRefreshStatus();
+          render();
+          break;
+        case 'prev-step':
+          sl.step = Math.max(1, (sl.step || 1) - 1);
+          sl.notice = null;
+          render();
+          break;
+        case 'next-step':
+          if (sl.step <= 3) {
+            const err = api.validateWizardStep(sl.step, sl.form);
+            if (err) {
+              sl.notice = { text: err, tone: 'danger' };
+              render();
+              return;
+            }
+          }
+          if (sl.step === 3) {
+            sl.step = 4;
+            sl.job = { id: '', state: 'running', stage: 'prepare', progress: 1, message: '正在提交部署任务…' };
+            sl.notice = null;
+            render();
+            try {
+              const job = await request('/api/snowluma/deploy/install', { method: 'POST', body: api.buildInstallPayload(sl.form) });
+              sl.job = job;
+              render();
+              await slPollJobUntilDone();
+            } catch (err) {
+              sl.job = { id: '', state: 'failed', progress: 0, message: err.message || '提交部署失败' };
+              sl.notice = { text: err.message || '提交部署失败', tone: 'danger' };
+              render();
+            }
+            return;
+          }
+          sl.step = Math.min(7, (sl.step || 1) + 1);
+          if (sl.step === 5 || sl.step === 6) {
+            await slRefreshStatus();
+            await slRefreshLogs();
+          }
+          render();
+          break;
+        case 'advance-after-download':
+          if (sl.job && sl.job.state === 'completed') {
+            sl.step = 5;
+            await slRefreshStatus();
+            await slRefreshLogs();
+          }
+          render();
+          break;
+        case 'cancel-job':
+          await request('/api/snowluma/deploy/cancel', { method: 'POST', body: {} });
+          break;
+        case 'refresh-status':
+          await slRefreshStatus();
+          await slRefreshLogs();
+          break;
+        case 'refresh-logs':
+          await slRefreshLogs();
+          break;
+        case 'process-start':
+        case 'process-stop':
+        case 'process-restart': {
+          const verb = action.slice('process-'.length);
+          sl.panelBusy = true;
+          render();
+          try {
+            const res = await request('/api/snowluma/deploy/' + verb, { method: 'POST', body: {} });
+            sl.notice = { text: (res && res.message) || '操作完成', tone: 'success' };
+          } catch (err) {
+            sl.notice = { text: err.message || '进程操作失败', tone: 'danger' };
+          } finally {
+            sl.panelBusy = false;
+            await slRefreshStatus();
+            await slRefreshLogs();
+          }
+          break;
+        }
+        case 'upgrade': {
+          sl.panelBusy = true;
+          render();
+          try {
+            const job = await request('/api/snowluma/deploy/upgrade', {
+              method: 'POST',
+              body: { mirror: sl.form && sl.form.mirror },
+            });
+            sl.job = job;
+            sl.mode = 'wizard';
+            sl.step = 4;
+            render();
+            await slPollJobUntilDone();
+          } catch (err) {
+            sl.panelBusy = false;
+            sl.notice = { text: err.message || '升级失败', tone: 'danger' };
+            render();
+          } finally {
+            sl.panelBusy = false;
+          }
+          break;
+        }
+        case 'rollback': {
+          sl.panelBusy = true;
+          render();
+          try {
+            const res = await request('/api/snowluma/deploy/rollback', { method: 'POST', body: {} });
+            sl.notice = { text: '已回滚到 v' + (res.version || ''), tone: 'success' };
+          } catch (err) {
+            sl.notice = { text: err.message || '回滚失败', tone: 'danger' };
+          } finally {
+            sl.panelBusy = false;
+            await slRefreshStatus();
+          }
+          break;
+        }
+        case 'uninstall':
+          sl.showUninstall = true;
+          render();
+          break;
+        case 'cancel-uninstall':
+          sl.showUninstall = false;
+          render();
+          break;
+        case 'confirm-uninstall': {
+          sl.panelBusy = true;
+          render();
+          try {
+            await request('/api/snowluma/deploy/uninstall', {
+              method: 'POST',
+              body: {
+                purgeData: Boolean(sl.form.uninstallPurgeData),
+                removeChannel: sl.form.uninstallRemoveChannel !== false,
+                deleteRuntime: sl.form.uninstallDeleteRuntime !== false,
+              },
+            });
+            sl.notice = { text: 'SnowLuma 卸载已完成', tone: 'success' };
+            sl.showUninstall = false;
+            await refreshAll(false);
+          } catch (err) {
+            sl.notice = { text: err.message || '卸载失败', tone: 'danger' };
+          } finally {
+            sl.panelBusy = false;
+            await slRefreshStatus();
+          }
+          break;
+        }
+        case 'test-connection':
+          sl.testing = true;
+          if (state.section === 'snowluma') render();
+          try {
+            sl.testResult = await request('/api/snowluma/deploy/test', { method: 'POST', body: {} });
+          } catch (err) {
+            sl.testResult = { ok: false, hint: err.message || '连接测试失败' };
+          } finally {
+            sl.testing = false;
+            render();
+          }
+          break;
+        case 'reveal-secret':
+          sl.revealSecret = !sl.revealSecret;
+          render();
+          break;
+        case 'copy-text':
+          try {
+            await navigator.clipboard.writeText(ds.copy || '');
+            sl.notice = { text: '已复制到剪贴板', tone: 'success' };
+            render();
+          } catch (_) {
+            sl.notice = { text: '无法自动写入剪贴板，请手动复制密码', tone: 'info' };
+            render();
+          }
+          break;
+        case 'open-webui':
+          if (typeof window !== 'undefined' && typeof window.open === 'function' && ds.url) {
+            window.open(ds.url, '_blank', 'noopener');
+          }
+          break;
+        case 'goto-channels':
+          state.section = 'channels';
+          state.sub = 'list';
+          await refreshAll(false);
+          render();
+          break;
+        default:
+          break;
+      }
+    }
+
     function switchSection(section) {
       syncFormFromDom();
-      state.section = (section === 'about' || section === 'new-session') ? section : 'channels';
+      state.section = (section === 'about' || section === 'new-session' || section === 'snowluma') ? section : 'channels';
       render();
       if (state.section === 'new-session') refreshNewSession();
+      if (state.section === 'snowluma') {
+        slRefreshStatus();
+        slRefreshLogs();
+      }
     }
 
     root.addEventListener('input', event => {
       const el = event.target;
       if (!el || !el.getAttribute) return;
+      const slKey = el.getAttribute('data-sl-field');
+      if (slKey && state.snowluma.form) {
+        state.snowluma.form[slKey] = el.type === 'checkbox' ? el.checked : el.value;
+        render();
+      }
       const key = el.getAttribute('data-field');
       if (key && state.form && state.sub === 'form') {
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
@@ -1682,6 +2071,11 @@
     root.addEventListener('change', event => {
       const el = event.target;
       if (!el || !el.getAttribute) return;
+      const slKey = el.getAttribute('data-sl-field');
+      if (slKey && state.snowluma.form) {
+        state.snowluma.form[slKey] = el.type === 'checkbox' ? el.checked : el.value;
+        render();
+      }
       const key = el.getAttribute('data-field');
       if (key && state.form && state.sub === 'form') {
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
@@ -1785,7 +2179,23 @@
       }
     }, 420);
 
-    const quietInterval = setInterval(quietRefreshStatus, 5000);
+    const quietInterval = setInterval(() => {
+      quietRefreshStatus();
+      if (!closed && state.section === 'snowluma') {
+        const sl = state.snowluma;
+        if (sl.job && sl.job.state === 'running') {
+          // wizard step 4 polls via slPollJobUntilDone
+          return;
+        }
+        if (!sl.loading && Date.now() >= pointerActiveUntil) {
+          request('/api/snowluma/deploy/status').then(data => {
+            if (closed || state.section !== 'snowluma') return;
+            sl.status = data;
+            if (sl.step === 5 || sl.step === 6 || sl.mode === 'panel') render();
+          }).catch(() => {});
+        }
+      }
+    }, 5000);
 
     const cleanup = () => {
       if (closed) return;

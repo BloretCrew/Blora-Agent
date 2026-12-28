@@ -17,13 +17,28 @@ pub const PLATFORM_FEISHU: &str = "feishu";
 pub const PLATFORM_WECOM: &str = "wecom";
 pub const PLATFORM_BLUEBUBBLES: &str = "bluebubbles";
 pub const PLATFORM_QQ: &str = "qq";
-pub const SUPPORTED_PLATFORMS: [&str; 5] = [
+pub const PLATFORM_SNOWLUMA: &str = "snowluma";
+pub const SUPPORTED_PLATFORMS: [&str; 6] = [
     PLATFORM_WEIXIN,
     PLATFORM_FEISHU,
     PLATFORM_WECOM,
     PLATFORM_BLUEBUBBLES,
     PLATFORM_QQ,
+    PLATFORM_SNOWLUMA,
 ];
+
+pub const SNOWLUMA_MODE_WEBSOCKET: &str = "websocket";
+pub const SNOWLUMA_MODE_WEBSOCKET_REVERSE: &str = "websocket-reverse";
+pub const SNOWLUMA_MODE_HTTP_SSE: &str = "http-sse";
+pub const SNOWLUMA_MODE_HTTP_WEBHOOK: &str = "http-webhook";
+pub const SNOWLUMA_CONNECTION_MODES: [&str; 4] = [
+    SNOWLUMA_MODE_WEBSOCKET,
+    SNOWLUMA_MODE_WEBSOCKET_REVERSE,
+    SNOWLUMA_MODE_HTTP_SSE,
+    SNOWLUMA_MODE_HTTP_WEBHOOK,
+];
+pub const SNOWLUMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:3000";
+pub const SNOWLUMA_DEFAULT_WEBSOCKET_URL: &str = "ws://127.0.0.1:3001/";
 
 fn default_permission_mode() -> String {
     "auto".to_owned()
@@ -158,6 +173,50 @@ fn safe_qq_base_url(raw: &str) -> bool {
         || t.starts_with("http://[::1]")
 }
 
+fn valid_http_url(raw: &str) -> bool {
+    let t = raw.trim();
+    let rest = t
+        .strip_prefix("http://")
+        .or_else(|| t.strip_prefix("https://"));
+    rest.is_some_and(|rest| {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !host.starts_with(':')
+    })
+}
+
+fn valid_ws_url(raw: &str) -> bool {
+    let t = raw.trim();
+    let rest = t.strip_prefix("ws://").or_else(|| t.strip_prefix("wss://"));
+    rest.is_some_and(|rest| {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !host.starts_with(':')
+    })
+}
+
+/// Normalize SnowLuma OneBot transport mode aliases to canonical mode strings.
+pub fn normalize_snowluma_mode(raw: &str) -> Result<&'static str, String> {
+    let mode = raw.trim().to_ascii_lowercase();
+    let canonical = match mode.as_str() {
+        "" | "websocket" | "ws" | "ws-client" | "forward-ws" | "ws-forward" => {
+            SNOWLUMA_MODE_WEBSOCKET
+        }
+        "websocket-reverse" | "ws-reverse" | "reverse-ws" | "ws-server" | "reverse" => {
+            SNOWLUMA_MODE_WEBSOCKET_REVERSE
+        }
+        "http-sse" | "sse" | "http_sse" => SNOWLUMA_MODE_HTTP_SSE,
+        "http-webhook" | "webhook" | "http" | "http-client" | "http-post" => {
+            SNOWLUMA_MODE_HTTP_WEBHOOK
+        }
+        other => {
+            return Err(format!(
+                "未知 SnowLuma 连接模式 {other}（支持：{}）",
+                SNOWLUMA_CONNECTION_MODES.join(", ")
+            ));
+        }
+    };
+    Ok(canonical)
+}
+
 fn non_empty(value: &Option<String>) -> Option<&str> {
     value
         .as_deref()
@@ -226,6 +285,16 @@ impl ChannelConfig {
                 set("BLORA_QQ_APP_ID", &mut self.app_id);
                 set("BLORA_QQ_APP_SECRET", &mut self.app_secret);
                 set("BLORA_QQ_BASE_URL", &mut self.base_url);
+            }
+            PLATFORM_SNOWLUMA => {
+                set("BLORA_SNOWLUMA_TOKEN", &mut self.token);
+                set("BLORA_SNOWLUMA_BASE_URL", &mut self.base_url);
+                set("BLORA_SNOWLUMA_WEBSOCKET_URL", &mut self.websocket_url);
+                if let Ok(mode) = std::env::var("BLORA_SNOWLUMA_CONNECTION_MODE")
+                    && !mode.trim().is_empty()
+                {
+                    self.connection_mode = mode;
+                }
             }
             _ => {}
         }
@@ -316,6 +385,49 @@ impl ChannelConfig {
                     );
                 }
             }
+            PLATFORM_SNOWLUMA => {
+                if non_empty(&self.token).is_none() {
+                    return Err(
+                        "SnowLuma 渠道缺少 accessToken（请在 SnowLuma WebUI 的 OneBot 网络配置中复制 accessToken）"
+                            .to_owned(),
+                    );
+                }
+                let mode = normalize_snowluma_mode(&self.connection_mode)?;
+                match mode {
+                    SNOWLUMA_MODE_WEBSOCKET => {
+                        let url = self.snowluma_ws_url();
+                        if !valid_ws_url(&url) {
+                            return Err(format!(
+                                "SnowLuma websocketUrl 必须是 ws:// 或 wss:// 地址（当前: {url}）"
+                            ));
+                        }
+                    }
+                    SNOWLUMA_MODE_WEBSOCKET_REVERSE | SNOWLUMA_MODE_HTTP_WEBHOOK => {
+                        if mode == SNOWLUMA_MODE_HTTP_WEBHOOK {
+                            let url = self.snowluma_http_base();
+                            if !valid_http_url(&url) {
+                                return Err(format!(
+                                    "SnowLuma baseUrl 必须是 http:// 或 https:// 地址（当前: {url}）"
+                                ));
+                            }
+                        }
+                        if let Some(listen) = non_empty(&self.webhook_listen) {
+                            listen.parse::<std::net::SocketAddr>().map_err(|_| {
+                                format!("webhookListen 必须是 host:port 格式（当前: {listen}）")
+                            })?;
+                        }
+                    }
+                    SNOWLUMA_MODE_HTTP_SSE => {
+                        let url = self.snowluma_http_base();
+                        if !valid_http_url(&url) {
+                            return Err(format!(
+                                "SnowLuma baseUrl 必须是 http:// 或 https:// 地址（当前: {url}）"
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -391,6 +503,26 @@ impl ChannelConfig {
 
     pub fn qq_is_sandbox(&self) -> bool {
         non_empty(&self.base_url).is_none() && self.domain.trim() == "sandbox"
+    }
+
+    /// Canonical SnowLuma OneBot transport mode.
+    pub fn snowluma_mode(&self) -> String {
+        normalize_snowluma_mode(&self.connection_mode)
+            .unwrap_or(SNOWLUMA_MODE_WEBSOCKET)
+            .to_owned()
+    }
+
+    pub fn snowluma_http_base(&self) -> String {
+        non_empty(&self.base_url)
+            .unwrap_or(SNOWLUMA_DEFAULT_BASE_URL)
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    pub fn snowluma_ws_url(&self) -> String {
+        non_empty(&self.websocket_url)
+            .unwrap_or(SNOWLUMA_DEFAULT_WEBSOCKET_URL)
+            .to_owned()
     }
 }
 
@@ -2255,5 +2387,51 @@ mod group_store_tests {
         )
         .unwrap();
         assert!(legacy.platform_permissions.is_empty());
+    }
+
+    #[test]
+    fn snowluma_mode_validation_and_helpers() {
+        use super::{
+            SNOWLUMA_MODE_HTTP_SSE, SNOWLUMA_MODE_HTTP_WEBHOOK, SNOWLUMA_MODE_WEBSOCKET,
+            SNOWLUMA_MODE_WEBSOCKET_REVERSE,
+        };
+        assert_eq!(normalize_snowluma_mode("ws").unwrap(), "websocket");
+        assert_eq!(
+            normalize_snowluma_mode("reverse-ws").unwrap(),
+            "websocket-reverse"
+        );
+        assert_eq!(normalize_snowluma_mode("SSE").unwrap(), "http-sse");
+        assert_eq!(normalize_snowluma_mode("webhook").unwrap(), "http-webhook");
+        assert!(normalize_snowluma_mode("grpc").is_err());
+
+        let mut cfg = ChannelConfig::new(PLATFORM_SNOWLUMA, "sl-main");
+        assert!(SUPPORTED_PLATFORMS.contains(&PLATFORM_SNOWLUMA));
+        assert!(cfg.validate(true).is_err());
+        cfg.token = Some("super-secret-token-123456".to_owned());
+        assert!(cfg.validate(true).is_ok());
+        assert_eq!(cfg.snowluma_mode(), SNOWLUMA_MODE_WEBSOCKET);
+        assert_eq!(cfg.snowluma_ws_url(), "ws://127.0.0.1:3001/");
+        assert_eq!(cfg.snowluma_http_base(), "http://127.0.0.1:3000");
+
+        cfg.connection_mode = SNOWLUMA_MODE_HTTP_SSE.to_owned();
+        cfg.base_url = Some("ftp://bad".to_owned());
+        assert!(cfg.validate(true).is_err());
+        cfg.base_url = Some("http://127.0.0.1:3000".to_owned());
+        assert!(cfg.validate(true).is_ok());
+
+        cfg.connection_mode = SNOWLUMA_MODE_HTTP_WEBHOOK.to_owned();
+        cfg.webhook_listen = Some("not-an-addr".to_owned());
+        assert!(cfg.validate(true).is_err());
+        cfg.webhook_listen = Some("127.0.0.1:8765".to_owned());
+        assert!(cfg.validate(true).is_ok());
+
+        cfg.connection_mode = SNOWLUMA_MODE_WEBSOCKET_REVERSE.to_owned();
+        assert!(cfg.validate(true).is_ok());
+        cfg.connection_mode = SNOWLUMA_MODE_WEBSOCKET.to_owned();
+        cfg.websocket_url = Some("https://wrong-scheme".to_owned());
+        assert!(cfg.validate(true).is_err());
+        let (redacted, previews) = cfg.redacted();
+        assert!(redacted.token.is_none());
+        assert_eq!(previews.token_preview.as_deref(), Some("supe…3456"));
     }
 }

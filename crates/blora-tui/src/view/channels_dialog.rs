@@ -19,12 +19,19 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{HitMap, catalog_window_offset, ellipsize, spinner};
 
-const ADD_PLATFORM_LABELS: [&str; 5] = [
+const ADD_PLATFORM_LABELS: [&str; 6] = [
     "个人微信（扫码登录即可使用）",
     "飞书 / Lark（扫码一键创建，或填写应用凭证）",
     "企业微信 AI Bot（填写 Bot ID 与 Secret）",
     "iMessage / BlueBubbles（连接 BlueBubbles 服务器）",
     "QQ 官方机器人（群聊@与单聊，填 AppID 与 AppSecret）",
+    "SnowLuma / QQ OneBot（可一键部署并管理）",
+];
+
+const SNOWLUMA_MODE_LABELS: [&str; 3] = [
+    "一键部署 SnowLuma 完整版（推荐，自动下载配置并启动）",
+    "一键部署 SnowLuma Lite 版（需本机 Node 24.22.1+ / 26.12.1+）",
+    "手动填写已有 SnowLuma 实例连接信息",
 ];
 
 const FEISHU_MODE_LABELS: [&str; 2] = ["扫码一键创建应用（推荐）", "手动填写 App ID 与 Secret"];
@@ -225,6 +232,12 @@ pub(crate) fn render_channels_settings(
             hits,
             ChannelsRow::Platform,
         ),
+        ChannelsScreen::SnowlumaMode => {
+            render_snowluma_mode(frame, content, channels, pointer, theme, tick, hits)
+        }
+        ChannelsScreen::Deploy => {
+            render_deploy(frame, content, channels, pointer, theme, tick, hits)
+        }
         ChannelsScreen::AddFeishuMode => render_choices(
             frame,
             content,
@@ -244,6 +257,132 @@ pub(crate) fn render_channels_settings(
             render_group_settings(frame, content, channels, pointer, theme, tick, hits)
         }
     }
+}
+
+fn render_snowluma_mode(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    _tick: u64,
+    hits: &mut HitMap,
+) {
+    render_choices(
+        frame,
+        area,
+        "SnowLuma（QQ OneBot v11）· 选择接入方式（c 切换同意协议，m 切换部署模式）",
+        &SNOWLUMA_MODE_LABELS,
+        channels.platform_cursor,
+        pointer,
+        theme,
+        hits,
+        ChannelsRow::SnowlumaMode,
+    );
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  部署连接模式：{}  （按 m 切换）", channels.deploy_mode),
+            theme.fg(theme.sage),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  EULA 与隐私政策：{}  （按 c 切换；SnowLuma 为非商业许可第三方项目）",
+                if channels.deploy_consent {
+                    "已同意"
+                } else {
+                    "未同意"
+                }
+            ),
+            if channels.deploy_consent {
+                theme.fg(theme.sage)
+            } else {
+                theme.fg(theme.amber)
+            },
+        )),
+    ];
+    let mut bottom = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height.min(3),
+    };
+    bottom.y = area.bottom().saturating_sub(3);
+    frame.render_widget(Paragraph::new(lines), bottom);
+}
+
+fn render_deploy(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    _pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    tick: u64,
+    _hits: &mut HitMap,
+) {
+    let status = &channels.deploy_status;
+    let str_field = |key: &str| {
+        status
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-")
+            .to_owned()
+    };
+    let bool_field = |key: &str| {
+        status
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let spin = spinner(tick);
+    let running = bool_field("running");
+    let installed = bool_field("installed");
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "SnowLuma 一键部署与托管（Enter/按键操作，Esc 返回）",
+            theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "  状态：{} {}    已安装：{}",
+            spin,
+            if running { "运行中" } else { "未运行" },
+            if installed { "是" } else { "否" }
+        )),
+        Line::from(format!(
+            "  版本：{}    部署方式：{}    连接模式：{}",
+            str_field("version"),
+            str_field("method"),
+            str_field("mode")
+        )),
+        Line::from(format!("  WebUI 地址：{}", str_field("webuiUrl"))),
+    ];
+    if let Some(pwd) = status
+        .get("webuiPassword")
+        .and_then(serde_json::Value::as_str)
+    {
+        lines.push(Line::from(format!("  WebUI 初始密码：{pwd}")));
+    }
+    lines.push(Line::from(format!(
+        "  关联 Blora 渠道：{}",
+        str_field("channelId")
+    )));
+    if let Some(err) = &channels.error {
+        lines.push(Line::from(Span::styled(
+            format!("  错误：{err}"),
+            theme.fg(theme.rose),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  [d] 一键部署    [s] 启动    [t] 停止    [r] 刷新    [Esc] 返回",
+        theme.fg(theme.text_dim),
+    )));
+    lines.push(Line::from(Span::styled(
+        "  完整图形化分步向导请打开 Web 设置 → SnowLuma 部署",
+        theme.mute(),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQuick)> {
@@ -276,6 +415,8 @@ fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQui
             ("刷新", ChannelsQuick::Refresh),
             ("返回详情", ChannelsQuick::Back),
         ],
+        ChannelsScreen::SnowlumaMode => vec![("返回平台选择", ChannelsQuick::Back)],
+        ChannelsScreen::Deploy => vec![("返回列表", ChannelsQuick::Back)],
         ChannelsScreen::AddPlatform
         | ChannelsScreen::AddFeishuMode
         | ChannelsScreen::DeleteConfirm => vec![("返回", ChannelsQuick::Back)],
@@ -631,6 +772,10 @@ fn render_detail(
     }
 }
 
+fn channels_previews_token(item: &blora_types::channels::ChannelStatusInfo) -> Option<String> {
+    item.previews.token_preview.clone()
+}
+
 fn render_permissions(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -761,11 +906,6 @@ fn render_permissions(
         );
     }
 }
-
-fn channels_previews_token(item: &blora_types::channels::ChannelStatusInfo) -> Option<String> {
-    item.previews.token_preview.clone()
-}
-
 
 fn render_delete_confirm(
     frame: &mut Frame<'_>,

@@ -323,3 +323,49 @@ impl DaemonClient {
         self.get_json("/api/channels/qq/status")
     }
 }
+
+impl DaemonClient {
+    pub fn snowluma_deploy_status(&self) -> Result<Value, DaemonClientError> {
+        self.get_json("/api/snowluma/deploy/status")
+    }
+
+    pub fn snowluma_deploy_releases(
+        &self,
+        mirror: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let path = match mirror.filter(|s| !s.trim().is_empty()) {
+            Some(m) => format!(
+                "/api/snowluma/deploy/releases?mirror={}",
+                encode_query_component(m)
+            ),
+            None => "/api/snowluma/deploy/releases".to_owned(),
+        };
+        self.get_json(&path)
+    }
+
+    pub fn snowluma_deploy_install(&self, body: &Value) -> Result<Value, DaemonClientError> {
+        self.post_json("/api/snowluma/deploy/install", body)
+    }
+
+    pub fn snowluma_deploy_job(&self, id: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/snowluma/deploy/job/{}",
+            encode_query_component(id)
+        ))
+    }
+
+    pub fn snowluma_deploy_action(
+        &self,
+        action: &str,
+        body: &Value,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/snowluma/deploy/{}", encode_query_component(action)),
+            body,
+        )
+    }
+
+    pub fn snowluma_deploy_logs(&self, tail: usize) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!("/api/snowluma/deploy/logs?tail={tail}"))
+    }
+}

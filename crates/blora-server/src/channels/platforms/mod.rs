@@ -6,6 +6,7 @@
 pub(crate) mod bluebubbles;
 pub(crate) mod feishu;
 pub(crate) mod qq;
+pub(crate) mod snowluma;
 pub(crate) mod wecom;
 pub(crate) mod weixin;
 
@@ -16,6 +17,7 @@ use std::sync::Arc;
 pub(crate) fn build_adapter(
     cfg: &ChannelConfig,
     store: Arc<ChannelStore>,
+    snowluma_registry: &Arc<snowluma::SnowLumaRegistry>,
 ) -> Result<Arc<dyn ChannelAdapter>, String> {
     cfg.validate(true)?;
     match cfg.platform.as_str() {
@@ -24,6 +26,11 @@ pub(crate) fn build_adapter(
         "wecom" => Ok(Arc::new(wecom::WeComAdapter::new(cfg))),
         "bluebubbles" => Ok(Arc::new(bluebubbles::BlueBubblesAdapter::new(cfg))),
         "qq" => Ok(Arc::new(qq::QqAdapter::new_with_store(cfg, store))),
+        "snowluma" => {
+            let adapter = snowluma::SnowLumaAdapter::new(cfg);
+            snowluma_registry.register(&cfg.id, &adapter.shared());
+            Ok(Arc::new(adapter))
+        }
         other => Err(format!("尚未实现平台适配器: {other}")),
     }
 }

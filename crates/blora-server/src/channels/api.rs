@@ -92,6 +92,7 @@ fn slug_for_platform(platform: &str) -> String {
         "wecom" => "wecom".to_owned(),
         "bluebubbles" => "imessage".to_owned(),
         "qq" => "qq".to_owned(),
+        "snowluma" => "snowluma".to_owned(),
         _ => "channel".to_owned(),
     }
 }
@@ -806,7 +807,7 @@ async fn qq_status(Extension(mgr): Extension<Arc<ChannelManager>>) -> axum::resp
     let mut online = false;
     let mut channels = Vec::new();
     for info in list {
-        if info.config.platform != "qq" {
+        if info.config.platform != "qq" && info.config.platform != "snowluma" {
             continue;
         }
         let is_online = info.state == "online" && info.connected_at.is_some();

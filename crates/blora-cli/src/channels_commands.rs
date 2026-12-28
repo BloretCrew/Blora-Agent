@@ -12,8 +12,9 @@ use blora_types::channels::{
     ApprovedUser, ChannelConfig, ChannelPermissionInfo, ChannelPermissionStatus,
     ChannelSecretPreviews, ChannelStatusInfo, ChannelStore, GROUP_SCOPE_ALL,
     GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupSettingsPatch, GroupStore, PLATFORM_BLUEBUBBLES,
-    PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN, PairingApproveOutcome,
-    PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse, QrLoginStatusResponse,
+    PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_SNOWLUMA, PLATFORM_WECOM, PLATFORM_WEIXIN,
+    PairingApproveOutcome, PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse,
+    QrLoginStatusResponse,
 };
 use qrcode::QrCode;
 
@@ -271,8 +272,8 @@ fn print_rows(rows: &[StatusRow], daemon_online: bool) {
         return;
     }
     println!(
-        "{:<20} {:<13} {:<26} {:<30} LAST ERROR",
-        "ID", "PLATFORM", "STATE", "凭证摘要"
+        "{:<20} {:<13} {:<26} {:<30} {:<24} LAST ERROR",
+        "ID", "PLATFORM", "STATE", "凭证摘要", "平台权限"
     );
     for row in rows {
         println!(
@@ -405,6 +406,31 @@ fn build_add_config(
                 }
             }
         }
+        PLATFORM_SNOWLUMA => {
+            cfg.token = args
+                .token
+                .clone()
+                .or_else(|| first_env(&["BLORA_SNOWLUMA_TOKEN", "SNOWLUMA_ACCESS_TOKEN"]));
+            cfg.base_url = args
+                .base_url
+                .clone()
+                .or_else(|| first_env(&["BLORA_SNOWLUMA_BASE_URL"]));
+            cfg.websocket_url = args
+                .websocket_url
+                .clone()
+                .or_else(|| first_env(&["BLORA_SNOWLUMA_WEBSOCKET_URL"]));
+            cfg.connection_mode = args
+                .connection_mode
+                .clone()
+                .or_else(|| first_env(&["BLORA_SNOWLUMA_CONNECTION_MODE"]))
+                .unwrap_or_else(|| "websocket".to_owned());
+            cfg.connection_mode =
+                blora_types::channels::normalize_snowluma_mode(&cfg.connection_mode)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                    .to_owned();
+            cfg.webhook_base_url = args.webhook_base_url.clone();
+            cfg.webhook_listen = args.webhook_listen.clone();
+        }
         PLATFORM_BLUEBUBBLES => {
             cfg.server_url = args
                 .server_url
@@ -437,6 +463,9 @@ fn build_add_config(
             PLATFORM_QQ => {
                 "示例：blora channels add qq --app-id <AppID> --app-secret <AppSecret> [--group-policy mention] [--domain sandbox]"
             }
+            PLATFORM_SNOWLUMA => {
+                "示例：blora channels add snowluma --token <accessToken> [--connection-mode websocket] [--websocket-url ws://127.0.0.1:3001/]，或加 --deploy --yes-consent 一键部署"
+            }
             _ => "示例：blora channels add <platform> --id <id>",
         };
         format!("{err}\n请补齐必填参数。{example}")
@@ -450,6 +479,18 @@ fn add_channel(
     client: Option<&DaemonClient>,
     args: &AddChannelArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if args.platform == PLATFORM_SNOWLUMA {
+        if args.deploy {
+            let home = crate::state_commands::resolve_home(None)?;
+            return crate::snowluma_commands::deploy_for_channel(&home, args);
+        }
+        if args.qr {
+            return Err(
+                "SnowLuma 不支持扫码登录；请使用 --token <accessToken> 或 --deploy 一键部署".into(),
+            );
+        }
+    }
+
     if args.platform == PLATFORM_QQ && args.qr {
         return Err(
             "QQ 官方机器人不支持扫码登录，请使用 --app-id / --app-secret（在 q.qq.com 控制台获取）"
@@ -485,6 +526,36 @@ fn add_channel(
     }
 
     let cfg = build_add_config(store, args)?;
+    if cfg.platform == PLATFORM_SNOWLUMA {
+        let mode = cfg.snowluma_mode();
+        match mode.as_str() {
+            blora_types::channels::SNOWLUMA_MODE_WEBSOCKET => {
+                println!(
+                    "提示：正向 WebSocket 模式连接 SnowLuma wsServers（默认 {}）。",
+                    cfg.snowluma_ws_url()
+                );
+            }
+            blora_types::channels::SNOWLUMA_MODE_HTTP_SSE => {
+                println!(
+                    "提示：HTTP SSE 模式使用 SnowLuma httpServers {} 并需开启 enableSse=true，事件地址为 {{base}}/_events。",
+                    cfg.snowluma_http_base()
+                );
+            }
+            blora_types::channels::SNOWLUMA_MODE_WEBSOCKET_REVERSE
+            | blora_types::channels::SNOWLUMA_MODE_HTTP_WEBHOOK => {
+                println!(
+                    "提示：反向/上报模式需要将 SnowLuma 连接地址指向 http://<daemon可达地址>/webhooks/snowluma/{}/<回调令牌>，令牌计算为 hex(HMAC_SHA256(accessToken, \"snowluma-webhook\"))。",
+                    cfg.id
+                );
+            }
+            _ => {}
+        }
+        if cfg.group_policy == "disabled" {
+            println!(
+                "提示：群聊策略默认 disabled；如需群内使用请加 --group-policy mention 或开启对应群授权。"
+            );
+        }
+    }
     if cfg.platform == PLATFORM_QQ {
         if cfg.group_policy == "disabled" {
             println!(
@@ -922,6 +993,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snowluma_add_config_validates_modes_and_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(tmp.path().join("channels"));
+        let build_from = |extra: &[&str]| {
+            let mut argv = vec![
+                "blora".to_owned(),
+                "channels".to_owned(),
+                "add".to_owned(),
+                "snowluma".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let cli = <crate::cli_schema::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            match cli.command {
+                Some(crate::cli_schema::Commands::Channels {
+                    command: ChannelsCommands::Add(args),
+                }) => build_add_config(&store, &args),
+                _ => panic!("expected channels add"),
+            }
+        };
+        assert!(build_from(&[]).is_err());
+        let cfg = build_from(&["--token", "tok1234567890abcdef"]).unwrap();
+        assert_eq!(cfg.platform, "snowluma");
+        assert_eq!(cfg.snowluma_mode(), "websocket");
+        assert_eq!(cfg.snowluma_ws_url(), "ws://127.0.0.1:3001/");
+        let reverse = build_from(&[
+            "--token",
+            "tok1234567890abcdef",
+            "--connection-mode",
+            "http-webhook",
+            "--base-url",
+            "http://127.0.0.1:3000",
+        ])
+        .unwrap();
+        assert_eq!(reverse.snowluma_mode(), "http-webhook");
+        assert_eq!(reverse.snowluma_http_base(), "http://127.0.0.1:3000");
+    }
+
+    #[test]
     fn qq_add_config_validates_secret_and_sandbox() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ChannelStore::new(tmp.path().join("channels"));
@@ -1030,6 +1139,14 @@ mod tests {
             password: None,
             webhook_base_url: None,
             webhook_listen: None,
+            token: None,
+            base_url: None,
+            websocket_url: None,
+            connection_mode: None,
+            deploy: false,
+            flavor: None,
+            yes_consent: false,
+            local_package: None,
         };
         let cfg = build_add_config(&store, &args).expect("build wecom config");
         assert_eq!(cfg.id, "wecom");

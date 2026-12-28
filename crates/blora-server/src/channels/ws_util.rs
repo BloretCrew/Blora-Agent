@@ -14,7 +14,10 @@ use tungstenite::{Message, WebSocket};
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare == "localhost" || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    bare == "localhost"
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) enum WsStream {
@@ -47,22 +50,22 @@ impl Write for WsStream {
     }
 }
 
-fn connect_tcp(ws_url: &str) -> Result<(WsStream, TcpStream), String> {
-    let parsed = url::Url::parse(ws_url).map_err(|e| format!("WebSocket URL 无效: {e}"))?;
+fn connect_tcp(ws_url: &str, allow_plain_ws: bool) -> Result<(WsStream, TcpStream), String> {
+    let parsed = url::Url::parse(ws_url).map_err(|e| format!("URL 无效: {e}"))?;
     let scheme = parsed.scheme();
     let host = parsed
         .host_str()
-        .ok_or_else(|| "WebSocket URL 缺少主机名".to_owned())?
+        .ok_or_else(|| "URL 缺少主机名".to_owned())?
         .to_owned();
     let is_tls = match scheme {
-        "wss" => true,
-        "ws" if is_loopback_host(&host) => false,
-        "ws" => return Err("非回环地址必须使用 wss://".to_owned()),
-        _ => return Err(format!("不支持的 WebSocket scheme: {scheme}")),
+        "wss" | "https" => true,
+        "ws" | "http" if allow_plain_ws || is_loopback_host(&host) => false,
+        "ws" | "http" => return Err("非回环地址必须使用加密连接（wss:// / https://）".to_owned()),
+        _ => return Err(format!("不支持的 URL scheme: {scheme}")),
     };
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| "WebSocket URL 缺少端口".to_owned())?;
+        .ok_or_else(|| "URL 缺少端口".to_owned())?;
     let bare_host = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -117,6 +120,11 @@ fn connect_tcp(ws_url: &str) -> Result<(WsStream, TcpStream), String> {
     ))
 }
 
+/// Connect a raw HTTP(S) stream for SSE/long-lived streaming requests.
+pub(crate) fn connect_http_stream(url: &str) -> Result<(WsStream, TcpStream), String> {
+    connect_tcp(url, true)
+}
+
 pub(crate) struct ConnectedWs {
     pub ws: WebSocket<WsStream>,
     pub tcp: TcpStream,
@@ -127,7 +135,16 @@ pub(crate) fn connect_ws(
     extra_headers: &[(&str, &str)],
     max_bytes: usize,
 ) -> Result<ConnectedWs, String> {
-    let (stream, tcp) = connect_tcp(ws_url)?;
+    connect_ws_with_options(ws_url, extra_headers, max_bytes, false)
+}
+
+pub(crate) fn connect_ws_with_options(
+    ws_url: &str,
+    extra_headers: &[(&str, &str)],
+    max_bytes: usize,
+    allow_plain_ws: bool,
+) -> Result<ConnectedWs, String> {
+    let (stream, tcp) = connect_tcp(ws_url, allow_plain_ws)?;
     let mut request = ws_url
         .into_client_request()
         .map_err(|e| format!("构建握手请求失败: {e}"))?;
@@ -156,7 +173,10 @@ pub(crate) fn send_text<S: Read + Write>(ws: &mut WebSocket<S>, text: &str) -> R
         .map_err(|e| format!("WebSocket 发送失败: {e}"))
 }
 
-pub(crate) fn send_binary<S: Read + Write>(ws: &mut WebSocket<S>, bytes: Vec<u8>) -> Result<(), String> {
+pub(crate) fn send_binary<S: Read + Write>(
+    ws: &mut WebSocket<S>,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
     ws.send(Message::Binary(bytes.into()))
         .map_err(|e| format!("WebSocket 发送失败: {e}"))
 }
@@ -240,4 +260,3 @@ pub(crate) fn is_safe_base_url(base: &str) -> bool {
     }
     false
 }
-

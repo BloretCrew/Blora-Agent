@@ -24,6 +24,7 @@ const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
 const BA_SETTINGS_JS: &str = include_str!("../../../web/ba-settings.js");
 const BA_SETTINGS_CSS: &str = include_str!("../../../web/ba-settings.css");
 const BA_GROUP_JS: &str = include_str!("../../../web/ba-group.js");
+const BA_SNOWLUMA_JS: &str = include_str!("../../../web/ba-snowluma.js");
 const BA_GROUP_CSS: &str = include_str!("../../../web/ba-group.css");
 const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
@@ -97,6 +98,10 @@ pub(super) async fn ba_settings_js(headers: HeaderMap) -> Response {
 
 pub(super) async fn ba_settings_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, BA_SETTINGS_CSS)
+}
+
+pub(super) async fn ba_snowluma_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_SNOWLUMA_JS)
 }
 
 pub(super) async fn ba_group_js(headers: HeaderMap) -> Response {

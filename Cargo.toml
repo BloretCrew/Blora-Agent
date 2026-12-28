@@ -85,6 +85,9 @@ clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"
 dirs = "6"
 fs4 = "1"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 globset = "0.4"
 ignore = "0.4"
 ratatui = "0.29"
