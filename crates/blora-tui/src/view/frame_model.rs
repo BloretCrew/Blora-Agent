@@ -4,8 +4,8 @@
 //! Borrowed input snapshot shared by the main-frame and dialog renderers.
 
 use super::{
-    AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog,
-    GitStatusInfo, HarnessDialog, McpDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog,
+    AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog, GitStatusInfo,
+    HarnessDialog, McpDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog,
     ProjectPicker, ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog,
     ToolDetailDialog, ToolDialog,
 };

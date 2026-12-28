@@ -3159,6 +3159,7 @@ async fn session_mode_rejects_stale_sequence_without_overwriting_the_winner() {
     let current: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(current["mode"], winner["mode"]);
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_routing_can_change_while_running() {
     let harness = OAuthHarness::new(false).await;

@@ -64,7 +64,7 @@ mod session_dialogs;
 mod session_picker;
 mod settings_page;
 pub(super) use session_picker::{render_folder_picker, render_project_picker};
-mod channels_dialog;
+pub(crate) mod channels_dialog;
 mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;

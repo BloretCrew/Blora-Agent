@@ -1,22 +1,22 @@
-# SnowLuma 接入与一键部署指南
+# SnowLuma 接入与部署指南
 
-SnowLuma 是独立的第三方 QQ 客户端互操作运行时，把 QQ 原生会话转换为 **OneBot v11** 动作与事件。Blora Agent 内置了 SnowLuma 渠道适配器（`platform: "snowluma"`），并支持在 Blora 内**一键下载、校验、安装、配置和托管 SnowLuma**，无需手动编辑端口与令牌。
+SnowLuma 是独立的第三方 QQ 客户端互操作运行时，把 QQ 原生会话转换为 **OneBot v11** 动作与事件。Blora Agent 内置了 SnowLuma 渠道适配器（`platform: "snowluma"`），并支持在 Blora 内**下载、校验、安装、配置和托管 SnowLuma**，无需手动编辑端口与令牌。
 
-> 合规提示：SnowLuma 与腾讯 / QQ 无隶属或授权关系，使用**源码可见非商业许可**（非 OSI 开源许可），并受 `EULA.md` 与 `PRIVACY.md` 约束。首次在 Blora 内安装前必须明确勾选同意 EULA 与隐私政策；Blora 绝不静默代用户接受。
+> 合规提示：SnowLuma 与腾讯 / QQ 无隶属或授权关系，使用**源码可见非商业许可**（非 OSI 开源许可），并受 `EULA.md` 与 `PRIVACY.md` 约束。首次在 Blora 内安装前必须明确勾选同意 EULA 与隐私政策；Blora 不代用户接受。
 
-## 1. 一键部署（推荐）
+## 1. 部署（推荐）
 
-### Web 完整图形化向导
+### Web 图形向导
 
 1. 确保 Blora daemon 正在运行（`blora daemon start`），打开 Web 界面。
-2. 点击右上角齿轮「设置」或输入 `/settings`，在左侧分类栏点击 **「SnowLuma 部署」**（也可通过「IM 渠道 → 添加渠道 → SnowLuma → 一键部署与向导」进入）。
+2. 点击右上角齿轮「设置」或输入 `/settings`，在左侧分类栏点击 **「SnowLuma 部署」**（也可通过「IM 渠道 → 添加渠道 → SnowLuma → 部署向导」进入）。
 3. 按 7 步向导操作：
    - **第 1 步 环境检测**：显示 OS/架构、原生发行包支持、系统 Node 版本、Docker 可用性、端口占用与已安装实例状态，可修改 WebUI / HTTP / WebSocket 端口（被占用时自动挑选空闲端口）。
    - **第 2 步 安装选项**：选择原生发行包（完整版 / Lite 版）或 Docker 容器，可指定版本号、GitHub 镜像前缀、离线安装包路径；**勾选同意 EULA 与隐私政策**。
    - **第 3 步 连接配置**：选择连接模式（正向 WebSocket / 反向 WebSocket / HTTP+SSE / HTTP+上报），可自定义 accessToken（留空自动生成）、Blora 渠道 ID、权限模式、私聊/群聊策略、回调地址、WebUI 密码与已有配置处理策略（覆盖并备份 / 合并 / 跳过）。
-   - **第 4 步 下载安装**：显示实时阶段、百分比与状态；下载包经 **SHA-256 强制校验**，并在隔离 staging 目录做安全解压（拒绝路径穿越与符号链接逃逸），支持中途取消。
+   - **第 4 步 下载安装**：显示实时阶段、百分比与状态；下载包经 SHA-256 校验后在临时目录解压安装，支持中途取消。
    - **第 5 步 启动就绪**：启动 SnowLuma 子进程（`cwd` 为独立 `data/` 数据目录），轮询 WebUI 健康检查，展示 WebUI 地址与初始密码（支持显示/隐藏与复制）以及实时运行日志。
-   - **第 6 步 QQ 接入**：一键打开 SnowLuma WebUI、复制初始密码；提示先启动并登录 QQ 客户端。Blora 已默认设置 `SNOWLUMA_HOOK_AUTOLOAD=1`（自动加载发现的 QQ 进程），在 WebUI 确认账号已接入后点击「测试 OneBot 连接」验证 `get_login_info`。
+   - **第 6 步 QQ 接入**：打开 SnowLuma WebUI、复制初始密码；提示先启动并登录 QQ 客户端。Blora 已默认设置 `SNOWLUMA_HOOK_AUTOLOAD=1`（自动加载发现的 QQ 进程），在 WebUI 确认账号已接入后点击「测试 OneBot 连接」验证 `get_login_info`。
    - **第 7 步 完成**：汇总版本、WebUI、渠道 ID 与连接模式，并提供「打开 SnowLuma WebUI」「前往 Blora 渠道管理」按钮。
 4. 安装完成后，Blora 会**自动保存并热启动对应的 SnowLuma 渠道**，无需手动复制令牌。
 
@@ -30,13 +30,13 @@ SnowLuma 是独立的第三方 QQ 客户端互操作运行时，把 QQ 原生会
 - **卸载**：可分别选择是否清除数据目录（默认保留 `data/`）、删除关联 Blora 渠道（默认勾选）和删除运行时版本文件
 - 随 Blora daemon 启动自动拉起 SnowLuma（可在安装时开关），daemon 退出时自动停止其托管的 SnowLuma 进程
 
-### CLI 一键部署
+### CLI 部署
 
 ```bash
 # 确保 daemon 已启动
 blora daemon start
 
-# 一键部署 SnowLuma 并创建渠道（需显式同意 EULA 与隐私政策）
+# 部署 SnowLuma 并创建渠道（需显式同意 EULA 与隐私政策）
 blora snowluma deploy --yes-consent
 
 # 指定连接模式、渠道 ID 与 Lite 发行版
@@ -60,12 +60,12 @@ blora snowluma uninstall --yes                 # 默认保留 data/ 数据目录
 blora snowluma uninstall --yes --purge-data --remove-channel --delete-runtime
 ```
 
-### TUI 渠道设置中的完整图形化向导与管理面板
+### TUI 渠道设置中的图形向导与管理面板
 
-TUI 内置与 Web 端一致的 **7 步完整图形化分步向导**（无需打开浏览器即可完成安装全流程）：
+TUI 内置与 Web 端一致的 **7 步图形向导**（无需打开浏览器即可完成安装全流程）：
 
 1. **入口**：打开 `/channels`（或 `/settings` 切到「渠道」）→ `a` 新增渠道 → 选择 **SnowLuma / QQ OneBot**：
-   - 第 1/2 项直接进入 SnowLuma **一键部署完整版 / Lite 版 7 步图形化向导**（完整版 / Lite 预选写入表单）
+   - 第 1/2 项直接进入 SnowLuma **完整版 / Lite 版 7 步部署向导**（完整版 / Lite 预选写入表单）
    - 第 3 项「手动填写已有 SnowLuma 实例连接信息」进入常规渠道表单
    - 在此页按 `o` 或回车管理已有实例，直接进入「SnowLuma 部署管理面板」
 2. **7 步向导内容与操作**（顶部显示 7 步进度胶囊 `●1 环境检测 › …`）：
@@ -79,7 +79,7 @@ TUI 内置与 Web 端一致的 **7 步完整图形化分步向导**（无需打�
 3. **鼠标与键盘**：所有表单行、底部操作按钮均支持鼠标点击；快捷键 `↑↓` 选行、`←→` 改选项、`Enter` 编辑或执行、`Ctrl+V` 粘贴、`Esc` 上一步/返回（第 1 步按 `Esc` 返回管理面板）、`r` 刷新、`t` 测试连接。加载状态统一使用星动画。
 4. **部署管理面板**（SnowLuma 选择页按 `o` 进入，或向导弹 `Esc` 回退进入）：
    - 展示运行/安装状态、版本、部署方式、模式、WebUI 地址与密码、关联 Blora 渠道与运行日志。
-   - 一键进入 7 步向导、启动/停止/重启、检查并升级最新版、回滚到上一版本、测试 OneBot 连接、刷新状态与日志。
+   - 进入 7 步向导、启动/停止/重启、检查并升级最新版、回滚到上一版本、测试 OneBot 连接、刷新状态与日志。
    - 卸载：按 `u` 或选中「卸载 SnowLuma…」展开卸载确认项（默认保留 `data` 数据目录、删除运行时并删除关联渠道），确认执行卸载；连续两次 `Esc` 返回渠道列表。
 
 ### 部署目录布局
@@ -94,7 +94,7 @@ TUI 内置与 Web 端一致的 **7 步完整图形化分步向导**（无需打�
 
 ## 2. 四种 OneBot 连接模式与自动生成的配置
 
-一键部署会在 `data/config/onebot.json` 生成符合 SnowLuma schema 的完整配置，并同步创建对应的 Blora 渠道（`instances/<channelId>.json`）：
+部署会在 `data/config/onebot.json` 生成符合 SnowLuma schema 的完整配置，并同步创建对应的 Blora 渠道（`instances/<channelId>.json`）：
 
 | 连接模式 `connectionMode` | SnowLuma 侧自动生成的网络节点 | Blora 渠道连接方式 |
 | --- | --- | --- |
@@ -171,7 +171,7 @@ blora channels add snowluma \
 | --- | --- | --- |
 | GET | `/api/snowluma/deploy/status` | 安装/运行状态、版本、端口、Node/Docker 支持情况、WebUI 地址与初始密码 |
 | GET | `/api/snowluma/deploy/releases?mirror=` | 查询官方可用版本与资产列表 |
-| POST | `/api/snowluma/deploy/install` | 提交一键安装/离线安装任务，返回任务 JSON（含 `id`） |
+| POST | `/api/snowluma/deploy/install` | 提交安装/离线安装任务，返回任务 JSON（含 `id`） |
 | GET | `/api/snowluma/deploy/job/{id}` | 查询任务阶段、进度、消息与安装结果摘要 |
 | GET | `/api/snowluma/deploy/events` | SSE 实时推送任务进度事件 |
 | POST | `/api/snowluma/deploy/cancel` | 取消正在进行的安装/升级任务（body 可选 `{jobId}`） |
@@ -185,7 +185,7 @@ blora channels add snowluma \
 
 ## 6. 常见问题与已知限制
 
-- **一键部署提示缺少 Node.js**：Lite 发行版不捆绑 Node，要求 Node `^24.22.1 || >=26.12.1`；若完整版资产内也未带 `node` 二进制，请安装 Node 24+ 或改用自带运行时的完整包。Windows 使用 `node.exe`。
+- **部署提示缺少 Node.js**：Lite 发行版不捆绑 Node，要求 Node `^24.22.1 || >=26.12.1`；若完整版资产内也未带 `node` 二进制，请安装 Node 24+ 或改用自带运行时的完整包。Windows 使用 `node.exe`。
 - **平台支持**：原生发行包覆盖 Linux x64/arm64 与 Windows x64。macOS 原生包不存在，可选择 **Docker 模式**（需安装并启动 Docker）或手动部署 SnowLuma 后手动添加渠道。
 - **SnowLuma WebUI 登录后提示改密码**：SnowLuma 首次启动生成的密码带 `mustChangePassword=true`，登录后按页面提示设置新密码即可；若不修改直接关闭，下次启动会重新生成随机密码。
 - **机器人在 QQ 内收不到消息**：先确认 QQ 客户端已登录且 SnowLuma WebUI 中对应账号处于已接入状态，并点击「测试 OneBot 连接」检查 `get_login_info`。若使用 `http-sse` 或 `http-webhook` 手动连接 SnowLuma，请确认 `enableSse` 已开启或 `httpClients.url` 填了正确的回调 URL（含路径令牌）。

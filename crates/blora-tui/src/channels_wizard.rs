@@ -4176,7 +4176,11 @@ mod tests {
 
     #[test]
     fn settings_page_count_and_tab_labels_include_channels() {
-        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 9);
+        assert_eq!(
+            crate::settings::SETTINGS_PAGE_COUNT,
+            crate::settings::SETTINGS_PAGES.len()
+        );
+        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 11);
         assert_eq!(crate::settings::CHANNELS_SETTINGS_PAGE, 6);
         assert_eq!(crate::settings::NEW_SESSION_PAGE, 7);
         assert_eq!(crate::settings::GROUP_SETTINGS_PAGE, 8);

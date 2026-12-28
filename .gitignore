@@ -20,6 +20,7 @@ config.json.save
 .claude/scheduled_tasks.json
 config.json
 release/
+
 # 本地 harness 源码（仅供学习请求指纹，勿提交）
 /claude-code-source-code/
 /codex/
@@ -38,7 +39,7 @@ release/
 /BloraDesign3-ARCHIVE/
 /.claude/worktrees/
 
-# 运行时数据（实例设备码等）
+# 运行时数据
 data/
 
 # Tauri 打包前暂存的 daemon 侧车二进制
