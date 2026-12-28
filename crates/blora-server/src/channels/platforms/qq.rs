@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::Message;
@@ -1073,6 +1074,111 @@ impl QqApi {
 }
 
 // ---------------------------------------------------------------------------
+// Bot slash-command panel sync (QQ OpenAPI /v2/panels)
+// ---------------------------------------------------------------------------
+
+/// Stable remark used to recognize the panel owned by Blora Agent.
+pub(crate) const QQ_COMMAND_PANEL_REMARK: &str = "blora-agent-commands-v1";
+
+/// Commands available in both QQ C2C and group chats. Names include the leading
+/// slash because QQ inserts the item name directly into the chat input box.
+pub(crate) const QQ_COMMON_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "显示 Blora 命令帮助"),
+    ("/status", "查看会话与运行状态"),
+    ("/stop", "停止当前任务并清空排队"),
+    ("/new", "开启新会话（/reset 同义）"),
+    ("/approve", "批准待执行的工具调用"),
+    ("/deny", "拒绝待执行的工具调用"),
+];
+
+/// Commands only meaningful in QQ group chats.
+pub(crate) const QQ_GROUP_COMMANDS: &[(&str, &str)] = &[("/group", "查看本群授权状态")];
+
+pub(crate) fn qq_command_panel(scope: &str) -> Value {
+    let mut commands: Vec<(&str, &str)> = QQ_COMMON_COMMANDS.to_vec();
+    if scope == "group" {
+        commands.extend_from_slice(QQ_GROUP_COMMANDS);
+    }
+    let items: Vec<Value> = commands
+        .iter()
+        .map(|(name, desc)| {
+            json!({
+                "type": "command",
+                "name": name,
+                "desc": desc,
+                "only_admin": false,
+            })
+        })
+        .collect();
+    json!({
+        "items": items,
+        "remark": QQ_COMMAND_PANEL_REMARK,
+    })
+}
+
+pub(crate) fn qq_command_panel_payload(scope: &str) -> Value {
+    json!({
+        "scope": scope,
+        "target_type": "all",
+        "panel": qq_command_panel(scope),
+    })
+}
+
+fn find_blora_command_panel(list: &Value) -> Option<String> {
+    list.get("records")?.as_array()?.iter().find_map(|record| {
+        if record.get("target_type").and_then(Value::as_str) != Some("all") {
+            return None;
+        }
+        if record.pointer("/panel/remark").and_then(Value::as_str) != Some(QQ_COMMAND_PANEL_REMARK)
+        {
+            return None;
+        }
+        nonempty_str(record, "panel_id").map(str::to_owned)
+    })
+}
+
+fn sync_command_panel(api: &QqApi, scope: &str) -> Result<(), AdapterError> {
+    let list_path = format!("/v2/panels?scope={scope}&limit=50");
+    let list = api.authorized_call("GET", &list_path, None)?;
+    if let Some(panel_id) = find_blora_command_panel(&list) {
+        let path = format!("/v2/panels/{}", url_segment(&panel_id));
+        api.authorized_call(
+            "PUT",
+            &path,
+            Some(&json!({ "panel": qq_command_panel(scope) })),
+        )?;
+    } else {
+        api.authorized_call("POST", "/v2/panels", Some(&qq_command_panel_payload(scope)))?;
+    }
+    Ok(())
+}
+
+/// Register Blora's IM commands into QQ's slash-command panel for C2C and group
+/// chats. Best-effort: failures are logged and must not block message handling.
+fn sync_command_panels(api: &QqApi, shared: &QqShared) {
+    if shared.commands_synced.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut all_ok = true;
+    for scope in ["c2c", "group"] {
+        match sync_command_panel(api, scope) {
+            Ok(()) => tracing::info!(scope, "QQ 斜杠命令面板已同步"),
+            Err(err) => {
+                all_ok = false;
+                tracing::warn!(
+                    scope,
+                    error = %err.message,
+                    "QQ 斜杠命令面板同步失败（不影响消息收发，将在重连时重试）"
+                );
+            }
+        }
+    }
+    if all_ok {
+        shared.commands_synced.store(true, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Group metadata lookup (GET /v2/groups/{group_openid}/info)
 // ---------------------------------------------------------------------------
 
@@ -1236,6 +1342,8 @@ struct QqShared {
     group_info: Mutex<HashMap<String, (Option<QqGroupInfo>, Instant)>>,
     /// Extra intent negotiation state across reconnects.
     intents: Mutex<IntentNegotiation>,
+    /// Whether the bot command panels were already registered in this process.
+    commands_synced: AtomicBool,
 }
 
 impl QqShared {
@@ -2053,6 +2161,7 @@ impl ChannelAdapter for QqAdapter {
             }
             ctx.set_status(ChannelState::Starting, None);
             tokio::task::spawn_blocking(move || {
+                sync_command_panels(&api, &shared);
                 run_ws_session_blocking(&api, ws_url_override.as_deref(), &shared, ctx)
             })
             .await
@@ -3393,5 +3502,176 @@ mod tests {
         assert_eq!(p.resolved["feedback_opt"], json!("LIKE"));
 
         assert!(parse_qq_interaction_event("qq-main", &json!({"type": 11})).is_none());
+    }
+
+    #[test]
+    fn command_panel_payload_lists_blora_im_commands_within_qq_limits() {
+        let c2c = qq_command_panel_payload("c2c");
+        assert_eq!(c2c["scope"], "c2c");
+        assert_eq!(c2c["target_type"], "all");
+        assert_eq!(c2c["panel"]["remark"], QQ_COMMAND_PANEL_REMARK);
+        let c2c_items = c2c["panel"]["items"].as_array().unwrap();
+        let c2c_names: Vec<&str> = c2c_items
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        for expected in ["/help", "/status", "/stop", "/new", "/approve", "/deny"] {
+            assert!(
+                c2c_names.contains(&expected),
+                "missing {expected}: {c2c_names:?}"
+            );
+        }
+        assert!(!c2c_names.contains(&"/group"));
+
+        let group = qq_command_panel_payload("group");
+        let group_items = group["panel"]["items"].as_array().unwrap();
+        let group_names: Vec<&str> = group_items
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert!(group_names.contains(&"/help"));
+        assert!(group_names.contains(&"/group"));
+
+        for scope in ["c2c", "group"] {
+            let panel = qq_command_panel(scope);
+            let items = panel["items"].as_array().unwrap();
+            assert!(items.len() <= 20);
+            for item in items {
+                assert_eq!(item["type"], "command");
+                assert_eq!(item["only_admin"], false);
+                let name = item["name"].as_str().unwrap();
+                let desc = item["desc"].as_str().unwrap();
+                assert!(name.starts_with('/'), "{name}");
+                assert!(name.chars().count() <= 14, "{name}");
+                assert!(desc.chars().count() <= 30, "{desc}");
+            }
+        }
+    }
+
+    #[test]
+    fn finds_only_the_global_blora_command_panel() {
+        let list = json!({
+            "records": [
+                {
+                    "panel_id": "p_specific",
+                    "target_type": "specific",
+                    "panel": { "remark": QQ_COMMAND_PANEL_REMARK }
+                },
+                {
+                    "panel_id": "p_other",
+                    "target_type": "all",
+                    "panel": { "remark": "another-panel" }
+                },
+                {
+                    "panel_id": "p_blora",
+                    "target_type": "all",
+                    "panel": { "remark": QQ_COMMAND_PANEL_REMARK }
+                }
+            ]
+        });
+        assert_eq!(find_blora_command_panel(&list).as_deref(), Some("p_blora"));
+        assert!(find_blora_command_panel(&json!({})).is_none());
+    }
+
+    #[test]
+    fn sync_command_panels_creates_and_updates_global_panels() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let calls_for_server = Arc::clone(&calls);
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head_end, content_len) = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break (buf.len(), 0);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break (pos, len);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(
+                    &buf[head_end + 4..(head_end + 4 + content_len).min(buf.len())],
+                )
+                .to_string();
+                calls_for_server.lock().unwrap().push((first.clone(), body));
+                let response = if first.starts_with("POST /app/getAppAccessToken") {
+                    json!({"access_token": "tok", "expires_in": 7200})
+                } else if first.starts_with("GET /v2/panels?scope=c2c") {
+                    json!({"records": [], "next_cursor": "", "is_end": true})
+                } else if first.starts_with("POST /v2/panels") {
+                    json!({"panel_id": "p_c2c_new"})
+                } else if first.starts_with("GET /v2/panels?scope=group") {
+                    json!({
+                        "records": [{
+                            "panel_id": "p_group",
+                            "target_type": "all",
+                            "panel": { "remark": QQ_COMMAND_PANEL_REMARK }
+                        }],
+                        "next_cursor": "",
+                        "is_end": true
+                    })
+                } else if first.starts_with("PUT /v2/panels/p_group") {
+                    json!({"version": 2})
+                } else {
+                    json!({"err_code": 400, "message": format!("unexpected {first}")})
+                };
+                let text = response.to_string();
+                let status = if text.contains("unexpected") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let api = QqApi::new(
+            &format!("http://{addr}"),
+            format!("http://{addr}/app/getAppAccessToken"),
+            true,
+            "app",
+            "secret",
+        );
+        let shared = QqShared::default();
+        sync_command_panels(&api, &shared);
+        server.join().unwrap();
+        assert!(shared.commands_synced.load(Ordering::Relaxed));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert!(calls.iter().any(|(first, body)| {
+            first.starts_with("POST /v2/panels")
+                && body.contains("\"scope\":\"c2c\"")
+                && body.contains("/help")
+                && !body.contains("/group")
+        }));
+        assert!(calls.iter().any(|(first, body)| {
+            first.starts_with("PUT /v2/panels/p_group")
+                && body.contains("/group")
+                && body.contains(QQ_COMMAND_PANEL_REMARK)
+        }));
     }
 }
