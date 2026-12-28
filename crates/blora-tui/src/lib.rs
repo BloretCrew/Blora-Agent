@@ -78,8 +78,8 @@ mod slash_commands;
 mod slash_support;
 pub(crate) use slash_commands::split_slash;
 use slash_commands::{SlashContext, slash};
-mod connect_wizard;
 mod channels_wizard;
+mod connect_wizard;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
@@ -441,13 +441,15 @@ fn run_main(
                 status = message;
                 needs_redraw = true;
             }
-            let channels_active = settings_dialog.as_ref().is_some_and(|d| {
-                d.page == settings::CHANNELS_SETTINGS_PAGE
-            });
+            let group_active = settings_dialog
+                .as_ref()
+                .is_some_and(|d| d.page == settings::GROUP_SETTINGS_PAGE);
+            let channels_active = settings_dialog.is_some();
             let channels_service = channels_wizard::service_channels_state(
                 settings_dialog.as_mut().map(|d| &mut d.channels),
                 client.as_ref(),
                 channels_active,
+                group_active,
             );
             if channels_service.changed {
                 needs_redraw = true;
@@ -905,7 +907,9 @@ fn run_main(
                     .as_ref()
                     .is_some_and(|dialog| dialog.animating())
                 || settings_dialog.as_ref().is_some_and(|d| {
-                    d.page == settings::CHANNELS_SETTINGS_PAGE && d.channels.animating()
+                    (d.page == settings::CHANNELS_SETTINGS_PAGE
+                        || d.page == settings::GROUP_SETTINGS_PAGE)
+                        && d.channels.animating()
                 })
                 || session_picker
                     .as_ref()
@@ -1358,22 +1362,22 @@ fn run_main(
                             .is_some_and(|d| channels_wizard::handle_channels_paste(d, &text));
                         if !handled_channels {
                             route_paste(
-                            top_dialog,
-                            &text,
-                            PasteTargets {
-                                input: &mut input,
-                                history: &mut input_history,
-                                preview: &mut paste_preview,
-                                session_picker: session_picker.as_mut(),
-                                question: question_dialog.as_mut(),
-                                add_provider: add_provider_dialog.as_mut(),
-                                connect: connect_dialog.as_mut(),
-                                git: git_dialog.as_mut(),
-                                folder: folder_picker.as_mut(),
-                            },
-                            &session_coordinator,
-                            &sessions,
-                        );
+                                top_dialog,
+                                &text,
+                                PasteTargets {
+                                    input: &mut input,
+                                    history: &mut input_history,
+                                    preview: &mut paste_preview,
+                                    session_picker: session_picker.as_mut(),
+                                    question: question_dialog.as_mut(),
+                                    add_provider: add_provider_dialog.as_mut(),
+                                    connect: connect_dialog.as_mut(),
+                                    git: git_dialog.as_mut(),
+                                    folder: folder_picker.as_mut(),
+                                },
+                                &session_coordinator,
+                                &sessions,
+                            );
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {

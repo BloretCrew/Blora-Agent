@@ -51,10 +51,11 @@
     { name: 'yes', aliases: [], args: '[on|off]', desc: '开启 bypassPermissions 全部允许（off 恢复 auto）', group: '权限与模式' },
     { name: 'no', aliases: [], args: '', desc: '恢复自动权限模式 auto', group: '权限与模式' },
     { name: 'auto', aliases: [], args: '[on|off]', desc: '切换自动权限模式 auto', group: '权限与模式' },
-    { name: 'mode', aliases: [], args: '[code|work|agent]', desc: '查看或切换会话运行模式', group: '权限与模式' },
+    { name: 'mode', aliases: [], args: '[code|work|agent|group]', desc: '查看或切换会话运行模式', group: '权限与模式' },
     { name: 'code', aliases: [], args: '', desc: '以 code（编码）模式新开会话', group: '权限与模式' },
     { name: 'work', aliases: [], args: '', desc: '以 work（办公）模式新开会话', group: '权限与模式' },
     { name: 'agent', aliases: [], args: '', desc: '以 agent（智能体）模式新开会话', group: '权限与模式' },
+    { name: 'group', aliases: [], args: '', desc: '打开 Group 群聊页面（需 QQ 在线）', group: '权限与模式' },
     { name: 'memory', aliases: ['mem'], args: '[键名]', desc: '列出工作区记忆或查看指定键', group: '记忆与扩展' },
     { name: 'remember', aliases: [], args: '<键>=<内容>', desc: '保存一条工作区记忆', group: '记忆与扩展', needsArg: true },
     { name: 'recall', aliases: [], args: '<关键词>', desc: '按关键词搜索工作区记忆', group: '记忆与扩展', needsArg: true },
@@ -533,10 +534,14 @@
     return hash % 5;
   }
 
+  function stripGroupTimeline(text) {
+    return String(text || '').replace(/<group-timeline>[\s\S]*?<\/group-timeline>\s*/g, '').trimStart();
+  }
+
   function parseImSenderSegments(text) {
     const OPEN = '<im-meta>';
     const CLOSE = '</im-meta>';
-    let rest = String(text || '').replace(/^\s+/, '');
+    let rest = stripGroupTimeline(text).replace(/^\s+/, '');
     if (!rest.startsWith(OPEN)) return null;
     const out = [];
     while (rest.startsWith(OPEN)) {
@@ -6329,10 +6334,18 @@
           case 'mode':
           case 'code':
           case 'work':
-          case 'agent': {
+          case 'agent':
+          case 'group': {
             const target = command === 'mode' ? arg.trim().toLowerCase() : command;
-            if (!target) return reply(`${t('当前运行模式')}：${this.agentMode || 'code'}（可用值：code, work, agent）`);
-            if (!['code', 'work', 'agent'].includes(target)) return reply(t('运行模式无效，可选值：code, work, agent'));
+            if (!target) return reply(`${t('当前运行模式')}：${this.agentMode || 'code'}（可用值：code, work, agent, group）`);
+            if (target === 'group') {
+              if (window.BloraGroup && typeof window.BloraGroup.open === 'function') {
+                await window.BloraGroup.open();
+                return reply('已打开 Group 群聊页面。');
+              }
+              return reply(t('Group 群聊页面不可用（需要新版前端资源）。'));
+            }
+            if (!['code', 'work', 'agent'].includes(target)) return reply(t('运行模式无效，可选值：code, work, agent, group'));
             await this.selectAgentMode(target);
             if (command !== 'mode') {
               await this.startNew();

@@ -13,13 +13,14 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 8;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 9;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
 pub(crate) const NEW_SESSION_PAGE: usize = 7;
+pub(crate) const GROUP_SETTINGS_PAGE: usize = 8;
 pub(crate) const NEW_SESSION_ROWS: usize = 4;
 
-const NEW_SESSION_MODES: [&str; 5] = ["", "code", "work", "agent", "imagine"];
+const NEW_SESSION_MODES: [&str; 6] = ["", "code", "work", "agent", "imagine", "group"];
 const NEW_SESSION_PERMISSIONS: [&str; 6] = [
     "",
     "auto",
@@ -63,6 +64,7 @@ impl NewSessionEditor {
             "work" => "Work 办公",
             "agent" => "Agent 智能体",
             "imagine" => "Imagine 想象",
+            "group" => "Group 群聊",
             _ => "跟随默认（Code）",
         }
         .to_owned()
@@ -288,7 +290,7 @@ impl InputAction {
         if dialog.page == NEW_SESSION_PAGE {
             return self.apply_new_session(dialog);
         }
-        if dialog.page == CHANNELS_SETTINGS_PAGE {
+        if dialog.page == CHANNELS_SETTINGS_PAGE || dialog.page == GROUP_SETTINGS_PAGE {
             return match self {
                 Self::NextPage => {
                     dialog.next_page(SETTINGS_PAGE_COUNT);
@@ -927,6 +929,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         SETTINGS_DAEMON_PAGE => 13,
         CHANNELS_SETTINGS_PAGE => 24,
         NEW_SESSION_PAGE => NEW_SESSION_ROWS,
+        GROUP_SETTINGS_PAGE => 24,
         _ => 4,
     }
 }

@@ -108,6 +108,45 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
 
+CREATE TABLE IF NOT EXISTS group_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT,
+    sender_role TEXT,
+    content TEXT NOT NULL,
+    mentions TEXT NOT NULL DEFAULT '[]',
+    reply_to_message_id TEXT,
+    attachments TEXT NOT NULL DEFAULT '[]',
+    mentioned_bot INTEGER NOT NULL DEFAULT 0,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(channel_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_group_time
+    ON group_messages(channel_id, group_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_group_messages_group_consumed
+    ON group_messages(channel_id, group_id, consumed_at, seq);
+
+CREATE TABLE IF NOT EXISTS group_wake_logs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    run_id TEXT,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_group_wake_logs_group_time
+    ON group_wake_logs(channel_id, group_id, timestamp);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

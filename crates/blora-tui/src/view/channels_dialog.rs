@@ -195,21 +195,35 @@ pub(crate) fn render_channels_settings(
         ChannelsScreen::Qr => render_qr(frame, content, channels, theme, tick),
         ChannelsScreen::Pairing => render_pairing(frame, content, channels, theme, tick, hits),
         ChannelsScreen::Groups => render_groups(frame, content, channels, theme, hits),
+        ChannelsScreen::Group => {
+            render_group_settings(frame, content, channels, pointer, theme, tick, hits)
+        }
     }
 }
 
-fn quick_buttons_for(screen: ChannelsScreen) -> Vec<(&'static str, ChannelsQuick)> {
-    match screen {
-        ChannelsScreen::List => vec![
-            ("+ 新增渠道", ChannelsQuick::Add),
-            ("私聊用户", ChannelsQuick::Pairing),
-            ("群权限", ChannelsQuick::Groups),
-            ("刷新", ChannelsQuick::Refresh),
-        ],
+fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQuick)> {
+    match channels.screen {
+        ChannelsScreen::List => {
+            let mut buttons = vec![
+                ("+ 新增渠道", ChannelsQuick::Add),
+                ("私聊用户", ChannelsQuick::Pairing),
+                ("群权限", ChannelsQuick::Groups),
+                ("刷新", ChannelsQuick::Refresh),
+            ];
+            if channels.qq_online() {
+                buttons.insert(3, ("Group 群聊", ChannelsQuick::Group));
+            }
+            buttons
+        }
         ChannelsScreen::Groups => vec![
             ("批准为所有人可用", ChannelsQuick::Approve),
             ("批准为仅授权用户", ChannelsQuick::ApproveAll),
             ("移除选中", ChannelsQuick::Revoke),
+            ("返回", ChannelsQuick::Back),
+        ],
+        ChannelsScreen::Group => vec![
+            ("刷新", ChannelsQuick::Refresh),
+            ("清空时间线", ChannelsQuick::Revoke),
             ("返回", ChannelsQuick::Back),
         ],
         ChannelsScreen::Detail => vec![("返回列表", ChannelsQuick::Back)],
@@ -242,7 +256,7 @@ fn render_quick_bar(
     hits: &mut HitMap,
 ) {
     let mut x = area.x;
-    let buttons = quick_buttons_for(channels.screen);
+    let buttons = quick_buttons_for(channels);
     let groups_screen = channels.screen == ChannelsScreen::Groups;
     for (label, action) in buttons {
         let is_approve_empty = matches!(action, ChannelsQuick::Approve | ChannelsQuick::ApproveAll)
@@ -1476,6 +1490,288 @@ fn draw_pairing_section(
             hits,
         );
     }
+}
+
+pub(crate) fn render_group_settings(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    tick: u64,
+    hits: &mut HitMap,
+) {
+    if area.height < 2 || area.width < 10 {
+        return;
+    }
+    let online = channels.group_online || channels.qq_online();
+    let mut y = area.y;
+    let title = if online {
+        let busy = if channels.busy {
+            format!(" · {}", spinner(tick))
+        } else {
+            String::new()
+        };
+        format!("Group 群聊 · QQ 在线{busy}")
+    } else {
+        "Group 群聊 · QQ 未在线".to_owned()
+    };
+    frame.render_widget(
+        Paragraph::new(ellipsize(&title, usize::from(area.width)))
+            .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    y += 1;
+    if !online {
+        if y < area.bottom() {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    "QQ 渠道未在线：请先在「渠道」分页连接 QQ 机器人；在线后此处显示群聊监控与配置。",
+                    usize::from(area.width),
+                ))
+                .style(theme.mute()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+        }
+        return;
+    }
+    if y < area.bottom() {
+        frame.render_widget(
+            Paragraph::new(ellipsize(
+                "诊断：若群内非 @ 消息未出现在时间线，请在 QQ 开放平台开通群聊全量消息权限（GROUP_MESSAGE_CREATE）。",
+                usize::from(area.width),
+            ))
+            .style(theme.mute()),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    let approved = &channels.groups.approved;
+    if approved.is_empty() {
+        if y < area.bottom() {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    &format!(
+                        "暂无已批准群聊（待批准 {} 个）；请先在「群权限」中批准群。",
+                        channels.groups.pending.len()
+                    ),
+                    usize::from(area.width),
+                ))
+                .style(theme.mute()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+        }
+        return;
+    }
+    if y < area.bottom() {
+        let intro = format!(
+            "已批准群聊 {} 个（待批准 {} 个）· ←→ 切换群 · ↑↓ 选字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线",
+            approved.len(),
+            channels.groups.pending.len()
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&intro, usize::from(area.width))).style(theme.mute()),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    let group_rows = approved.len().min(4) as u16;
+    let offset = catalog_window_offset(channels.group_cursor, group_rows as usize, approved.len());
+    for idx in offset..approved.len().min(offset + group_rows as usize) {
+        if y >= area.bottom() {
+            break;
+        }
+        let g = &approved[idx];
+        let selected = idx == channels.group_cursor;
+        let rect = Rect::new(area.x, y, area.width, 1);
+        if selected {
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme.bg_select)),
+                rect,
+            );
+        }
+        let line = format!(
+            "{} {}（{}） · {} · {}",
+            if selected { "▸" } else { " " },
+            g.group_id,
+            g.channel_id,
+            g.group_mode_label(),
+            g.mode_label()
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
+            rect,
+        );
+        hits.settings_channel_rows
+            .push((rect, ChannelsRow::GroupItem(idx)));
+        y += 1;
+    }
+    let Some(group) = channels.selected_group() else {
+        return;
+    };
+    let labels = [
+        "群模式",
+        "主动发言最小间隔（秒）",
+        "每小时最多主动发言",
+        "免打扰时段",
+        "唤醒关键词",
+        "唤醒别名",
+        "允许 @全体成员",
+        "判定模型供应商",
+        "判定模型名称",
+        "定时巡场间隔（秒）",
+        "随机抽样概率（0-1）",
+    ];
+    for (field, label) in labels.iter().enumerate() {
+        if y >= area.bottom() {
+            break;
+        }
+        let selected = field == channels.group_field;
+        let rect = Rect::new(area.x, y, area.width, 1);
+        if selected {
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme.bg_select)),
+                rect,
+            );
+        }
+        let value = if let Some((edit_field, buffer)) = &channels.group_edit
+            && *edit_field == field
+        {
+            format!("{buffer}▏")
+        } else if field == 0 {
+            format!("{}（{}）", group.group_mode_label(), group.group_mode)
+        } else if field == 6 {
+            if group.allow_at_all {
+                "允许".to_owned()
+            } else {
+                "禁止".to_owned()
+            }
+        } else {
+            let raw = crate::channels_wizard::group_field_value(group, field);
+            if raw.trim().is_empty() {
+                "（空）".to_owned()
+            } else {
+                raw
+            }
+        };
+        let line = format!(
+            "{} {:<22} {}",
+            if selected { "▸" } else { " " },
+            label,
+            value
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
+            rect,
+        );
+        hits.settings_channel_rows
+            .push((rect, ChannelsRow::GroupField(field)));
+        y += 1;
+    }
+    if y < area.bottom() {
+        y += 1;
+    }
+    if y < area.bottom() {
+        let header = format!(
+            "持久化时间线（{} 条，显示最近）",
+            channels.group_timeline.len()
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&header, usize::from(area.width)))
+                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    let logs_space = area.bottom().saturating_sub(y).min(4);
+    let timeline_space = area.bottom().saturating_sub(y).saturating_sub(logs_space);
+    let timeline = &channels.group_timeline;
+    if timeline.is_empty() {
+        if y < area.bottom() {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    "暂无时间线消息（observe/proactive 模式会记录群消息）。",
+                    usize::from(area.width),
+                ))
+                .style(theme.mute()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+    } else {
+        let start = timeline.len().saturating_sub(timeline_space as usize);
+        for msg in timeline.iter().skip(start) {
+            if y >= area.bottom() {
+                break;
+            }
+            let name = msg
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&msg.sender_id);
+            let unread = if msg.consumed_at.is_none() {
+                "[未读] "
+            } else {
+                ""
+            };
+            let content = msg.content.replace('\n', " ");
+            let line = format!(
+                "  {} {}: {}{}",
+                msg.timestamp.format("%H:%M:%S"),
+                name,
+                unread,
+                content
+            );
+            frame.render_widget(
+                Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+    }
+    if y < area.bottom() {
+        let header = format!("唤醒日志（{} 条，显示最近）", channels.group_logs.len());
+        frame.render_widget(
+            Paragraph::new(ellipsize(&header, usize::from(area.width)))
+                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    if channels.group_logs.is_empty() {
+        if y < area.bottom() {
+            frame.render_widget(
+                Paragraph::new(ellipsize("暂无唤醒日志。", usize::from(area.width)))
+                    .style(theme.mute()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+        }
+    } else {
+        let start = channels
+            .group_logs
+            .len()
+            .saturating_sub(area.bottom().saturating_sub(y) as usize);
+        for log in channels.group_logs.iter().skip(start) {
+            if y >= area.bottom() {
+                break;
+            }
+            let line = format!(
+                "  {} {} {} {} {}",
+                log.timestamp.format("%H:%M:%S"),
+                log.trigger,
+                log.decision,
+                log.reason,
+                log.run_id.as_deref().unwrap_or("")
+            );
+            frame.render_widget(
+                Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.mute()),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+    }
+    let _ = (pointer, tick);
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ impl RunToolCatalog {
     ) -> Self {
         let mut base = declared_tools(mode, options.read_only, plan_mode);
         base.retain(|tool| runtime.tool_enabled_for_run(&tool.name, options));
-        base.extend(runtime.host_tool_declarations(options, options.read_only, plan_mode));
+        base.extend(runtime.host_tool_declarations(options, options.read_only, plan_mode, mode));
         let mcp = if imagine || !runtime.config.features.mcp {
             Vec::new()
         } else {
@@ -70,8 +70,12 @@ impl RunToolCatalog {
         self.base = declared_tools(mode, options.read_only, plan_mode);
         self.base
             .retain(|tool| runtime.tool_enabled_for_run(&tool.name, options));
-        self.base
-            .extend(runtime.host_tool_declarations(options, options.read_only, plan_mode));
+        self.base.extend(runtime.host_tool_declarations(
+            options,
+            options.read_only,
+            plan_mode,
+            mode,
+        ));
         self.mcp = if imagine || !runtime.config.features.mcp {
             Vec::new()
         } else {

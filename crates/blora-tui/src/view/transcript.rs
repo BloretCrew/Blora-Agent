@@ -1630,7 +1630,8 @@ fn imagine_lines(
     for item in &projection.transcript {
         match item {
             TranscriptItem::User { text, origin, .. } if origin.is_user() => {
-                let body = blora_types::im_sender::strip_envelope(text);
+                let stripped = blora_types::group_timeline::strip_group_timeline(text);
+                let body = blora_types::im_sender::strip_envelope(&stripped);
                 prompt = body.lines().next().unwrap_or("").trim().to_owned();
             }
             TranscriptItem::Tool { status, output, .. } => {
@@ -2091,8 +2092,10 @@ pub(super) fn transcript_lines(
         index += 1;
         match item {
             TranscriptItem::User { text, origin, .. } => {
+                let stripped = blora_types::group_timeline::strip_group_timeline(text);
                 if origin.is_user()
-                    && let Some(segments) = blora_types::im_sender::split_envelope_segments(text)
+                    && let Some(segments) =
+                        blora_types::im_sender::split_envelope_segments(&stripped)
                     && !segments.is_empty()
                 {
                     for (meta, body) in &segments {

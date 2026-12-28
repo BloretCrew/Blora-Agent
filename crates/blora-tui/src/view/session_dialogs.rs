@@ -257,22 +257,30 @@ fn render_settings_body(
         "网络",
         "渠道",
         "新对话",
+        "群聊",
     ];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
-    let tab_width = (tabs.width / pages.len() as u16).max(1);
-    for (index, label) in pages.iter().enumerate() {
+    let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
+    let visible_pages: Vec<(usize, &str)> = pages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
+        .map(|(index, label)| (index, *label))
+        .collect();
+    let tab_width = (tabs.width / visible_pages.len().max(1) as u16).max(1);
+    for (pos, (index, label)) in visible_pages.iter().enumerate() {
         let rect = Rect {
-            x: tabs.x + tab_width * index as u16,
+            x: tabs.x + tab_width * pos as u16,
             y: tabs.y,
-            width: if index + 1 == pages.len() {
-                tabs.width.saturating_sub(tab_width * index as u16)
+            width: if pos + 1 == visible_pages.len() {
+                tabs.width.saturating_sub(tab_width * pos as u16)
             } else {
                 tab_width
             },
             height: tabs.height,
         };
-        hits.settings_tabs.push((rect, index));
-        let selected = index == dialog.page;
+        hits.settings_tabs.push((rect, *index));
+        let selected = *index == dialog.page;
         let tab_hovered = model
             .pointer
             .is_some_and(|(col, row)| contains(rect, col, row));
@@ -315,6 +323,24 @@ fn render_settings_body(
             frame,
             hint,
             crate::channels_wizard::channels_hint(dialog),
+            theme,
+        );
+        return;
+    }
+    if dialog.page == crate::settings::GROUP_SETTINGS_PAGE {
+        crate::view::render_group_settings(
+            frame,
+            body,
+            &dialog.channels,
+            model.pointer,
+            theme,
+            model.tick,
+            hits,
+        );
+        render_settings_hint(
+            frame,
+            hint,
+            crate::channels_wizard::group_hint(dialog),
             theme,
         );
         return;
@@ -746,7 +772,9 @@ pub fn render_settings_page(
         Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.mute()),
         rule,
     );
-    let body = if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
+    let body = if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE
+        || dialog.page == crate::settings::GROUP_SETTINGS_PAGE
+    {
         body
     } else {
         let rows = crate::settings::settings_page_len(dialog.page) as u16

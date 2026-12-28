@@ -5,10 +5,11 @@
 
 use super::*;
 use crate::{
-    AppState, agents_api, assets, attachments, auth_api, auth_policy, channels, client_state_api, connector,
-    daemon_api, github_oidc_api, marketplace_api, network_api, process_api, run_controls,
-    session_clients, session_collection, session_controls, session_events, session_lifecycle_api,
-    session_runs, system_api, tasks_api, teams_api, usage_api, websocket, workbench,
+    AppState, agents_api, assets, attachments, auth_api, auth_policy, channels, client_state_api,
+    connector, daemon_api, github_oidc_api, marketplace_api, network_api, process_api,
+    run_controls, session_clients, session_collection, session_controls, session_events,
+    session_lifecycle_api, session_runs, system_api, tasks_api, teams_api, usage_api, websocket,
+    workbench,
 };
 use axum::Router;
 
@@ -66,6 +67,8 @@ pub(super) fn build(
         .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
         .route("/ba-settings.js", get(assets::ba_settings_js))
         .route("/ba-settings.css", get(assets::ba_settings_css))
+        .route("/ba-group.js", get(assets::ba_group_js))
+        .route("/ba-group.css", get(assets::ba_group_css))
         .route("/ba-pty.js", get(assets::ba_pty_js))
         .route(
             "/blora-local-adapter.js",

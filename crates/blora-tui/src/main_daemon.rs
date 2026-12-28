@@ -3841,36 +3841,32 @@ impl Ui {
             }
             // Settings is a page, not a modal: sidebar session navigation and
             // the `[`/`]` session shortcuts must reach the normal handlers.
-            let on_channels_settings_page = dialogs
-                .settings_dialog
-                .as_ref()
-                .is_some_and(|d| {
-                    d.page == crate::settings::CHANNELS_SETTINGS_PAGE && !d.minimized
-                });
-            let settings_page_bypass =
-                matches!(
-                    hit_for_dialog,
-                    Some(
-                        Hit::SidebarSession(_)
-                            | Hit::SidebarSettings
-                            | Hit::SidebarToggle
-                            | Hit::PrevSession
-                            | Hit::NextSession
-                            | Hit::ProjectPicker
-                            | Hit::SessionPicker
-                            | Hit::SessionSearch
-                            | Hit::Mode
-                            | Hit::Harness
-                    )
+            let on_channels_settings_page = dialogs.settings_dialog.as_ref().is_some_and(|d| {
+                (d.page == crate::settings::CHANNELS_SETTINGS_PAGE
+                    || d.page == crate::settings::GROUP_SETTINGS_PAGE)
+                    && !d.minimized
+            });
+            let settings_page_bypass = matches!(
+                hit_for_dialog,
+                Some(
+                    Hit::SidebarSession(_)
+                        | Hit::SidebarSettings
+                        | Hit::SidebarToggle
+                        | Hit::PrevSession
+                        | Hit::NextSession
+                        | Hit::ProjectPicker
+                        | Hit::SessionPicker
+                        | Hit::SessionSearch
+                        | Hit::Mode
+                        | Hit::Harness
                 )
-                || (!on_channels_settings_page
-                    && matches!(key_for_dialog, Some(KeyCode::Char('[' | ']'))));
+            ) || (!on_channels_settings_page
+                && matches!(key_for_dialog, Some(KeyCode::Char('[' | ']'))));
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
                 && !settings_page_bypass
             {
-                if on_channels_settings_page
-                    && let Some(dialog) = dialogs.settings_dialog.as_mut()
+                if on_channels_settings_page && let Some(dialog) = dialogs.settings_dialog.as_mut()
                 {
                     let outcome = if let Some(text) = paste_for_dialog {
                         if crate::channels_wizard::handle_channels_paste(dialog, text) {

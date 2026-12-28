@@ -623,6 +623,12 @@ impl Runtime {
             result.map(ToolOutcome::text)
         };
         let first = if let Some(host) = self.host_tool(&call.name) {
+            if !host.offered_in(mode) {
+                return Err(BloraError::Policy(format!(
+                    "{} is not available in this mode",
+                    call.name
+                )));
+            }
             let mut allowed = true;
             if host.requires_approval() && options.permission_mode() != PermissionMode::Yolo {
                 let summary = format!("{} requires approval", call.name);

@@ -415,6 +415,79 @@ pub(crate) enum GroupCommands {
         channel_id: String,
         group_id: String,
     },
+    /// 切换已批准群的群聊模式（mention / observe / proactive）。
+    Mode {
+        channel_id: String,
+        group_id: String,
+        #[arg(value_parser = ["mention", "observe", "proactive"])]
+        mode: String,
+    },
+    /// 更新已批准群的主动发言/唤醒/判定模型配置。
+    Settings {
+        channel_id: String,
+        group_id: String,
+        /// 群模式：mention / observe / proactive。
+        #[arg(long, value_parser = ["mention", "observe", "proactive"])]
+        mode: Option<String>,
+        /// 主动发言最小间隔秒数（>= 5）。
+        #[arg(long)]
+        min_interval_secs: Option<u64>,
+        /// 每小时最多主动发言条数（>= 1）。
+        #[arg(long)]
+        max_per_hour: Option<u32>,
+        /// 免打扰时段，如 23:00-08:00；传空字符串清除。
+        #[arg(long)]
+        quiet_hours: Option<String>,
+        /// 唤醒关键词，可重复传入。
+        #[arg(long = "wake-keyword")]
+        wake_keywords: Vec<String>,
+        /// 清空唤醒关键词。
+        #[arg(long)]
+        clear_keywords: bool,
+        /// 唤醒别名，可重复传入。
+        #[arg(long = "wake-alias")]
+        wake_aliases: Vec<String>,
+        /// 清空唤醒别名。
+        #[arg(long)]
+        clear_aliases: bool,
+        /// 是否允许 <@all> @全体成员。
+        #[arg(long)]
+        allow_at_all: Option<bool>,
+        /// 随机抽样唤醒概率（0~1，默认 0 关闭）。
+        #[arg(long)]
+        sample_probability: Option<f64>,
+        /// 每群覆盖的唤醒判定模型供应商（空字符串清除）。
+        #[arg(long)]
+        classifier_provider: Option<String>,
+        /// 每群覆盖的唤醒判定模型名称（空字符串清除）。
+        #[arg(long)]
+        classifier_model: Option<String>,
+        /// 定时巡场间隔秒数（0 关闭）。
+        #[arg(long)]
+        patrol_interval_secs: Option<u64>,
+    },
+    /// 查看或清空某个群的持久化时间线。
+    Timeline {
+        channel_id: String,
+        group_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 只显示该序号之前的消息（分页）。
+        #[arg(long)]
+        before_seq: Option<i64>,
+        /// 清空该群时间线。
+        #[arg(long)]
+        clear: bool,
+    },
+    /// 查看群聊唤醒判定日志。
+    Logs {
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -666,6 +739,76 @@ mod connect_tests {
         );
 
         assert!(Cli::try_parse_from(["blora", "channels", "add", "unknown"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "blora",
+            "channels",
+            "groups",
+            "mode",
+            "qq-main",
+            "G1",
+            "proactive",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Groups { command },
+        }) = cli.command
+        else {
+            panic!("expected channels groups mode");
+        };
+        assert!(
+            matches!(command, super::GroupCommands::Mode { ref mode, .. } if mode == "proactive")
+        );
+
+        let cli = Cli::try_parse_from([
+            "blora",
+            "channels",
+            "groups",
+            "settings",
+            "qq-main",
+            "G1",
+            "--mode",
+            "observe",
+            "--wake-keyword",
+            "总结",
+            "--allow-at-all",
+            "true",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Groups { command },
+        }) = cli.command
+        else {
+            panic!("expected channels groups settings");
+        };
+        assert!(matches!(
+            command,
+            super::GroupCommands::Settings {
+                ref mode,
+                ref wake_keywords,
+                allow_at_all: Some(true),
+                ..
+            } if mode.as_deref() == Some("observe") && wake_keywords == &vec!["总结".to_owned()]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "blora", "channels", "groups", "timeline", "qq-main", "G1", "--limit", "20", "--clear",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Groups { command },
+        }) = cli.command
+        else {
+            panic!("expected channels groups timeline");
+        };
+        assert!(matches!(
+            command,
+            super::GroupCommands::Timeline {
+                limit: 20,
+                clear: true,
+                ..
+            }
+        ));
     }
 
     #[test]

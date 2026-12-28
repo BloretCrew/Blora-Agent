@@ -3,7 +3,9 @@
 
 //! Integration tests for IM channels using local mock HTTP/WS servers and ScriptedProvider.
 
-use super::adapter::{AdapterRunContext, ChannelAdapter, ChannelEvent, ChannelState, ChatTarget};
+use super::adapter::{
+    AdapterRunContext, ChannelAdapter, ChannelEvent, ChannelState, ChatTarget, SendOptions,
+};
 use super::manager::ChannelManager;
 use super::platforms::feishu::ws_proto::{Frame, Header};
 use super::platforms::feishu::{FeishuAdapter, api as feishu_api};
@@ -19,7 +21,9 @@ use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use blora_model::{Completion, ToolCall};
 use blora_runtime::{ProviderSource, Runtime, RuntimeConfig};
-use blora_types::channels::{ChannelConfig, ChannelStore, PairingApproveOutcome};
+use blora_types::channels::{
+    ChannelConfig, ChannelStore, GroupSettingsPatch, PairingApproveOutcome,
+};
 use blora_types::{Mode, SessionId};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -36,6 +40,19 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Extract user-visible text from either plain `content` or Markdown `markdown.content`.
+fn body_text(body: &Value) -> String {
+    body.get("content")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("markdown")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn test_app_state(workspace: PathBuf, runtime: Arc<Runtime>) -> AppState {
@@ -1376,6 +1393,37 @@ async fn web_settings_static_assets_are_served_and_linked_in_index() {
     .unwrap();
     assert!(js_body.contains("window.BloraSettings"));
 
+    let group_js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ba-group.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_js.status(), StatusCode::OK);
+    let group_js_body = String::from_utf8(
+        to_bytes(group_js.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(group_js_body.contains("window.BloraGroup"));
+    let group_css = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ba-group.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_css.status(), StatusCode::OK);
+
     let css = app
         .clone()
         .oneshot(
@@ -1402,6 +1450,8 @@ async fn web_settings_static_assets_are_served_and_linked_in_index() {
     .unwrap();
     assert!(html.contains("/ba-settings.js"));
     assert!(html.contains("/ba-settings.css"));
+    assert!(html.contains("/ba-group.js"));
+    assert!(html.contains("/ba-group.css"));
     assert!(html.contains("id=\"baSettingsBtn\""));
 }
 
@@ -1597,8 +1647,7 @@ fn start_qq_ws_intent_mock(
                             Err(tungstenite::Error::Io(ref e))
                                 if matches!(
                                     e.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::TimedOut
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                                 ) => {}
                             Err(_) => break,
                             _ => {}
@@ -1637,6 +1686,7 @@ struct QqMockHttpState {
     group_sends: Mutex<Vec<(String, String, Value)>>, // (group_openid, Authorization, body)
     user_sends: Mutex<Vec<(String, String, Value)>>,  // (user_openid, Authorization, body)
     interaction_acks: Mutex<Vec<(String, String, Value)>>, // (interaction_id, Authorization, body)
+    group_uploads: Mutex<Vec<(String, Value)>>,       // (group_openid, body)
 }
 
 fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
@@ -1666,15 +1716,13 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
         )
         .route(
             "/v2/groups/{gid}/info",
-            get(
-                |AxumPath(gid): AxumPath<String>| async move {
-                    Json(json!({
-                        "group_name": format!("测试群-{gid}"),
-                        "group_member_num": 42,
-                        "owner_openid": "OWNER_1"
-                    }))
-                },
-            ),
+            get(|AxumPath(gid): AxumPath<String>| async move {
+                Json(json!({
+                    "group_name": format!("测试群-{gid}"),
+                    "group_member_num": 42,
+                    "owner_openid": "OWNER_1"
+                }))
+            }),
         )
         .route(
             "/v2/groups/{gid}/messages",
@@ -1704,6 +1752,17 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
                         );
                     }
                     Json(json!({"id": "qq-out-group-1", "timestamp": "2026-12-27T12:00:00+08:00"}))
+                },
+            ),
+        )
+        .route(
+            "/v2/groups/{gid}/files",
+            post(
+                |State(st): State<Arc<QqMockHttpState>>,
+                 AxumPath(gid): AxumPath<String>,
+                 Json(body): Json<Value>| async move {
+                    st.group_uploads.lock().unwrap().push((gid, body));
+                    Json(json!({"file_info": "FI_MOCK_1", "file_uuid": "FU_MOCK_1"}))
                 },
             ),
         )
@@ -1739,10 +1798,7 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_owned();
-                    st.interaction_acks
-                        .lock()
-                        .unwrap()
-                        .push((iid, auth, body));
+                    st.interaction_acks.lock().unwrap().push((iid, auth, body));
                     Json(json!({}))
                 },
             ),
@@ -1761,6 +1817,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         group_sends: Mutex::new(Vec::new()),
         user_sends: Mutex::new(Vec::new()),
         interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
     });
     let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
     let mut ws_mock = start_qq_ws_mock(ws_listener);
@@ -1943,6 +2000,70 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
     assert_eq!(http_state.token_calls.load(Ordering::SeqCst), 2);
     assert_eq!(http_state.gateway_calls.load(Ordering::SeqCst), 1);
 
+    // 富文本出站：Markdown + 工作区图片上传（msg_type=7）+ @全体成员开关 + 非法路径降级文本。
+    let media_ws = tempfile::tempdir().unwrap();
+    std::fs::write(media_ws.path().join("pic.png"), b"fake-png-bytes").unwrap();
+    let media_opts = SendOptions {
+        allow_at_all: false,
+        workspace: Some(media_ws.path().to_path_buf()),
+    };
+    adapter
+        .send_text_with_options(&g_msg.target(), "看图 ![图](pic.png)", None, &media_opts)
+        .await
+        .unwrap();
+    {
+        let uploads = http_state.group_uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1, "expected one media upload: {uploads:?}");
+        assert_eq!(uploads[0].0, "G_OPEN_1");
+        assert_eq!(uploads[0].1["file_type"], json!(1));
+        assert!(
+            uploads[0].1["file_data"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let sends = http_state.group_sends.lock().unwrap();
+        let media_send = sends
+            .iter()
+            .rev()
+            .find(|(_, _, b)| b["msg_type"] == json!(7))
+            .expect("media message should be sent with msg_type=7");
+        assert_eq!(media_send.2["media"]["file_info"], json!("FI_MOCK_1"));
+    }
+
+    // 默认不允许 @全体成员时，<@all> 被移除而不是渲染成 everyone。
+    adapter
+        .send_text_with_options(&g_msg.target(), "hi <@all>", None, &media_opts)
+        .await
+        .unwrap();
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let last = sends.last().expect("at-all send");
+        assert_eq!(last.2["msg_type"], json!(2));
+        let md = body_text(&last.2);
+        assert!(
+            !md.contains("everyone") && !md.contains("@全体成员"),
+            "{md}"
+        );
+        assert!(md.contains("hi"));
+    }
+
+    // 越界/不存在的本地图片不读取，降级为文本发送且不触发上传。
+    adapter
+        .send_text_with_options(
+            &g_msg.target(),
+            "坏图 ![x](../outside.png)",
+            None,
+            &media_opts,
+        )
+        .await
+        .unwrap();
+    {
+        assert_eq!(http_state.group_uploads.lock().unwrap().len(), 1);
+        let sends = http_state.group_sends.lock().unwrap();
+        let last = sends.last().expect("degraded image send");
+        assert!(body_text(&last.2).contains("![x](../outside.png)"));
+    }
+
     // 被动回复 msg_id 过期（40034005）-> 自动去 msg_id 转主动消息兜底。
     let expired_target = ChatTarget {
         chat_id: "G_OPEN_1".to_owned(),
@@ -2026,6 +2147,7 @@ async fn qq_extra_intents_degrade_to_base_when_platform_denies_permission() {
         group_sends: Mutex::new(Vec::new()),
         user_sends: Mutex::new(Vec::new()),
         interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
     });
     let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
     // 只允许基础 intent 1<<25 与 GROUP_MEMBER_EVENT 1<<24；INTERACTION 1<<26 未开通。
@@ -2137,6 +2259,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         group_sends: Mutex::new(Vec::new()),
         user_sends: Mutex::new(Vec::new()),
         interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
     });
     let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
     let mut ws_mock = start_qq_ws_mock(ws_listener);
@@ -2329,9 +2452,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(g, _, b)| {
-                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("群聊授权申请")
-                })
+                .any(|(g, _, b)| g == "G_TEAM_1" && body_text(b).contains("群聊授权申请"))
         })
         .await,
         "group pairing request notice not sent to group"
@@ -2363,10 +2484,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .iter()
                 .any(|(_, _, b)| {
                     b.get("msg_id").and_then(Value::as_str) == Some("GRP_STRANGER_1")
-                        && b["content"]
-                            .as_str()
-                            .unwrap_or("")
-                            .contains("本群已授权，但当前成员范围")
+                        && body_text(b).contains("本群已授权，但当前成员范围")
                 })
         })
         .await,
@@ -2393,9 +2511,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(g, _, b)| {
-                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("QQ_GROUP_OK")
-                })
+                .any(|(g, _, b)| g == "G_TEAM_1" && body_text(b).contains("QQ_GROUP_OK"))
         })
         .await,
         "QQ group reply not sent: {:?}, sessions={:?}, group_snap={:?}, lastEvents={:?}",
@@ -2409,9 +2525,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         let groups = http_state.group_sends.lock().unwrap();
         let reply = groups
             .iter()
-            .find(|(g, _, b)| {
-                g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("QQ_GROUP_OK")
-            })
+            .find(|(g, _, b)| g == "G_TEAM_1" && body_text(b).contains("QQ_GROUP_OK"))
             .unwrap();
         assert!(reply.1 == "QQBot tok-1" || reply.1 == "QQBot tok-2");
         assert_eq!(reply.2["msg_type"], json!(0));
@@ -2433,9 +2547,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .iter()
                 .any(|(_, _, b)| {
                     b.get("msg_id").and_then(Value::as_str) == Some("GRP_APPROVE_TRY")
-                        && b["content"]
-                            .as_str()
-                            .unwrap_or("")
+                        && body_text(b)
                             .contains("工具审批（/approve /deny）仅限已通过私聊授权的用户")
                 })
         })
@@ -2457,9 +2569,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .iter()
                 .any(|(_, _, b)| {
                     b.get("msg_id").and_then(Value::as_str) == Some("GRP_NEW_TRY")
-                        && b["content"]
-                            .as_str()
-                            .unwrap_or("")
+                        && body_text(b)
                             .contains("开启新会话（/new /reset）仅限已通过私聊授权的用户")
                 })
         })
@@ -2481,10 +2591,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .iter()
                 .any(|(_, _, b)| {
                     b.get("msg_id").and_then(Value::as_str) == Some("GRP_HELP_1")
-                        && b["content"]
-                            .as_str()
-                            .unwrap_or("")
-                            .contains("群聊内支持的命令")
+                        && body_text(b).contains("群聊内支持的命令")
                 })
         })
         .await,
@@ -2546,11 +2653,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .unwrap()
                 .iter()
                 .any(|(g, _, b)| {
-                    g == "G_TEAM_1"
-                        && b["content"]
-                            .as_str()
-                            .unwrap_or("")
-                            .contains("切换为：仅私聊已授权成员可用")
+                    g == "G_TEAM_1" && body_text(b).contains("切换为：仅私聊已授权成员可用")
                 })
         })
         .await,
@@ -2580,9 +2683,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(g, _, b)| {
-                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("撤销本群授权")
-                })
+                .any(|(g, _, b)| g == "G_TEAM_1" && body_text(b).contains("撤销本群授权"))
         })
         .await,
         "revoke notice not sent to group: {:?}",
@@ -2616,7 +2717,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 .unwrap()
                 .iter()
                 .any(|(g, _, b)| {
-                    let c = b["content"].as_str().unwrap_or("");
+                    let c = body_text(b);
                     g == "G_TEAM_1" && c.contains("已获管理员授权") && c.contains("所有人可用")
                 })
         })
@@ -2633,4 +2734,592 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         let _ = j.join();
     }
     http_task.abort();
+}
+
+#[tokio::test]
+async fn qq_group_observe_proactive_im_send_and_silent_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_path).unwrap();
+
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
+    let mut ws_mock = start_qq_ws_mock(ws_listener);
+
+    let provider = Arc::new(blora_model_test::ScriptedProvider::new());
+    provider.push(Completion {
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call_im_send_1".to_owned(),
+            name: "im_send".to_owned(),
+            arguments: json!({"content": "大家好 <@M1> <@all>"}).to_string(),
+        }],
+        finish_reason: "tool_calls".to_owned(),
+        ..Completion::default()
+    });
+    provider.push(Completion {
+        text: "FINAL_SHOULD_BE_SUPPRESSED".to_owned(),
+        finish_reason: "stop".to_owned(),
+        ..Completion::default()
+    });
+    provider.push(Completion {
+        text: "[SILENT]".to_owned(),
+        finish_reason: "stop".to_owned(),
+        ..Completion::default()
+    });
+    provider.push(Completion {
+        text: "PROACTIVE_FINAL_TEXT 主动回复".to_owned(),
+        finish_reason: "stop".to_owned(),
+        ..Completion::default()
+    });
+
+    let runtime = scripted_runtime(dir.path().join("state.sqlite"), provider);
+    let mut state = test_app_state(ws_path.clone(), runtime.clone());
+    state.daemon_mode = true;
+
+    let mut cfg = ChannelConfig::new("qq", "qq-main");
+    cfg.enabled = true;
+    cfg.app_id = Some("102011223".to_owned());
+    cfg.app_secret = Some("qq-e2e-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    cfg.permission_mode = "yolo".to_owned();
+    cfg.group_policy = "mention".to_owned();
+    cfg.workspace = Some(ws_path.to_string_lossy().to_string());
+    cfg.validate(true).unwrap();
+
+    let mgr = ChannelManager::new(
+        dir.path().join("channels"),
+        ws_path.clone(),
+        http_base.clone(),
+    );
+    mgr.store.save(&cfg).unwrap();
+    let now = now_ms();
+    for (gid, patch) in [
+        (
+            "G_PROACTIVE",
+            GroupSettingsPatch {
+                group_mode: Some("proactive".to_owned()),
+                wake_keywords: Some(vec!["总结".to_owned()]),
+                proactive_min_interval_secs: Some(5),
+                proactive_max_per_hour: Some(3),
+                allow_at_all: Some(true),
+                ..GroupSettingsPatch::default()
+            },
+        ),
+        (
+            "G_SILENT",
+            GroupSettingsPatch {
+                group_mode: Some("proactive".to_owned()),
+                wake_keywords: Some(vec!["沉默".to_owned()]),
+                proactive_min_interval_secs: Some(5),
+                proactive_max_per_hour: Some(3),
+                ..GroupSettingsPatch::default()
+            },
+        ),
+        (
+            "G_OBSERVE",
+            GroupSettingsPatch {
+                group_mode: Some("observe".to_owned()),
+                ..GroupSettingsPatch::default()
+            },
+        ),
+        (
+            "G_FINAL",
+            GroupSettingsPatch {
+                group_mode: Some("proactive".to_owned()),
+                wake_keywords: Some(vec!["直接回复".to_owned()]),
+                proactive_min_interval_secs: Some(5),
+                proactive_max_per_hour: Some(3),
+                ..GroupSettingsPatch::default()
+            },
+        ),
+    ] {
+        mgr.groups
+            .approve_group("qq-main", "qq", gid, Some("all"), None, now)
+            .unwrap();
+        mgr.groups
+            .update_group_settings("qq-main", gid, patch)
+            .unwrap();
+    }
+
+    mgr.start_all(state.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            mgr.status_info("qq-main")
+                .await
+                .map(|s| s.state == "online")
+                .unwrap_or(false)
+        })
+        .await,
+        "QQ channel did not become online"
+    );
+
+    // 1. observe 群：非 @ 消息只进入时间线，不唤醒、不启动运行。
+    ws_mock.push_dispatch(
+        30,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "OBS_1", "group_openid": "G_OBSERVE", "content": "观察消息一条",
+            "message_type": 0,
+            "author": {"member_openid": "M_OBS", "member_nickname": "观察者"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            runtime
+                .list_group_messages("qq-main", "G_OBSERVE", 10)
+                .map(|rows| rows.iter().any(|r| r.message_id == "OBS_1"))
+                .unwrap_or(false)
+        })
+        .await,
+        "observe group message was not persisted to timeline"
+    );
+    assert!(
+        mgr.sessions.get("im:qq-main:group:G_OBSERVE").is_none(),
+        "observe-only group must not start a run or create a session"
+    );
+    assert!(
+        !http_state
+            .group_sends
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(g, _, _)| g == "G_OBSERVE"),
+        "observe-only group must not send messages"
+    );
+
+    // 2. proactive 群命中关键词 -> 唤醒共享 Mode::Group 会话 -> im_send 富文本发送，
+    //    且调用 im_send 后抑制最终文本。
+    ws_mock.push_dispatch(
+        31,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "PRO_1", "group_openid": "G_PROACTIVE", "content": "请总结今天讨论",
+            "message_type": 0,
+            "author": {"member_openid": "M1", "member_nickname": "小明"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| g == "G_PROACTIVE" && body_text(b).contains("大家好"))
+        })
+        .await,
+        "im_send message was not delivered: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let sent = sends
+            .iter()
+            .find(|(g, _, b)| g == "G_PROACTIVE" && body_text(b).contains("大家好"))
+            .unwrap();
+        assert_eq!(
+            sent.2["msg_type"],
+            json!(2),
+            "mention content should use Markdown"
+        );
+        assert!(
+            body_text(&sent.2).contains("<qqbot-at-user id=\"M1\" />"),
+            "expected QQ markdown user mention: {:?}",
+            sent.2
+        );
+        assert!(
+            body_text(&sent.2).contains("<qqbot-at-everyone />"),
+            "expected QQ markdown at-everyone when allowAtAll=true: {:?}",
+            sent.2
+        );
+    }
+    // Wait for the run to finish (wake log carries run_id once started), then ensure the
+    // final assistant text was suppressed because im_send succeeded.
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            runtime
+                .list_group_wake_logs(Some("qq-main"), Some("G_PROACTIVE"), 10)
+                .map(|logs| {
+                    logs.iter()
+                        .any(|l| l.decision == "wake" && l.run_id.is_some())
+                })
+                .unwrap_or(false)
+        })
+        .await,
+        "proactive wake log was not recorded"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !http_state
+            .group_sends
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, b)| body_text(b).contains("FINAL_SHOULD_BE_SUPPRESSED")),
+        "final text must be suppressed after successful im_send"
+    );
+    let session_key = "im:qq-main:group:G_PROACTIVE";
+    let sid_str = mgr
+        .sessions
+        .get(session_key)
+        .expect("shared group session should be created at group level");
+    let sid = SessionId::parse(&sid_str).unwrap();
+    let proj = runtime.show_session(&sid).unwrap();
+    assert!(
+        proj.session.as_ref().is_some_and(|s| s.mode == Mode::Group),
+        "proactive shared group session must use Mode::Group"
+    );
+    assert!(
+        proj.transcript.iter().any(|item| matches!(
+            item,
+            blora_session::TranscriptItem::User { text, .. }
+                if text.contains("<group-timeline>") && text.contains("请总结今天讨论")
+        )),
+        "proactive prompt should include the unread group timeline: {:?}",
+        proj.transcript
+    );
+    let msgs = runtime
+        .list_group_messages("qq-main", "G_PROACTIVE", 10)
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.message_id == "PRO_1" && m.consumed_at.is_some()),
+        "proactive timeline messages must be marked consumed: {msgs:?}"
+    );
+    let logs = runtime
+        .list_group_wake_logs(Some("qq-main"), Some("G_PROACTIVE"), 10)
+        .unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l.trigger.contains("keyword:总结") && l.decision == "wake"),
+        "expected keyword wake log: {logs:?}"
+    );
+
+    // 3. proactive 群返回 [SILENT] -> 不发送任何消息。
+    ws_mock.push_dispatch(
+        32,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "SILENT_1", "group_openid": "G_SILENT", "content": "沉默处理一下",
+            "message_type": 0,
+            "author": {"member_openid": "M2", "member_nickname": "小红"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            runtime
+                .list_group_wake_logs(Some("qq-main"), Some("G_SILENT"), 10)
+                .map(|logs| {
+                    logs.iter()
+                        .any(|l| l.decision == "wake" && l.run_id.is_some())
+                })
+                .unwrap_or(false)
+        })
+        .await,
+        "silent group wake was not recorded"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        !http_state
+            .group_sends
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(g, _, _)| g == "G_SILENT"),
+        "[SILENT] run must not send any message"
+    );
+    assert!(mgr.sessions.get("im:qq-main:group:G_SILENT").is_some());
+
+    // 4. proactive 群未调用 im_send 时，最终文本照常发送且主动消息不带引用锚点。
+    ws_mock.push_dispatch(
+        33,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "FINAL_1", "group_openid": "G_FINAL", "content": "直接回复一下",
+            "message_type": 0,
+            "author": {"member_openid": "M3", "member_nickname": "小刚"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| g == "G_FINAL" && body_text(b).contains("PROACTIVE_FINAL_TEXT"))
+        })
+        .await,
+        "proactive final text was not sent: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let sent = sends
+            .iter()
+            .find(|(g, _, b)| g == "G_FINAL" && body_text(b).contains("PROACTIVE_FINAL_TEXT"))
+            .unwrap();
+        assert!(
+            sent.2.get("msg_id").is_none(),
+            "proactive final message must not carry a passive reply anchor: {:?}",
+            sent.2
+        );
+        assert!(sent.2.get("msg_seq").is_none());
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
+        .await
+        .expect("mgr.stop_all timed out");
+    ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}
+
+#[tokio::test]
+async fn group_api_settings_timeline_logs_and_qq_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(blora_model_test::ScriptedProvider::new());
+    let runtime = scripted_runtime(dir.path().join("state.sqlite"), provider);
+    let mgr = ChannelManager::new(
+        dir.path().join("channels"),
+        dir.path().to_path_buf(),
+        "http://127.0.0.1:1".to_owned(),
+    );
+    mgr.set_runtime(runtime.clone());
+    let mut cfg = ChannelConfig::new("qq", "qq-main");
+    cfg.enabled = false;
+    cfg.app_id = Some("102011223".to_owned());
+    cfg.app_secret = Some("qq-secret".to_owned());
+    cfg.wake_classifier_provider = Some("openai".to_owned());
+    cfg.wake_classifier_model = Some("mini".to_owned());
+    cfg.timeline_retention_days = 14;
+    cfg.timeline_max_messages_per_group = 1234;
+    cfg.ark_template_id = Some("23".to_owned());
+    mgr.store.save(&cfg).unwrap();
+    mgr.groups
+        .approve_group("qq-main", "qq", "G_API", Some("all"), None, now_ms())
+        .unwrap();
+
+    let now = chrono::Utc::now();
+    runtime
+        .insert_group_message(&blora_storage::GroupMessageRecord {
+            seq: 0,
+            id: "gm-api-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G_API".to_owned(),
+            message_id: "M_API_1".to_owned(),
+            timestamp: now,
+            sender_id: "U_API".to_owned(),
+            sender_name: Some("接口测试".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "接口时间线消息".to_owned(),
+            mentions: vec![],
+            reply_to_message_id: None,
+            attachments: "[]".to_owned(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    runtime
+        .insert_group_wake_log(&blora_storage::GroupWakeLogRecord {
+            seq: 0,
+            id: "gw-api-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G_API".to_owned(),
+            timestamp: now,
+            trigger: "keyword:总结".to_owned(),
+            decision: "wake".to_owned(),
+            reason: "keyword:总结".to_owned(),
+            run_id: Some("run-api-1".to_owned()),
+            details: "{}".to_owned(),
+        })
+        .unwrap();
+
+    let app = Router::new()
+        .merge(super::api::management_routes::<()>())
+        .layer(axum::Extension(mgr.clone()));
+
+    // QQ 状态接口：离线时 online=false，并带全量消息权限诊断提示。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels/qq/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let status_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(status_body["online"], json!(false));
+    assert!(
+        status_body["diagnostics"]["fullGroupMessageHint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GROUP_MESSAGE_CREATE")
+    );
+
+    // 更新群设置。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channelId": "qq-main",
+                        "groupId": "G_API",
+                        "groupMode": "observe",
+                        "wakeKeywords": ["总结", "日报"],
+                        "allowAtAll": true,
+                        "quietHours": "23:00-08:00"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let settings_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(settings_body["groupMode"], json!("observe"));
+    assert_eq!(settings_body["wakeKeywords"], json!(["总结", "日报"]));
+    assert_eq!(settings_body["allowAtAll"], json!(true));
+    assert_eq!(settings_body["quietHours"], json!("23:00-08:00"));
+
+    // 群列表包含新设置字段。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels/groups?channelId=qq-main")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let groups_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(groups_body["approved"][0]["groupMode"], json!("observe"));
+
+    // 时间线分页接口。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels/groups/timeline?channelId=qq-main&groupId=G_API&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let timeline_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(timeline_body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        timeline_body["messages"][0]["content"],
+        json!("接口时间线消息")
+    );
+
+    // 唤醒日志接口。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels/groups/wake-logs?channelId=qq-main&groupId=G_API&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let logs_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(logs_body["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(logs_body["logs"][0]["decision"], json!("wake"));
+
+    // 清空时间线接口。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups/timeline/clear")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"channelId": "qq-main", "groupId": "G_API"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clear_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(clear_body["cleared"], json!(1));
+    assert!(
+        runtime
+            .list_group_messages("qq-main", "G_API", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Old channel-update payloads that omit group settings must not reset them.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/channels/qq-main")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": "qq-main",
+                        "platform": "qq",
+                        "name": "QQ 主渠道",
+                        "enabled": false,
+                        "permissionMode": "auto",
+                        "dmPolicy": "pairing",
+                        "groupPolicy": "mention",
+                        "allowAllUsers": false,
+                        "allowedUsers": [],
+                        "groupAllowedIds": [],
+                        "requireMention": true,
+                        "appId": "102011223",
+                        "domain": "qq"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stored = mgr.store.get("qq-main").unwrap().unwrap();
+    assert_eq!(stored.wake_classifier_provider.as_deref(), Some("openai"));
+    assert_eq!(stored.wake_classifier_model.as_deref(), Some("mini"));
+    assert_eq!(stored.timeline_retention_days, 14);
+    assert_eq!(stored.timeline_max_messages_per_group, 1234);
+    assert_eq!(stored.ark_template_id.as_deref(), Some("23"));
+    assert_eq!(stored.app_secret.as_deref(), Some("qq-secret"));
 }

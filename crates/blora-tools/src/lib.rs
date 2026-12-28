@@ -479,6 +479,9 @@ mod tests {
         assert!(!work.contains(&"subagent"));
         assert!(agent.contains(&"subagent"));
         assert!(agent.contains(&"skill_manage") && agent.contains(&"session_search"));
+        let group = names(Mode::Group);
+        assert!(group.contains(&"shell") && group.contains(&"subagent"));
+        assert!(!group.contains(&"generate_image"));
     }
 
     #[test]

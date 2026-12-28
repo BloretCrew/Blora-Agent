@@ -686,11 +686,11 @@ impl ChannelAdapter for WeixinAdapter {
                         }
                         self.do_send_message(&chat_id, line)?;
                     }
-                    return Ok(SendReceipt { message_id: None });
+                    return Ok(SendReceipt::default());
                 }
             }
             self.do_send_message(&chat_id, &text)?;
-            Ok(SendReceipt { message_id: None })
+            Ok(SendReceipt::default())
         })
     }
 

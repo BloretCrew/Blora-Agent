@@ -818,6 +818,7 @@
     { value: 'work', label: 'Work 办公' },
     { value: 'agent', label: 'Agent 智能体' },
     { value: 'imagine', label: 'Imagine 想象' },
+    { value: 'group', label: 'Group 群聊' },
   ];
   const NEW_SESSION_PERMISSION_OPTIONS = [
     { value: '', label: '跟随默认（自动模式 auto）' },

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use blora_content::ToolOutcome;
 use blora_model::ToolDeclaration;
-use blora_types::{BloraError, CancelToken, Result, RunId, SessionId};
+use blora_types::{BloraError, CancelToken, Mode, Result, RunId, SessionId};
 
 /// Context passed to a host tool.
 pub struct KernelToolContext {
@@ -56,6 +56,11 @@ pub trait KernelTool: Send + Sync {
 
     /// Whether the tool must be approved before execution.
     fn requires_approval(&self) -> bool {
+        true
+    }
+
+    /// Whether the tool is offered to runs in `mode`. Defaults to all modes.
+    fn offered_in(&self, _mode: Mode) -> bool {
         true
     }
 
@@ -115,5 +120,71 @@ impl HostToolRegistry {
     #[must_use]
     pub fn declarations(&self) -> Vec<ToolDeclaration> {
         self.tools.values().map(|tool| tool.declaration()).collect()
+    }
+
+    #[must_use]
+    pub fn is_offered(&self, name: &str, mode: Mode) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.offered_in(mode))
+    }
+
+    #[must_use]
+    pub fn declarations_in(&self, mode: Mode) -> Vec<ToolDeclaration> {
+        self.tools
+            .values()
+            .filter(|tool| tool.offered_in(mode))
+            .map(|tool| tool.declaration())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blora_content::ToolOutcome;
+    use serde_json::json;
+
+    struct GroupOnlyTool;
+
+    impl KernelTool for GroupOnlyTool {
+        fn declaration(&self) -> ToolDeclaration {
+            ToolDeclaration {
+                name: "im_send".to_owned(),
+                description: "send group message".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+
+        fn read_only(&self) -> bool {
+            false
+        }
+
+        fn requires_approval(&self) -> bool {
+            false
+        }
+
+        fn offered_in(&self, mode: Mode) -> bool {
+            mode == Mode::Group
+        }
+
+        fn call(
+            &self,
+            _ctx: &KernelToolContext,
+            _arguments: serde_json::Value,
+        ) -> std::result::Result<ToolOutcome, KernelToolError> {
+            Ok(ToolOutcome::text("ok"))
+        }
+    }
+
+    #[test]
+    fn host_tool_offered_in_filters_declarations_by_mode() {
+        let mut registry = HostToolRegistry::new();
+        registry.register(Arc::new(GroupOnlyTool)).unwrap();
+        assert!(registry.is_offered("im_send", Mode::Group));
+        assert!(!registry.is_offered("im_send", Mode::Agent));
+        assert_eq!(registry.declarations_in(Mode::Group).len(), 1);
+        assert!(registry.declarations_in(Mode::Agent).is_empty());
+        assert_eq!(registry.declarations().len(), 1);
     }
 }

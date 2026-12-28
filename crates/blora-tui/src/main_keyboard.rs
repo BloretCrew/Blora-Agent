@@ -316,14 +316,11 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
     }
     if top_dialog == Some(DialogId::Settings)
         && let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
-        && dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE
+        && (dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE
+            || dialog.page == crate::settings::GROUP_SETTINGS_PAGE)
     {
-        let outcome = crate::channels_wizard::handle_channels_key(
-            dialog,
-            key,
-            None,
-            context.values.status,
-        );
+        let outcome =
+            crate::channels_wizard::handle_channels_key(dialog, key, None, context.values.status);
         match outcome {
             crate::channels_wizard::ChannelsInputOutcome::CloseSettings => {
                 *context.modal_presence.settings_dialog = None;

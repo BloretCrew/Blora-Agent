@@ -8,6 +8,7 @@ mod cancel;
 pub mod channels;
 pub mod daemon_network;
 mod error;
+pub mod group_timeline;
 mod harness;
 mod id;
 pub mod im_sender;
@@ -26,7 +27,7 @@ pub use id::{
     TaskId, TeamId, TeamTaskId, TurnId, WorkflowId, WorkflowRunId, WorkspaceId,
 };
 pub use mode::Mode;
-pub use private_fs::restrict_private_path;
+pub use private_fs::{powershell_51_module_path, restrict_private_path};
 pub use status::{RunStatus, SessionStatus, TaskStatus};
 pub use time::{Clock, FrozenClock, SystemClock};
 pub use visibility::Visibility;

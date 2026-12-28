@@ -238,6 +238,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     )
     .map_err(BloraError::storage)?;
     record_migration(&tx, 31, &now)?;
+    // Migration 32: persistent group chat timeline and wake logs.
+    record_migration(&tx, 32, &now)?;
     inbox::recover_abandoned(&tx)?;
     tx.commit().map_err(BloraError::storage)
 }

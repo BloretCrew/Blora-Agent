@@ -206,3 +206,45 @@ pub struct SessionSummary {
     pub last_sequence: u64,
     pub latest_run_status: Option<String>,
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMessageRecord {
+    #[serde(default)]
+    pub seq: i64,
+    pub id: String,
+    pub channel_id: String,
+    pub group_id: String,
+    pub message_id: String,
+    pub timestamp: DateTime<Utc>,
+    pub sender_id: String,
+    pub sender_name: Option<String>,
+    pub sender_role: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub attachments: String,
+    #[serde(default)]
+    pub mentioned_bot: bool,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupWakeLogRecord {
+    #[serde(default)]
+    pub seq: i64,
+    pub id: String,
+    pub channel_id: String,
+    pub group_id: String,
+    pub timestamp: DateTime<Utc>,
+    pub trigger: String,
+    pub decision: String,
+    pub reason: String,
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub details: String,
+}

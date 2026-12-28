@@ -474,7 +474,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "mode",
         &[],
-        "[code|work|agent|imagine]",
+        "[code|work|agent|imagine|group]",
         "Show or open a session in a mode",
         "session",
     ),
@@ -488,6 +488,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "Open a new Imagine session for image generation",
         "session",
     ),
+    cmd("group", &[], "", "Open a new group chat session", "session"),
     cmd("plan", &[], "[on|off]", "Toggle read-only Plan mode", "run"),
     cmd("exec", &["sandbox"], "", "Show BLORA_EXEC isolation", "run"),
     cmd("worktree", &[], "", "Show worktree execution flag", "run"),

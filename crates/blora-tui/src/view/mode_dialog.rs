@@ -38,7 +38,7 @@ pub struct ModeOption {
     pub description: &'static str,
 }
 
-pub const MODE_OPTIONS: [ModeOption; 4] = [
+pub const MODE_OPTIONS: [ModeOption; 5] = [
     ModeOption {
         mode: Mode::Code,
         title: "Code · 编码",
@@ -58,6 +58,11 @@ pub const MODE_OPTIONS: [ModeOption; 4] = [
         mode: Mode::Imagine,
         title: "Imagine · 图像生成",
         description: "根据描述生成并保存图像",
+    },
+    ModeOption {
+        mode: Mode::Group,
+        title: "Group · 群聊",
+        description: "群聊实时感知、主动发言与共享时间线（需 QQ 在线）",
     },
 ];
 
@@ -154,12 +159,12 @@ mod tests {
             minimized: false,
         };
         menu.move_selection(true);
-        assert_eq!(menu.selected, 3);
+        assert_eq!(menu.selected, 4);
         menu.move_selection(true);
-        assert_eq!(menu.selected, 3);
+        assert_eq!(menu.selected, 4);
         menu.select(usize::MAX);
-        assert_eq!(menu.selected, 3);
+        assert_eq!(menu.selected, 4);
         menu.move_selection(false);
-        assert_eq!(menu.selected, 2);
+        assert_eq!(menu.selected, 3);
     }
 }

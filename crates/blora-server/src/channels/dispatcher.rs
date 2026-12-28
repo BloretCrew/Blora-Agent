@@ -5,21 +5,37 @@
 //! streaming/edit updates, approval prompts, answer_input, and FIFO follow-ups.
 
 use super::adapter::{
-    ApprovalPrompt, ChannelAdapter, ChannelEvent, ChatTarget, ChatType, InboundMessage, chunk_text,
-    short_id, truncate,
+    ApprovalPrompt, ChannelAdapter, ChannelEvent, ChatTarget, ChatType, InboundMessage,
+    SendOptions, chunk_text, short_id, truncate,
 };
 use super::authz::{AuthzDecision, is_dm_authorized, is_explicitly_authorized};
+use super::group_bridge::SessionBinding;
 use super::manager::ChannelManager;
 use super::platforms::bluebubbles::format_bubbles;
 use blora_runtime::{PermissionMode, RunOptions};
 use blora_session::SessionProjection;
-use blora_storage::{ApprovalRecord, CreateSession};
-use blora_types::channels::ChannelConfig;
+use blora_storage::{ApprovalRecord, CreateSession, GroupMessageRecord, GroupWakeLogRecord};
+use blora_types::channels::{
+    ChannelConfig, GROUP_MODE_MENTION, GROUP_MODE_PROACTIVE, GROUP_SCOPE_ALL, GroupAuthView,
+    quiet_hours_active,
+};
+use blora_types::group_timeline::{
+    GROUP_TIMELINE_CLOSE, GROUP_TIMELINE_OPEN, is_silent_marker, strip_group_timeline,
+};
 use blora_types::{Mode, RunStatus, SessionId};
+use chrono::Timelike;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+const GROUP_ACTIVITY_WINDOW_SECS: u64 = 60;
+const GROUP_ACTIVITY_THRESHOLD: usize = 8;
+const WAKE_DEBOUNCE_MS: u64 = 1000;
+const WAKE_MAX_WAIT_MS: u64 = 3000;
+const WAKE_CLASSIFIER_TIMEOUT_SECS: u64 = 8;
+const STORAGE_PRUNE_INTERVAL_SECS: u64 = 300;
 
 struct PendingDebounce {
     texts: Vec<String>,
@@ -28,11 +44,29 @@ struct PendingDebounce {
     last_at: Instant,
 }
 
+struct PendingWake {
+    msg: InboundMessage,
+    first_at: Instant,
+    last_at: Instant,
+    triggers: Vec<String>,
+}
+
 struct QueuedPrompt {
     prompt: String,
     /// Original inbound message (kept so the speaker-scoped IM context can be refreshed and
     /// permissions can be checked against the queued speaker when the prompt starts).
     msg: InboundMessage,
+}
+
+#[derive(Clone)]
+struct GroupRunCtx {
+    channel_id: String,
+    group_id: String,
+    shared: bool,
+    allow_at_all: bool,
+    proactive: bool,
+    exclude_message_id: Option<String>,
+    workspace: PathBuf,
 }
 
 struct ActiveRun {
@@ -61,6 +95,11 @@ struct ActiveRun {
     last_typing_at: Instant,
     typing_on: bool,
     started_at: Instant,
+    proactive: bool,
+    shared_group: bool,
+    group_id: Option<String>,
+    allow_at_all: bool,
+    workspace: Option<PathBuf>,
 }
 
 struct Pipeline {
@@ -68,7 +107,12 @@ struct Pipeline {
     debounce: HashMap<String, PendingDebounce>,
     active: HashMap<String, ActiveRun>,
     chat_queues: HashMap<String, VecDeque<QueuedPrompt>>,
+    pending_wakes: HashMap<String, PendingWake>,
+    activity: HashMap<String, VecDeque<Instant>>,
+    last_patrol: HashMap<String, Instant>,
     last_poll_at: Instant,
+    last_patrol_at: Instant,
+    last_prune_at: Instant,
 }
 
 impl Pipeline {
@@ -78,7 +122,12 @@ impl Pipeline {
             debounce: HashMap::new(),
             active: HashMap::new(),
             chat_queues: HashMap::new(),
+            pending_wakes: HashMap::new(),
+            activity: HashMap::new(),
+            last_patrol: HashMap::new(),
             last_poll_at: Instant::now() - Duration::from_secs(1),
+            last_patrol_at: Instant::now() - Duration::from_secs(1),
+            last_prune_at: Instant::now(),
         }
     }
 }
@@ -125,6 +174,15 @@ pub(crate) async fn run_dispatcher(
                     break;
                 };
                 flush_debounces(&app_state, &mgr, &mut pipeline).await;
+                flush_pending_wakes(&app_state, &mgr, &mut pipeline).await;
+                if pipeline.last_patrol_at.elapsed() >= Duration::from_secs(1) {
+                    pipeline.last_patrol_at = Instant::now();
+                    run_patrol(&app_state, &mgr, &mut pipeline).await;
+                }
+                if pipeline.last_prune_at.elapsed() >= Duration::from_secs(STORAGE_PRUNE_INTERVAL_SECS) {
+                    pipeline.last_prune_at = Instant::now();
+                    prune_group_storage(&app_state, &mgr).await;
+                }
                 if pipeline.last_poll_at.elapsed() >= Duration::from_millis(200) {
                     pipeline.last_poll_at = Instant::now();
                     tick_active(&app_state, &mgr, &mut pipeline).await;
@@ -139,22 +197,48 @@ pub(crate) async fn run_dispatcher(
     }
 }
 
-fn session_key_for(msg: &InboundMessage) -> String {
-    session_key_parts(
+fn shared_group_mode(mgr: &ChannelManager, msg: &InboundMessage) -> Option<String> {
+    if msg.chat_type != ChatType::Group {
+        return None;
+    }
+    let group = mgr.groups.get(&msg.channel_id, &msg.chat_id)?;
+    if group.status == "approved" && group.group_mode != GROUP_MODE_MENTION {
+        Some(group.group_mode)
+    } else {
+        None
+    }
+}
+
+fn session_key_for(mgr: &ChannelManager, msg: &InboundMessage) -> String {
+    let shared = shared_group_mode(mgr, msg).is_some();
+    session_key_parts_with_shared(
         &msg.channel_id,
         msg.chat_type,
         &msg.chat_id,
         msg.thread_id.as_deref(),
         &msg.user_id,
+        shared,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn session_key_parts(
     channel_id: &str,
     chat_type: ChatType,
     chat_id: &str,
     thread_id: Option<&str>,
     user_id: &str,
+) -> String {
+    session_key_parts_with_shared(channel_id, chat_type, chat_id, thread_id, user_id, false)
+}
+
+fn session_key_parts_with_shared(
+    channel_id: &str,
+    chat_type: ChatType,
+    chat_id: &str,
+    thread_id: Option<&str>,
+    user_id: &str,
+    shared: bool,
 ) -> String {
     let kind = if chat_type == ChatType::Dm {
         "dm"
@@ -164,16 +248,20 @@ pub(crate) fn session_key_parts(
     let mut key = format!("im:{channel_id}:{kind}:{chat_id}");
     if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
         key.push_str(&format!(":thread:{tid}"));
-    } else if chat_type == ChatType::Group {
-        // Non-thread group messages are isolated per member by default.
+    } else if chat_type == ChatType::Group && !shared {
+        // Non-thread group messages are isolated per member unless the group uses
+        // observe/proactive mode (which shares one Mode::Group session).
         key.push_str(&format!(":user:{user_id}"));
     }
     key
 }
 
-fn debounce_key_for(msg: &InboundMessage) -> String {
-    let base = session_key_for(msg);
-    if msg.chat_type == ChatType::Group && msg.thread_id.is_none() {
+fn debounce_key_for(mgr: &ChannelManager, msg: &InboundMessage) -> String {
+    let base = session_key_for(mgr, msg);
+    if msg.chat_type == ChatType::Group
+        && msg.thread_id.is_none()
+        && shared_group_mode(mgr, msg).is_none()
+    {
         format!("{base}|u:{}", msg.user_id)
     } else {
         base
@@ -188,6 +276,9 @@ async fn handle_event(
 ) {
     match event {
         ChannelEvent::Message(msg) => handle_message(app_state, mgr, pipeline, msg).await,
+        ChannelEvent::GroupObserved(msg) => {
+            handle_group_observed(app_state, mgr, pipeline, msg).await
+        }
         ChannelEvent::ApprovalDecision {
             channel_id,
             approval_id,
@@ -283,7 +374,7 @@ async fn handle_message(
     if msg.chat_type == ChatType::Group
         && (msg.text.trim() == "/group" || msg.text.trim().starts_with("/group "))
     {
-        flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(&msg)).await;
+        flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(mgr, &msg)).await;
         tracing::info!(
             channel_id = %msg.channel_id,
             chat_id = %msg.chat_id,
@@ -324,12 +415,12 @@ async fn handle_message(
     let mut msg = msg;
     ensure_sender_name(app_state, mgr, &mut msg).await;
 
-    let session_key = session_key_for(&msg);
+    let session_key = session_key_for(mgr, &msg);
     let trimmed = msg.text.trim().to_owned();
 
     // 3. Slash commands run on the control lane (never blocked by busy FIFO).
     if let Some(command_line) = trimmed.strip_prefix('/') {
-        flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(&msg)).await;
+        flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(mgr, &msg)).await;
         let mut parts = command_line.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let args = parts.next().unwrap_or("").trim().to_owned();
@@ -345,6 +436,12 @@ async fn handle_message(
         )
         .await;
         return;
+    }
+
+    // 3.5 Record authorized group messages into the persisted timeline when the group
+    // uses observe/proactive mode (non-command messages only).
+    if msg.chat_type == ChatType::Group && !trimmed.starts_with('/') {
+        let _ = record_group_timeline(app_state, mgr, &cfg, &msg, msg.mentioned_bot).await;
     }
 
     // 4. Pending input request (ask_user): plain user reply answers it.
@@ -397,7 +494,7 @@ async fn handle_message(
     // 5. Debounce rapid consecutive messages (WeChat style bursts).
     let entry = pipeline
         .debounce
-        .entry(debounce_key_for(&msg))
+        .entry(debounce_key_for(mgr, &msg))
         .or_insert_with(|| PendingDebounce {
             texts: Vec::new(),
             template: msg.clone(),
@@ -443,6 +540,704 @@ fn resolve_option_answer(text: &str, options: &[String]) -> String {
         return options[num - 1].clone();
     }
     text.to_owned()
+}
+
+async fn record_group_timeline(
+    app_state: &crate::AppState,
+    mgr: &ChannelManager,
+    cfg: &ChannelConfig,
+    msg: &InboundMessage,
+    mentioned_bot: bool,
+) -> Option<GroupMessageRecord> {
+    if msg.chat_type != ChatType::Group {
+        return None;
+    }
+    let group = mgr.groups.get(&cfg.id, &msg.chat_id)?;
+    if !group.records_timeline() {
+        return None;
+    }
+    if group.member_scope != GROUP_SCOPE_ALL
+        && !is_explicitly_authorized(cfg, &mgr.pairing, &msg.user_id)
+    {
+        return None;
+    }
+    let now = chrono::Utc::now();
+    let record = GroupMessageRecord {
+        seq: 0,
+        id: format!("gm-{}", uuid::Uuid::new_v4().simple()),
+        channel_id: cfg.id.clone(),
+        group_id: msg.chat_id.clone(),
+        message_id: msg.message_id.clone(),
+        timestamp: now,
+        sender_id: msg.user_id.clone(),
+        sender_name: msg.user_name.clone(),
+        sender_role: msg.sender_role.clone(),
+        content: msg.text.clone(),
+        mentions: Vec::new(),
+        reply_to_message_id: msg.reply_to_message_id.clone(),
+        attachments: "[]".to_owned(),
+        mentioned_bot,
+        consumed_at: None,
+        created_at: now,
+    };
+    let runtime = app_state.runtime.clone();
+    let rec = record.clone();
+    let retention_days = cfg.timeline_retention_days.max(1);
+    let max_messages = cfg.timeline_max_messages_per_group as usize;
+    let inserted = tokio::task::spawn_blocking(move || {
+        let inserted = runtime.insert_group_message(&rec).unwrap_or(false);
+        let cutoff = now - chrono::Duration::days(i64::from(retention_days));
+        let _ = runtime.prune_group_messages(&rec.channel_id, &rec.group_id, cutoff, max_messages);
+        inserted
+    })
+    .await
+    .ok()
+    .unwrap_or(false);
+    if inserted { Some(record) } else { None }
+}
+
+fn format_group_timeline(records: &[GroupMessageRecord]) -> String {
+    if records.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(GROUP_TIMELINE_OPEN);
+    out.push('\n');
+    for record in records {
+        let name = record
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(record.sender_id.as_str());
+        let role = record
+            .sender_role
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(", role: {s}"))
+            .unwrap_or_default();
+        let mut line = format!(
+            "[{}] {} (openid: {}{}): {}",
+            record.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            name,
+            record.sender_id,
+            role,
+            record.content.replace('\n', " ")
+        );
+        if record.mentioned_bot {
+            line.push_str(" [mentioned_bot]");
+        }
+        if let Some(reply) = record
+            .reply_to_message_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            line.push_str(&format!(" [reply_to: {reply}]"));
+        }
+        if !record.attachments.trim().is_empty() && record.attachments.trim() != "[]" {
+            line.push_str(&format!(" [attachments: {}]", record.attachments));
+        }
+        line.push_str(&format!(" [message_id: {}]", record.message_id));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(GROUP_TIMELINE_CLOSE);
+    out
+}
+
+async fn write_wake_log(
+    app_state: &crate::AppState,
+    channel_id: &str,
+    group_id: &str,
+    trigger: &str,
+    decision: &str,
+    reason: &str,
+    run_id: Option<String>,
+    details: serde_json::Value,
+) {
+    let record = GroupWakeLogRecord {
+        seq: 0,
+        id: format!("gw-{}", uuid::Uuid::new_v4().simple()),
+        channel_id: channel_id.to_owned(),
+        group_id: group_id.to_owned(),
+        timestamp: chrono::Utc::now(),
+        trigger: trigger.to_owned(),
+        decision: decision.to_owned(),
+        reason: reason.to_owned(),
+        run_id,
+        details: details.to_string(),
+    };
+    let runtime = app_state.runtime.clone();
+    let _ = tokio::task::spawn_blocking(move || runtime.insert_group_wake_log(&record)).await;
+}
+
+fn local_minutes_now() -> u32 {
+    let now = chrono::Local::now();
+    now.time().hour() * 60 + now.time().minute()
+}
+
+fn group_blocked_reason(
+    mgr: &ChannelManager,
+    group: &GroupAuthView,
+    group_id: &str,
+) -> Option<&'static str> {
+    if let Some(hours) = group.quiet_hours.as_deref()
+        && quiet_hours_active(hours, local_minutes_now())
+    {
+        return Some("quiet_hours");
+    }
+    if let Some(last) = mgr.group_bridge.last_bot_at(&group.channel_id, group_id)
+        && last.elapsed() < Duration::from_secs(group.proactive_min_interval_secs)
+    {
+        return Some("cooldown");
+    }
+    if mgr
+        .group_bridge
+        .proactive_count_last_hour(&group.channel_id, group_id)
+        >= group.proactive_max_per_hour as usize
+    {
+        return Some("hourly_budget");
+    }
+    None
+}
+
+async fn handle_group_observed(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    pipeline: &mut Pipeline,
+    msg: InboundMessage,
+) {
+    if !msg.message_id.is_empty() {
+        let dedup_key = format!("{}:{}", msg.channel_id, msg.message_id);
+        if pipeline.dedup.contains_key(&dedup_key) {
+            return;
+        }
+        pipeline.dedup.insert(dedup_key, Instant::now());
+    }
+    let Some(cfg) = mgr.channel_config(&msg.channel_id).await else {
+        return;
+    };
+    if cfg.group_policy == "disabled" {
+        return;
+    }
+    let Some(group) = mgr.groups.get(&cfg.id, &msg.chat_id) else {
+        return;
+    };
+    if group.status != "approved" || group.group_mode == GROUP_MODE_MENTION {
+        return;
+    }
+    if group.member_scope != GROUP_SCOPE_ALL
+        && !is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id)
+    {
+        return;
+    }
+    let mut msg = msg;
+    ensure_sender_name(app_state, mgr, &mut msg).await;
+    let _ = record_group_timeline(app_state, mgr, &cfg, &msg, false).await;
+    if group.group_mode != GROUP_MODE_PROACTIVE {
+        return;
+    }
+
+    let activity_key = format!("{}|{}", cfg.id, msg.chat_id);
+    let now = Instant::now();
+    let activity_count = {
+        let queue = pipeline.activity.entry(activity_key.clone()).or_default();
+        queue.push_back(now);
+        while queue.front().is_some_and(|t| {
+            now.duration_since(*t) > Duration::from_secs(GROUP_ACTIVITY_WINDOW_SECS)
+        }) {
+            queue.pop_front();
+        }
+        queue.len()
+    };
+
+    if let Some(reason) = group_blocked_reason(mgr, &group, &msg.chat_id) {
+        write_wake_log(
+            app_state,
+            &cfg.id,
+            &msg.chat_id,
+            "group_message",
+            "drop",
+            reason,
+            None,
+            serde_json::json!({ "message_id": msg.message_id, "sender": msg.user_id }),
+        )
+        .await;
+        return;
+    }
+
+    let lower = msg.text.to_lowercase();
+    let mut triggers: Vec<String> = Vec::new();
+    for keyword in &group.wake_keywords {
+        let kw = keyword.trim();
+        if !kw.is_empty() && lower.contains(&kw.to_lowercase()) {
+            triggers.push(format!("keyword:{kw}"));
+        }
+    }
+    for alias in &group.wake_aliases {
+        let alias = alias.trim();
+        if !alias.is_empty() && lower.contains(&alias.to_lowercase()) {
+            triggers.push(format!("alias:{alias}"));
+        }
+    }
+    if activity_count >= GROUP_ACTIVITY_THRESHOLD {
+        triggers.push(format!("activity:{activity_count}"));
+    }
+    if group.wake_sample_probability > 0.0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0) as f64
+            / 1_000_000_000.0;
+        if nanos < group.wake_sample_probability {
+            triggers.push(format!("sample:{:.2}", group.wake_sample_probability));
+        }
+    }
+    if triggers.is_empty() {
+        write_wake_log(
+            app_state,
+            &cfg.id,
+            &msg.chat_id,
+            "group_message",
+            "drop",
+            "no_trigger",
+            None,
+            serde_json::json!({ "message_id": msg.message_id, "sender": msg.user_id }),
+        )
+        .await;
+        return;
+    }
+
+    let wake_key = format!("{}|{}", cfg.id, msg.chat_id);
+    let entry = pipeline
+        .pending_wakes
+        .entry(wake_key)
+        .or_insert_with(|| PendingWake {
+            msg: msg.clone(),
+            first_at: now,
+            last_at: now,
+            triggers: Vec::new(),
+        });
+    entry.msg = msg;
+    entry.last_at = now;
+    for trigger in triggers {
+        if !entry.triggers.contains(&trigger) {
+            entry.triggers.push(trigger);
+        }
+    }
+}
+
+fn classifier_config(cfg: &ChannelConfig, group: &GroupAuthView) -> Option<(String, String)> {
+    let provider = group
+        .wake_classifier_provider
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.wake_classifier_provider
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let model = group
+        .wake_classifier_model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.wake_classifier_model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if provider.is_none() && model.is_none() {
+        None
+    } else {
+        Some((provider.unwrap_or_default(), model.unwrap_or_default()))
+    }
+}
+
+async fn classify_wake(
+    app_state: &crate::AppState,
+    provider: &str,
+    model: &str,
+    group_name: &str,
+    msg: &InboundMessage,
+) -> Result<bool, String> {
+    let runtime = app_state.runtime.clone();
+    let provider = provider.to_owned();
+    let model = model.to_owned();
+    let system = "你是群聊消息唤醒判定器。根据群名、发送者和消息内容判断是否值得叫醒群里的 AI 助手参与讨论。只输出一个 JSON 对象，格式：{\"wake\": true 或 false, \"reason\": \"简短原因\"}。不要输出任何其他内容。";
+    let sender = msg.user_name.as_deref().unwrap_or(&msg.user_id);
+    let user = format!("群名：{group_name}\n发送者：{sender}\n消息：{}", msg.text);
+    let join = tokio::task::spawn_blocking(move || {
+        runtime.complete_lightweight(&provider, &model, system, &user)
+    });
+    let result = tokio::time::timeout(Duration::from_secs(WAKE_CLASSIFIER_TIMEOUT_SECS), join)
+        .await
+        .map_err(|_| "classifier_timeout".to_owned())?
+        .map_err(|e| format!("classifier_join_error: {e}"))?
+        .map_err(|e| format!("classifier_error: {e}"))?;
+    parse_classifier_verdict(&result)
+}
+
+/// Parse the wake classifier's JSON verdict. Any malformed response is an error so callers
+/// fail closed (never wake).
+fn parse_classifier_verdict(result: &str) -> Result<bool, String> {
+    let trimmed = result.trim();
+    let start = trimmed
+        .find('{')
+        .ok_or_else(|| "classifier_invalid_json".to_owned())?;
+    let end = trimmed
+        .rfind('}')
+        .ok_or_else(|| "classifier_invalid_json".to_owned())?;
+    if end < start {
+        return Err("classifier_invalid_json".to_owned());
+    }
+    let value: serde_json::Value = serde_json::from_str(&trimmed[start..=end])
+        .map_err(|_| "classifier_invalid_json".to_owned())?;
+    if let Some(wake) = value.get("wake").and_then(serde_json::Value::as_bool) {
+        return Ok(wake);
+    }
+    if let Some(decision) = value.get("decision") {
+        if let Some(wake) = decision.as_bool() {
+            return Ok(wake);
+        }
+        if let Some(text) = decision.as_str() {
+            return match text.trim().to_ascii_lowercase().as_str() {
+                "wake" | "yes" | "true" => Ok(true),
+                "drop" | "no" | "false" | "silent" => Ok(false),
+                _ => Err("classifier_invalid_decision".to_owned()),
+            };
+        }
+    }
+    Err("classifier_missing_wake_field".to_owned())
+}
+
+async fn flush_pending_wakes(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    pipeline: &mut Pipeline,
+) {
+    let now = Instant::now();
+    let due_keys: Vec<String> = pipeline
+        .pending_wakes
+        .iter()
+        .filter(|(_, wake)| {
+            now.duration_since(wake.last_at) >= Duration::from_millis(WAKE_DEBOUNCE_MS)
+                || now.duration_since(wake.first_at) >= Duration::from_millis(WAKE_MAX_WAIT_MS)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in due_keys {
+        let Some(wake) = pipeline.pending_wakes.remove(&key) else {
+            continue;
+        };
+        let Some(cfg) = mgr.channel_config(&wake.msg.channel_id).await else {
+            continue;
+        };
+        let Some(group) = mgr.groups.get(&cfg.id, &wake.msg.chat_id) else {
+            continue;
+        };
+        if !group.proactive_enabled() {
+            continue;
+        }
+        let trigger = wake.triggers.join(",");
+        if let Some(reason) = group_blocked_reason(mgr, &group, &wake.msg.chat_id) {
+            write_wake_log(
+                app_state,
+                &cfg.id,
+                &wake.msg.chat_id,
+                &trigger,
+                "drop",
+                reason,
+                None,
+                serde_json::json!({ "message_id": wake.msg.message_id }),
+            )
+            .await;
+            continue;
+        }
+        let mut reason = trigger.clone();
+        if let Some((provider, model)) = classifier_config(&cfg, &group) {
+            let group_name = wake.msg.chat_name.as_deref().unwrap_or(&wake.msg.chat_id);
+            match classify_wake(app_state, &provider, &model, group_name, &wake.msg).await {
+                Ok(true) => reason = format!("{trigger}+classifier_wake"),
+                Ok(false) => {
+                    write_wake_log(
+                        app_state,
+                        &cfg.id,
+                        &wake.msg.chat_id,
+                        &trigger,
+                        "drop",
+                        "classifier_deny",
+                        None,
+                        serde_json::json!({ "message_id": wake.msg.message_id, "provider": provider, "model": model }),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(err) => {
+                    write_wake_log(
+                        app_state,
+                        &cfg.id,
+                        &wake.msg.chat_id,
+                        &trigger,
+                        "drop",
+                        &err,
+                        None,
+                        serde_json::json!({ "message_id": wake.msg.message_id, "provider": provider, "model": model }),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        }
+        dispatch_proactive_wake(
+            app_state, mgr, pipeline, &cfg, &group, wake.msg, &trigger, &reason,
+        )
+        .await;
+    }
+}
+
+async fn run_patrol(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    pipeline: &mut Pipeline,
+) {
+    let snapshot = mgr.groups.snapshot(None);
+    let now = Instant::now();
+    for group in snapshot.approved {
+        if !group.proactive_enabled() || group.patrol_interval_secs == 0 {
+            continue;
+        }
+        let key = format!("{}|{}", group.channel_id, group.group_id);
+        let due = pipeline
+            .last_patrol
+            .get(&key)
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(group.patrol_interval_secs));
+        if !due {
+            continue;
+        }
+        pipeline.last_patrol.insert(key.clone(), now);
+        let Some(cfg) = mgr.channel_config(&group.channel_id).await else {
+            continue;
+        };
+        if let Some(reason) = group_blocked_reason(mgr, &group, &group.group_id) {
+            write_wake_log(
+                app_state,
+                &cfg.id,
+                &group.group_id,
+                "patrol",
+                "drop",
+                reason,
+                None,
+                serde_json::json!({ "patrol_interval_secs": group.patrol_interval_secs }),
+            )
+            .await;
+            continue;
+        }
+        let runtime = app_state.runtime.clone();
+        let channel_id = group.channel_id.clone();
+        let group_id = group.group_id.clone();
+        let has_unseen = tokio::task::spawn_blocking(move || {
+            runtime
+                .unseen_group_messages(&channel_id, &group_id, 1)
+                .map(|rows| !rows.is_empty())
+                .unwrap_or(false)
+        })
+        .await
+        .ok()
+        .unwrap_or(false);
+        if !has_unseen {
+            continue;
+        }
+        let msg = synthetic_group_message(&cfg, &group);
+        dispatch_proactive_wake(
+            app_state,
+            mgr,
+            pipeline,
+            &cfg,
+            &group,
+            msg,
+            "patrol",
+            "patrol_interval",
+        )
+        .await;
+    }
+}
+
+fn synthetic_group_message(cfg: &ChannelConfig, group: &GroupAuthView) -> InboundMessage {
+    InboundMessage {
+        channel_id: cfg.id.clone(),
+        platform: cfg.platform.clone(),
+        chat_id: group.group_id.clone(),
+        chat_type: ChatType::Group,
+        thread_id: None,
+        user_id: group.requester_id.clone(),
+        user_name: group.requester_name.clone(),
+        message_id: String::new(),
+        text: String::new(),
+        reply_to_message_id: None,
+        mentioned_bot: false,
+        sender_role: None,
+        chat_name: None,
+        chat_member_count: None,
+    }
+}
+
+async fn prune_group_storage(app_state: &crate::AppState, mgr: &Arc<ChannelManager>) {
+    let snapshot = mgr.groups.snapshot(None);
+    let mut tasks: Vec<(String, String, u32, u32)> = Vec::new();
+    let mut max_retention = 7u32;
+    for group in snapshot.approved {
+        if let Some(cfg) = mgr.channel_config(&group.channel_id).await {
+            let days = cfg.timeline_retention_days.max(1);
+            max_retention = max_retention.max(days);
+            tasks.push((
+                group.channel_id,
+                group.group_id,
+                days,
+                cfg.timeline_max_messages_per_group,
+            ));
+        }
+    }
+    let runtime = app_state.runtime.clone();
+    let now = chrono::Utc::now();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (channel_id, group_id, days, max_messages) in tasks {
+            let cutoff = now - chrono::Duration::days(i64::from(days));
+            let _ =
+                runtime.prune_group_messages(&channel_id, &group_id, cutoff, max_messages as usize);
+        }
+        let _ = runtime.prune_group_wake_logs(max_retention, now);
+    })
+    .await;
+}
+
+async fn dispatch_proactive_wake(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    pipeline: &mut Pipeline,
+    cfg: &ChannelConfig,
+    group: &GroupAuthView,
+    msg: InboundMessage,
+    trigger: &str,
+    reason: &str,
+) {
+    let session_key = session_key_for(mgr, &msg);
+    if pipeline.active.contains_key(&session_key) {
+        write_wake_log(
+            app_state,
+            &cfg.id,
+            &msg.chat_id,
+            trigger,
+            "drop",
+            "session_busy",
+            None,
+            serde_json::json!({}),
+        )
+        .await;
+        return;
+    }
+    let workspace = cfg
+        .workspace
+        .clone()
+        .filter(|w| !w.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| mgr.default_workspace.clone());
+    match ensure_session(app_state, mgr, cfg, &session_key, &msg).await {
+        Ok(sid) => {
+            let prompt = proactive_prompt(&msg, cfg, group);
+            let ctx = GroupRunCtx {
+                channel_id: cfg.id.clone(),
+                group_id: msg.chat_id.clone(),
+                shared: true,
+                allow_at_all: group.allow_at_all,
+                proactive: true,
+                exclude_message_id: None,
+                workspace,
+            };
+            match start_run_for_session(
+                app_state,
+                mgr,
+                pipeline,
+                cfg,
+                &sid,
+                &session_key,
+                prompt,
+                &msg,
+                Some(ctx),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let run_id = pipeline
+                        .active
+                        .get(&session_key)
+                        .and_then(|active| active.run_id.clone());
+                    write_wake_log(
+                        app_state,
+                        &cfg.id,
+                        &msg.chat_id,
+                        trigger,
+                        "wake",
+                        reason,
+                        run_id,
+                        serde_json::json!({ "sender": msg.user_id, "message_id": msg.message_id }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    write_wake_log(
+                        app_state,
+                        &cfg.id,
+                        &msg.chat_id,
+                        trigger,
+                        "drop",
+                        &format!("start_run_failed: {err}"),
+                        None,
+                        serde_json::json!({}),
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(err) => {
+            write_wake_log(
+                app_state,
+                &cfg.id,
+                &msg.chat_id,
+                trigger,
+                "drop",
+                &format!("ensure_session_failed: {err}"),
+                None,
+                serde_json::json!({}),
+            )
+            .await;
+        }
+    }
+}
+
+fn proactive_prompt(msg: &InboundMessage, cfg: &ChannelConfig, group: &GroupAuthView) -> String {
+    let meta = blora_types::im_sender::ImSenderMeta {
+        name: "群聊主动唤醒".to_owned(),
+        id: "system".to_owned(),
+        platform: cfg.platform.clone(),
+        chat_type: "group".to_owned(),
+        guide: Some(format!(
+            "这是一次群聊主动唤醒（群模式：{}）。请阅读 <group-timeline> 中的未读群消息，判断是否需要发言：需要时调用 im_send 工具或直接输出回复，不需要时只输出 [SILENT]。群名：{}，成员数：{}。",
+            group.group_mode_label(),
+            msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
+            msg.chat_member_count
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "未知".to_owned())
+        )),
+        dm_authorized: false,
+        is_owner: false,
+        sender_role: None,
+        chat_name: msg.chat_name.clone(),
+        chat_member_count: msg.chat_member_count,
+    };
+    blora_types::im_sender::encode_prompt(
+        &meta,
+        "请根据 <group-timeline> 判断是否需要在群里发言或回应；不需要时只输出 [SILENT]。",
+    )
 }
 
 async fn flush_specific_debounce(
@@ -843,19 +1638,69 @@ fn sender_label(msg: &InboundMessage) -> String {
     }
 }
 
-fn channel_session_title(cfg: &ChannelConfig, msg: &InboundMessage) -> String {
-    let p = match cfg.platform.as_str() {
+fn platform_label(cfg: &ChannelConfig) -> String {
+    match cfg.platform.as_str() {
         "qq" => "QQ".to_owned(),
         "feishu" => "飞书".to_owned(),
         "wecom" => "企微".to_owned(),
         "weixin" => "微信".to_owned(),
         other => other.to_owned(),
-    };
+    }
+}
+
+fn channel_session_title(cfg: &ChannelConfig, msg: &InboundMessage) -> String {
+    let p = platform_label(cfg);
     if msg.chat_type == ChatType::Group {
         truncate(&format!("{p}群 · {}", sender_label(msg)), 80)
     } else {
         truncate(&format!("{p} · {}", sender_label(msg)), 80)
     }
+}
+
+fn shared_group_session_title(cfg: &ChannelConfig, msg: &InboundMessage) -> String {
+    let p = platform_label(cfg);
+    let group_name = msg
+        .chat_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&msg.chat_id);
+    truncate(&format!("{p}群 · {group_name}"), 80)
+}
+
+fn group_run_ctx(
+    mgr: &ChannelManager,
+    cfg: &ChannelConfig,
+    msg: &InboundMessage,
+    proactive: bool,
+) -> Option<GroupRunCtx> {
+    if msg.chat_type != ChatType::Group {
+        return None;
+    }
+    let group = mgr.groups.get(&cfg.id, &msg.chat_id);
+    let shared = group
+        .as_ref()
+        .is_some_and(|g| g.status == "approved" && g.group_mode != GROUP_MODE_MENTION);
+    let allow_at_all = group.as_ref().is_some_and(|g| g.allow_at_all);
+    let workspace = cfg
+        .workspace
+        .clone()
+        .filter(|w| !w.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| mgr.default_workspace.clone());
+    Some(GroupRunCtx {
+        channel_id: cfg.id.clone(),
+        group_id: msg.chat_id.clone(),
+        shared,
+        allow_at_all,
+        proactive,
+        exclude_message_id: if msg.message_id.is_empty() {
+            None
+        } else {
+            Some(msg.message_id.clone())
+        },
+        workspace,
+    })
 }
 
 /// Resolve a human-readable nickname (never grant access here) and cache it on
@@ -906,9 +1751,31 @@ async fn ensure_session(
     session_key: &str,
     msg: &InboundMessage,
 ) -> Result<SessionId, String> {
-    let title = channel_session_title(cfg, msg);
-    let memory_scope = format!("im:{}:{}", msg.channel_id, msg.user_id);
+    let shared_group = shared_group_mode(mgr, msg).is_some();
+    let group = if msg.chat_type == ChatType::Group {
+        mgr.groups.get(&cfg.id, &msg.chat_id)
+    } else {
+        None
+    };
+    let allow_at_all = group.as_ref().is_some_and(|g| g.allow_at_all);
+    let title = if shared_group {
+        shared_group_session_title(cfg, msg)
+    } else {
+        channel_session_title(cfg, msg)
+    };
+    let memory_scope = if shared_group {
+        format!("im:{}:group:{}", msg.channel_id, msg.chat_id)
+    } else {
+        format!("im:{}:{}", msg.channel_id, msg.user_id)
+    };
     let dm_authorized = is_explicitly_authorized(cfg, &mgr.pairing, &msg.user_id);
+    let group_mode_ctx = if shared_group {
+        "group"
+    } else if msg.chat_type == ChatType::Group {
+        "mention"
+    } else {
+        ""
+    };
     let im_ctx_json = serde_json::json!({
         "platform": msg.platform,
         "chat_type": if msg.chat_type == ChatType::Group { "group" } else { "dm" },
@@ -919,6 +1786,9 @@ async fn ensure_session(
         "sender_role": msg.sender_role,
         "chat_name": msg.chat_name,
         "chat_member_count": msg.chat_member_count,
+        "group_mode": group_mode_ctx,
+        "shared_group": shared_group,
+        "allow_at_all": allow_at_all,
     })
     .to_string();
 
@@ -926,7 +1796,7 @@ async fn ensure_session(
         && let Ok(sid) = SessionId::parse(&existing)
     {
         // Verify session still exists in runtime; refresh title once nickname is known.
-        let known_name = has_known_name(msg);
+        let refresh_title = shared_group || has_known_name(msg);
         let check = tokio::task::spawn_blocking({
             let runtime = app_state.runtime.clone();
             let sid_c = sid.clone();
@@ -941,7 +1811,7 @@ async fn ensure_session(
                         .as_ref()
                         .and_then(|s| s.title.as_deref())
                         .unwrap_or("");
-                    if exists && known_name && existing_title != title_c {
+                    if exists && refresh_title && existing_title != title_c {
                         let _ = runtime.set_session_title(&sid_c, &title_c, false);
                     }
                     if exists {
@@ -963,13 +1833,18 @@ async fn ensure_session(
         .clone()
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| mgr.default_workspace.to_string_lossy().to_string());
+    let mode = if shared_group {
+        Mode::Group
+    } else {
+        Mode::Agent
+    };
     let created = tokio::task::spawn_blocking({
         let runtime = app_state.runtime.clone();
         move || {
             let id = runtime.create_session(CreateSession {
                 title: Some(title),
                 workspace_path,
-                mode: Mode::Agent,
+                mode,
                 parent_session_id: None,
             })?;
             runtime.set_session_im_context(&id, &memory_scope, &im_ctx_json)?;
@@ -997,7 +1872,7 @@ async fn dispatch_prompt(
     if prompt.is_empty() {
         return;
     }
-    let session_key = session_key_for(&msg);
+    let session_key = session_key_for(mgr, &msg);
 
     if pipeline.active.contains_key(&session_key) {
         let q = pipeline.chat_queues.entry(session_key.clone()).or_default();
@@ -1018,6 +1893,7 @@ async fn dispatch_prompt(
     let Some(cfg) = mgr.channel_config(&msg.channel_id).await else {
         return;
     };
+    let group_ctx = group_run_ctx(mgr, &cfg, &msg, false);
     match ensure_session(app_state, mgr, &cfg, &session_key, &msg).await {
         Ok(sid) => {
             if let Err(err) = start_run_for_session(
@@ -1029,6 +1905,7 @@ async fn dispatch_prompt(
                 &session_key,
                 prompt.clone(),
                 &msg,
+                group_ctx,
             )
             .await
             {
@@ -1074,20 +1951,57 @@ async fn start_run_for_session(
     session_key: &str,
     prompt: String,
     msg: &InboundMessage,
+    group_ctx: Option<GroupRunCtx>,
 ) -> Result<(), String> {
-    let target = msg.target();
+    let proactive = group_ctx.as_ref().is_some_and(|g| g.proactive);
+    let target = if proactive {
+        ChatTarget {
+            chat_id: msg.chat_id.clone(),
+            thread_id: msg.thread_id.clone(),
+            reply_anchor_message_id: None,
+        }
+    } else {
+        msg.target()
+    };
     let is_group = msg.chat_type == ChatType::Group;
     let initiator_user_id = msg.user_id.clone();
     let initiator_authorized = is_privileged(cfg, mgr, msg);
     let runtime = app_state.runtime.clone();
     let sid = session_id.clone();
-    let (start_seq, session_perm) = tokio::task::spawn_blocking(move || {
+    let timeline_req = group_ctx
+        .as_ref()
+        .filter(|g| g.shared)
+        .map(|g| (g.channel_id.clone(), g.group_id.clone()));
+    let (start_seq, session_perm, timeline_records) = tokio::task::spawn_blocking(move || {
         let seq = runtime.last_sequence(&sid).unwrap_or(0);
         let perm = runtime.session_permission_setting(&sid).ok().flatten();
-        (seq, perm)
+        let records = timeline_req
+            .as_ref()
+            .and_then(|(channel_id, group_id)| {
+                runtime
+                    .unseen_group_messages(channel_id, group_id, 200)
+                    .ok()
+            })
+            .unwrap_or_default();
+        (seq, perm, records)
     })
     .await
-    .unwrap_or((0, None));
+    .unwrap_or_else(|_| (0, None, Vec::new()));
+
+    let max_consumed_seq = timeline_records.iter().map(|r| r.seq).max();
+    let exclude_id = group_ctx
+        .as_ref()
+        .and_then(|g| g.exclude_message_id.as_deref());
+    let filtered: Vec<GroupMessageRecord> = timeline_records
+        .into_iter()
+        .filter(|r| Some(r.message_id.as_str()) != exclude_id)
+        .collect();
+    let timeline_block = format_group_timeline(&filtered);
+    let prompt = if timeline_block.is_empty() {
+        prompt
+    } else {
+        format!("{timeline_block}\n\n{prompt}")
+    };
 
     let perm = match cfg.permission_mode.as_str() {
         "yolo" | "bypassPermissions" => PermissionMode::Yolo,
@@ -1120,6 +2034,34 @@ async fn start_run_for_session(
     )
     .map_err(|err: crate::error::ApiError| err.0)?;
 
+    if let (Some(gc), Some(up_to_seq)) = (group_ctx.as_ref().filter(|g| g.shared), max_consumed_seq)
+    {
+        let runtime = app_state.runtime.clone();
+        let channel_id = gc.channel_id.clone();
+        let group_id = gc.group_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runtime.mark_group_messages_consumed(
+                &channel_id,
+                &group_id,
+                up_to_seq,
+                chrono::Utc::now(),
+            );
+        })
+        .await;
+    }
+
+    let run_id = accepted.1.0.run_id.clone();
+    if let Some(gc) = group_ctx.as_ref().filter(|g| g.shared) {
+        mgr.group_bridge.bind_session(
+            session_id.clone(),
+            SessionBinding {
+                channel_id: gc.channel_id.clone(),
+                group_id: gc.group_id.clone(),
+                workspace: Some(gc.workspace.clone()),
+            },
+        );
+    }
+
     let initial_projection = {
         let runtime = app_state.runtime.clone();
         let sid = session_id.clone();
@@ -1130,6 +2072,10 @@ async fn start_run_for_session(
             .unwrap_or_default()
     };
 
+    let shared_group = group_ctx.as_ref().is_some_and(|g| g.shared);
+    let group_id = group_ctx.as_ref().map(|g| g.group_id.clone());
+    let allow_at_all = group_ctx.as_ref().is_some_and(|g| g.allow_at_all);
+    let workspace = group_ctx.as_ref().map(|g| g.workspace.clone());
     pipeline.active.insert(
         session_key.to_owned(),
         ActiveRun {
@@ -1139,7 +2085,7 @@ async fn start_run_for_session(
             initiator_user_id,
             initiator_authorized,
             is_group,
-            run_id: accepted.1.0.run_id,
+            run_id,
             cursor: start_seq,
             projection: initial_projection,
             open_delta: String::new(),
@@ -1155,6 +2101,11 @@ async fn start_run_for_session(
             last_typing_at: Instant::now(),
             typing_on: false,
             started_at: Instant::now(),
+            proactive,
+            shared_group,
+            group_id,
+            allow_at_all,
+            workspace,
         },
     );
     Ok(())
@@ -1395,46 +2346,107 @@ async fn tick_active(
                 adapter.send_typing(&finished.target, false).await;
             }
 
-            let final_text = if !finished.last_completed.trim().is_empty() {
+            let raw_final = if !finished.last_completed.trim().is_empty() {
                 finished.last_completed.trim().to_owned()
             } else {
                 finished.open_delta.trim().to_owned()
             };
-            let body = if !final_text.is_empty() {
-                final_text
-            } else if let Some(err) = finished.last_error_text {
-                format!("⚠️ 任务执行未成功：{}", truncate(&err, 300))
-            } else {
-                "✅ 已完成本次处理（没有额外的文本回复）。".to_owned()
-            };
-
-            let chunks = format_outbound(adapter.as_ref(), &body);
-            if adapter.supports_editing()
-                && let Some(preview_id) = finished.preview_message_id.as_deref()
-                && !chunks.is_empty()
-            {
-                if adapter
-                    .edit_text(&finished.target, preview_id, &chunks[0], true)
-                    .await
-                    .is_err()
-                {
-                    let _ = adapter.send_text(&finished.target, &chunks[0], None).await;
-                }
-                for chunk in chunks.iter().skip(1) {
-                    let _ = adapter.send_text(&finished.target, chunk, None).await;
-                }
-            } else {
-                for (idx, chunk) in chunks.iter().enumerate() {
-                    let reply_to = if idx == 0 {
-                        finished.target.reply_anchor_message_id.as_deref()
-                    } else {
-                        None
+            let final_text = strip_group_timeline(&raw_final);
+            let im_send_used = finished
+                .run_id
+                .as_deref()
+                .is_some_and(|rid| mgr.group_bridge.im_send_used(rid));
+            let silent = is_silent_marker(&final_text);
+            let suppress = im_send_used || silent || (finished.proactive && final_text.is_empty());
+            let mut sent_any = false;
+            if !suppress {
+                let body = if !final_text.is_empty() {
+                    final_text
+                } else if finished.proactive {
+                    String::new()
+                } else if let Some(err) = finished.last_error_text.clone() {
+                    format!("⚠️ 任务执行未成功：{}", truncate(&err, 300))
+                } else {
+                    "✅ 已完成本次处理（没有额外的文本回复）。".to_owned()
+                };
+                if !body.is_empty() {
+                    let chunks = format_outbound(adapter.as_ref(), &body);
+                    let send_opts = SendOptions {
+                        allow_at_all: finished.allow_at_all,
+                        workspace: finished.workspace.clone(),
                     };
-                    if let Err(err) = adapter.send_text(&finished.target, chunk, reply_to).await {
-                        tracing::warn!(channel = %channel_id, error = %err.message, "final reply send failed");
-                        break;
+                    if adapter.supports_editing()
+                        && let Some(preview_id) = finished.preview_message_id.as_deref()
+                        && !chunks.is_empty()
+                    {
+                        if adapter
+                            .edit_text(&finished.target, preview_id, &chunks[0], true)
+                            .await
+                            .is_err()
+                        {
+                            if adapter
+                                .send_text_with_options(
+                                    &finished.target,
+                                    &chunks[0],
+                                    None,
+                                    &send_opts,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                sent_any = true;
+                            }
+                        } else {
+                            sent_any = true;
+                        }
+                        for chunk in chunks.iter().skip(1) {
+                            if adapter
+                                .send_text_with_options(&finished.target, chunk, None, &send_opts)
+                                .await
+                                .is_ok()
+                            {
+                                sent_any = true;
+                            }
+                        }
+                    } else {
+                        for (idx, chunk) in chunks.iter().enumerate() {
+                            let reply_to = if idx == 0 {
+                                finished.target.reply_anchor_message_id.as_deref()
+                            } else {
+                                None
+                            };
+                            match adapter
+                                .send_text_with_options(
+                                    &finished.target,
+                                    chunk,
+                                    reply_to,
+                                    &send_opts,
+                                )
+                                .await
+                            {
+                                Ok(_) => sent_any = true,
+                                Err(err) => {
+                                    tracing::warn!(channel = %channel_id, error = %err.message, "final reply send failed");
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            if let (Some(group_id), true) = (finished.group_id.as_deref(), sent_any) {
+                mgr.group_bridge.record_bot_send(
+                    &channel_id,
+                    group_id,
+                    finished.proactive,
+                    finished.run_id.as_deref(),
+                );
+            }
+            if let Some(rid) = finished.run_id.as_deref() {
+                mgr.group_bridge.clear_im_send_used(rid);
+            }
+            if finished.shared_group {
+                mgr.group_bridge.unbind_session(&finished.session_id);
             }
             finished_keys.push(key.clone());
         }
@@ -1464,6 +2476,7 @@ async fn tick_active(
                     }
                 };
                 if let Some(sid) = sid {
+                    let group_ctx = group_run_ctx(mgr, &cfg, &next.msg, false);
                     if let Err(err) = start_run_for_session(
                         app_state,
                         mgr,
@@ -1473,6 +2486,7 @@ async fn tick_active(
                         &key,
                         next.prompt.clone(),
                         &next.msg,
+                        group_ctx,
                     )
                     .await
                     {
@@ -1515,6 +2529,68 @@ mod tests {
         let t1 = session_key_parts("c1", ChatType::Group, "g", Some("th1"), "u1");
         let t2 = session_key_parts("c1", ChatType::Group, "g", Some("th1"), "u2");
         assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn classifier_verdict_parsing_fails_closed_on_malformed_output() {
+        assert_eq!(
+            parse_classifier_verdict(r#"{"wake": true, "reason": "ok"}"#),
+            Ok(true)
+        );
+        assert_eq!(parse_classifier_verdict(r#"{"wake": false}"#), Ok(false));
+        assert_eq!(
+            parse_classifier_verdict(r#"prefix {"decision":"wake"} suffix"#),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_classifier_verdict(r#"{"decision":"silent"}"#),
+            Ok(false)
+        );
+        assert!(parse_classifier_verdict("not json").is_err());
+        assert!(parse_classifier_verdict("").is_err());
+        assert!(parse_classifier_verdict("{}").is_err());
+        assert!(parse_classifier_verdict(r#"{"wake": "yes"}"#).is_err());
+        assert!(parse_classifier_verdict(r#"{"decision":"maybe"}"#).is_err());
+        assert!(parse_classifier_verdict("{bad json}").is_err());
+    }
+
+    #[test]
+    fn classifier_config_prefers_group_override_and_inherits_channel_default() {
+        let mut cfg = ChannelConfig::default();
+        let mut group = GroupAuthView::default();
+        assert!(classifier_config(&cfg, &group).is_none());
+
+        cfg.wake_classifier_provider = Some("openai".to_owned());
+        cfg.wake_classifier_model = Some("mini".to_owned());
+        assert_eq!(
+            classifier_config(&cfg, &group),
+            Some(("openai".to_owned(), "mini".to_owned()))
+        );
+
+        group.wake_classifier_provider = Some("custom".to_owned());
+        group.wake_classifier_model = Some("m2".to_owned());
+        assert_eq!(
+            classifier_config(&cfg, &group),
+            Some(("custom".to_owned(), "m2".to_owned()))
+        );
+
+        group.wake_classifier_provider = Some("  ".to_owned());
+        group.wake_classifier_model = Some("  ".to_owned());
+        assert_eq!(
+            classifier_config(&cfg, &group),
+            Some(("openai".to_owned(), "mini".to_owned()))
+        );
+    }
+
+    #[test]
+    fn shared_group_session_key_is_group_level() {
+        let shared = session_key_parts_with_shared("c1", ChatType::Group, "g", None, "u1", true);
+        assert_eq!(shared, "im:c1:group:g");
+        let thread =
+            session_key_parts_with_shared("c1", ChatType::Group, "g", Some("th"), "u1", true);
+        assert_eq!(thread, "im:c1:group:g:thread:th");
+        let dm = session_key_parts_with_shared("c1", ChatType::Dm, "u1", None, "u1", true);
+        assert_eq!(dm, "im:c1:dm:u1");
     }
 
     #[test]

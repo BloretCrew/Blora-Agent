@@ -120,6 +120,7 @@ impl Runtime {
         options: &RunOptions,
         read_only: bool,
         plan_mode: bool,
+        mode: Mode,
     ) -> Vec<ToolDeclaration> {
         let registry = self
             .custom_tools
@@ -131,6 +132,7 @@ impl Runtime {
             .filter(|declaration| {
                 !self.config.tools.denylist.contains(&declaration.name)
                     && options.role_tool_allowed(&declaration.name)
+                    && registry.is_offered(&declaration.name, mode)
                     && (!read_only || registry.is_read_only(&declaration.name))
                     && (!plan_mode
                         || registry.is_read_only(&declaration.name)
@@ -176,6 +178,18 @@ impl Runtime {
                 turn_id,
                 call,
                 format!("{} is not enabled for this agent", call.name),
+            )?;
+            return Ok(None);
+        }
+        if let Some(host) = self.host_tool(&call.name)
+            && !host.offered_in(mode)
+        {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("{} is not available in this mode", call.name),
             )?;
             return Ok(None);
         }

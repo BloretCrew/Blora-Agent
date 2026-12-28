@@ -17,7 +17,7 @@ pub fn stable_prompt(mode: &str) -> String {
         "work" => {
             "You are Blora Agent in Work mode: a capable colleague for knowledge work. You research, read documents, analyse data, and produce finished deliverables in the user's workspace through tools."
         }
-        "agent" => {
+        "agent" | "group" => {
             "You are Blora Agent in Agent mode: a persistent, self-improving assistant. You carry goals end to end, delegate and schedule work, and get better over time by saving skills, memories, and searchable history."
         }
         _ => {
@@ -47,7 +47,7 @@ fn mode_strategy(mode: &str) -> &'static str {
              ## Follow-through\n\
              - Recurring or delayed work (daily summaries, reminders, periodic checks) goes into schedule_task with a self-contained prompt.\n\n"
         }
-        "agent" => {
+        "agent" | "group" => {
             "# Mode: Agent\n\
              ## Own the goal\n\
              - Turn the request into a plan with update_plan, execute it, and adapt when facts change. Finish with what was achieved, what is left, and anything the user must decide.\n\

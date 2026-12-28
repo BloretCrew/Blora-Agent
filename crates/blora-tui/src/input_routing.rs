@@ -431,6 +431,15 @@ impl WheelDialogs<'_> {
                         crate::channels_wizard::scroll_channels(&mut dialog.channels, up);
                         return;
                     }
+                    if dialog.page == crate::settings::GROUP_SETTINGS_PAGE {
+                        let field = &mut dialog.channels.group_field;
+                        *field = if up {
+                            field.saturating_sub(1)
+                        } else {
+                            (*field + 1).min(crate::channels_wizard::GROUP_FIELD_COUNT - 1)
+                        };
+                        return;
+                    }
                     dialog.daemon_confirm = None;
                     let count = if dialog.page == crate::web_settings::PAGE {
                         crate::web_settings::RELOAD + 1

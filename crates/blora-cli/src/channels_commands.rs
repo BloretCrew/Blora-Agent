@@ -6,12 +6,14 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use blora_storage::{GroupMessageRecord, SqliteStore};
 use blora_tui::daemon_client::DaemonClient;
 use blora_types::channels::{
     ApprovedUser, ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, ChannelStore,
-    GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupStore, PLATFORM_BLUEBUBBLES,
-    PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN, PairingApproveOutcome,
-    PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse, QrLoginStatusResponse,
+    GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupSettingsPatch, GroupStore,
+    PLATFORM_BLUEBUBBLES, PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN,
+    PairingApproveOutcome, PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse,
+    QrLoginStatusResponse,
 };
 use qrcode::QrCode;
 
@@ -1152,6 +1154,213 @@ fn groups_dispatch(
                 );
             }
         }
+        GroupCommands::Mode {
+            channel_id,
+            group_id,
+            mode,
+        } => {
+            let patch = GroupSettingsPatch {
+                group_mode: Some(mode.clone()),
+                ..GroupSettingsPatch::default()
+            };
+            let view = if let Some(client) = client {
+                client.channels_group_settings(channel_id, group_id, &patch)?
+            } else {
+                let gs = GroupStore::load(store.root());
+                gs.update_group_settings(channel_id, group_id, patch)?
+                    .ok_or_else(|| format!("群 {group_id} 尚未批准，请先执行 groups approve"))?
+            };
+            println!(
+                "群 {}（渠道 {}）已切换为 {}（{}）。",
+                view.group_id,
+                view.channel_id,
+                view.group_mode_label(),
+                view.group_mode
+            );
+        }
+        GroupCommands::Settings {
+            channel_id,
+            group_id,
+            mode,
+            min_interval_secs,
+            max_per_hour,
+            quiet_hours,
+            wake_keywords,
+            clear_keywords,
+            wake_aliases,
+            clear_aliases,
+            allow_at_all,
+            sample_probability,
+            classifier_provider,
+            classifier_model,
+            patrol_interval_secs,
+        } => {
+            let mut patch = GroupSettingsPatch {
+                group_mode: mode.clone(),
+                proactive_min_interval_secs: *min_interval_secs,
+                proactive_max_per_hour: *max_per_hour,
+                quiet_hours: quiet_hours.clone(),
+                allow_at_all: *allow_at_all,
+                wake_sample_probability: *sample_probability,
+                wake_classifier_provider: classifier_provider.clone(),
+                wake_classifier_model: classifier_model.clone(),
+                patrol_interval_secs: *patrol_interval_secs,
+                ..GroupSettingsPatch::default()
+            };
+            if !wake_keywords.is_empty() {
+                patch.wake_keywords = Some(wake_keywords.clone());
+            } else if *clear_keywords {
+                patch.wake_keywords = Some(Vec::new());
+            }
+            if !wake_aliases.is_empty() {
+                patch.wake_aliases = Some(wake_aliases.clone());
+            } else if *clear_aliases {
+                patch.wake_aliases = Some(Vec::new());
+            }
+            let view = if let Some(client) = client {
+                client.channels_group_settings(channel_id, group_id, &patch)?
+            } else {
+                let gs = GroupStore::load(store.root());
+                gs.update_group_settings(channel_id, group_id, patch)?
+                    .ok_or_else(|| format!("群 {group_id} 尚未批准，请先执行 groups approve"))?
+            };
+            println!(
+                "已更新群 {}（渠道 {}）配置：\n  模式：{}（{}）\n  主动发言：最小间隔 {} 秒，每小时最多 {} 条\n  免打扰：{}\n  唤醒关键词：{}\n  唤醒别名：{}\n  @全体成员：{}\n  随机抽样概率：{}\n  判定模型覆盖：provider={} model={}\n  定时巡场：{}",
+                view.group_id,
+                view.channel_id,
+                view.group_mode_label(),
+                view.group_mode,
+                view.proactive_min_interval_secs,
+                view.proactive_max_per_hour,
+                view.quiet_hours.as_deref().unwrap_or("（关闭）"),
+                if view.wake_keywords.is_empty() {
+                    "（无）".to_owned()
+                } else {
+                    view.wake_keywords.join(", ")
+                },
+                if view.wake_aliases.is_empty() {
+                    "（无）".to_owned()
+                } else {
+                    view.wake_aliases.join(", ")
+                },
+                if view.allow_at_all {
+                    "允许"
+                } else {
+                    "禁止"
+                },
+                view.wake_sample_probability,
+                view.wake_classifier_provider
+                    .as_deref()
+                    .unwrap_or("（继承渠道默认）"),
+                view.wake_classifier_model
+                    .as_deref()
+                    .unwrap_or("（继承渠道默认）"),
+                if view.patrol_interval_secs == 0 {
+                    "关闭".to_owned()
+                } else {
+                    format!("每 {} 秒", view.patrol_interval_secs)
+                }
+            );
+        }
+        GroupCommands::Timeline {
+            channel_id,
+            group_id,
+            limit,
+            before_seq,
+            clear,
+        } => {
+            let db_path = store
+                .root()
+                .parent()
+                .map(|p| p.join("state.sqlite"))
+                .unwrap_or_else(|| store.root().join("state.sqlite"));
+            if *clear {
+                if let Some(client) = client {
+                    let _ = client.channels_group_clear_timeline(channel_id, group_id)?;
+                    println!("已通过 daemon 清空群 {group_id}（渠道 {channel_id}）时间线。");
+                } else {
+                    let db = SqliteStore::open(&db_path)?;
+                    let n = db.clear_group_timeline(channel_id, group_id)?;
+                    println!("已清空群 {group_id}（渠道 {channel_id}）时间线，共删除 {n} 条消息。");
+                }
+                return Ok(());
+            }
+            let messages: Vec<GroupMessageRecord> = if let Some(client) = client {
+                client.channels_group_timeline(channel_id, group_id, *limit, *before_seq)?
+            } else {
+                let db = SqliteStore::open(&db_path)?;
+                if let Some(before) = before_seq {
+                    db.list_group_messages_before(channel_id, group_id, *before, *limit)?
+                } else {
+                    db.list_group_messages(channel_id, group_id, *limit)?
+                }
+            };
+            if messages.is_empty() {
+                println!("群 {group_id}（渠道 {channel_id}）暂无持久化时间线消息。");
+            } else {
+                println!(
+                    "群 {group_id}（渠道 {channel_id}）时间线（{} 条）：",
+                    messages.len()
+                );
+                for m in &messages {
+                    let name = m
+                        .sender_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&m.sender_id);
+                    let consumed = if m.consumed_at.is_some() {
+                        "已消费"
+                    } else {
+                        "未读"
+                    };
+                    println!(
+                        "  #{} [{}] {} ({}): {} [{}]",
+                        m.seq,
+                        m.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        name,
+                        m.sender_id,
+                        m.content.replace('\n', " "),
+                        consumed
+                    );
+                }
+            }
+        }
+        GroupCommands::Logs {
+            channel,
+            group,
+            limit,
+        } => {
+            let db_path = store
+                .root()
+                .parent()
+                .map(|p| p.join("state.sqlite"))
+                .unwrap_or_else(|| store.root().join("state.sqlite"));
+            let logs = if let Some(client) = client {
+                client.channels_group_wake_logs(channel.as_deref(), group.as_deref(), *limit)?
+            } else {
+                let db = SqliteStore::open(&db_path)?;
+                db.list_group_wake_logs(channel.as_deref(), group.as_deref(), *limit)?
+            };
+            if logs.is_empty() {
+                println!("暂无群聊唤醒日志。");
+            } else {
+                for log in &logs {
+                    println!(
+                        "  [{}] 群 {}（渠道 {}） trigger={} decision={} reason={}{}",
+                        log.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        log.group_id,
+                        log.channel_id,
+                        log.trigger,
+                        log.decision,
+                        log.reason,
+                        log.run_id
+                            .as_deref()
+                            .map(|rid| format!(" run_id={rid}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
     }
     let _ = (GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED);
     Ok(())
@@ -1159,10 +1368,11 @@ fn groups_dispatch(
 
 fn print_group_line(g: &GroupAuthView) {
     println!(
-        "  - [{}] 群 {}（渠道 {}） 成员范围：{} 申请人：{}{}",
+        "  - [{}] 群 {}（渠道 {}） 群模式：{} 成员范围：{} 申请人：{}{}",
         g.mode_label(),
         g.group_id,
         g.channel_id,
+        g.group_mode_label(),
         if g.status == "approved" {
             "已授权"
         } else {

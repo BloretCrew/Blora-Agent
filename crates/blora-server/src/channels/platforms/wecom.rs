@@ -481,6 +481,7 @@ fn handle_text_frame(
         if errcode == 0 {
             let _ = p.respond.send(Ok(SendReceipt {
                 message_id: Some(hdr_req),
+                ..SendReceipt::default()
             }));
         } else if !p.is_proactive {
             match enqueue_proactive(ws, &p.chat_id, &p.text) {

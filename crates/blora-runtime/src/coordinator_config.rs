@@ -30,7 +30,7 @@ pub(super) fn resolve_run_model(
 }
 
 impl Runtime {
-    pub(super) fn provider_chain(
+    pub(crate) fn provider_chain(
         &self,
         options: &RunOptions,
         requested: &str,

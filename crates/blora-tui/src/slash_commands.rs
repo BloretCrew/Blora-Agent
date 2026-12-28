@@ -512,6 +512,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             Mode::Imagine,
             "imagine",
         ),
+        "group" => open_session(runtime, workspace, sessions, index, Mode::Group, "group"),
         "exec" => SlashOutcome::Status(env_flag("BLORA_EXEC", "local")),
         "worktree" => SlashOutcome::Status(format!(
             "BLORA_WORKTREE={}",

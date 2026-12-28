@@ -40,6 +40,12 @@ fn default_feishu_domain() -> String {
 fn default_connection_mode() -> String {
     "websocket".to_owned()
 }
+fn default_timeline_retention_days() -> u32 {
+    7
+}
+fn default_timeline_max_messages_per_group() -> u32 {
+    2000
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -80,6 +86,16 @@ pub struct ChannelConfig {
     pub webhook_listen: Option<String>,
     pub send_read_receipts: bool,
     pub mention_patterns: Vec<String>,
+    // Group chat wake classifier and timeline retention defaults (QQ / group-aware channels)
+    pub wake_classifier_provider: Option<String>,
+    pub wake_classifier_model: Option<String>,
+    #[serde(default = "default_timeline_retention_days")]
+    pub timeline_retention_days: u32,
+    #[serde(default = "default_timeline_max_messages_per_group")]
+    pub timeline_max_messages_per_group: u32,
+    /// Optional QQ Ark/card template id. When set, outbound QQ messages may try an Ark card
+    /// first and degrade to Markdown/text on failure.
+    pub ark_template_id: Option<String>,
 }
 
 impl Default for ChannelConfig {
@@ -117,6 +133,11 @@ impl Default for ChannelConfig {
             webhook_listen: None,
             send_read_receipts: true,
             mention_patterns: Vec::new(),
+            wake_classifier_provider: None,
+            wake_classifier_model: None,
+            timeline_retention_days: default_timeline_retention_days(),
+            timeline_max_messages_per_group: default_timeline_max_messages_per_group(),
+            ark_template_id: None,
         }
     }
 }
@@ -1334,6 +1355,60 @@ mod tests {
 pub const GROUP_SCOPE_AUTHORIZED: &str = "authorized";
 pub const GROUP_SCOPE_ALL: &str = "all";
 
+pub const GROUP_MODE_MENTION: &str = "mention";
+pub const GROUP_MODE_OBSERVE: &str = "observe";
+pub const GROUP_MODE_PROACTIVE: &str = "proactive";
+pub const GROUP_MODES: [&str; 3] = [GROUP_MODE_MENTION, GROUP_MODE_OBSERVE, GROUP_MODE_PROACTIVE];
+
+fn default_group_mode() -> String {
+    GROUP_MODE_MENTION.to_owned()
+}
+fn default_proactive_min_interval_secs() -> u64 {
+    60
+}
+fn default_proactive_max_per_hour() -> u32 {
+    3
+}
+
+pub fn valid_group_mode(mode: &str) -> bool {
+    GROUP_MODES.contains(&mode)
+}
+
+/// Parse a `HH:MM-HH:MM` quiet-hours window into minutes since midnight.
+pub fn parse_quiet_hours(raw: &str) -> Option<(u32, u32)> {
+    let (start, end) = raw.trim().split_once('-')?;
+    let parse_hm = |value: &str| -> Option<u32> {
+        let (h, m) = value.trim().split_once(':')?;
+        let h: u32 = h.parse().ok()?;
+        let m: u32 = m.parse().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        Some(h * 60 + m)
+    };
+    Some((parse_hm(start)?, parse_hm(end)?))
+}
+
+pub fn valid_quiet_hours(raw: &str) -> bool {
+    parse_quiet_hours(raw).is_some()
+}
+
+/// Whether `now_minutes` (minutes since local midnight) falls inside the window.
+/// Windows crossing midnight (e.g. `23:00-08:00`) are supported.
+pub fn quiet_hours_active(raw: &str, now_minutes: u32) -> bool {
+    let Some((start, end)) = parse_quiet_hours(raw) else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    if start < end {
+        now_minutes >= start && now_minutes < end
+    } else {
+        now_minutes >= start || now_minutes < end
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupAuthView {
@@ -1350,6 +1425,59 @@ pub struct GroupAuthView {
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at_ms: Option<i64>,
+    /// `mention` (default, @ only), `observe` (record timeline), or `proactive` (timeline + wake gate).
+    #[serde(default = "default_group_mode")]
+    pub group_mode: String,
+    #[serde(default = "default_proactive_min_interval_secs")]
+    pub proactive_min_interval_secs: u64,
+    #[serde(default = "default_proactive_max_per_hour")]
+    pub proactive_max_per_hour: u32,
+    /// Optional quiet-hours window such as `23:00-08:00`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<String>,
+    #[serde(default)]
+    pub wake_keywords: Vec<String>,
+    #[serde(default)]
+    pub wake_aliases: Vec<String>,
+    #[serde(default)]
+    pub allow_at_all: bool,
+    /// Optional random sampling probability for proactive wakes (0.0 disables).
+    #[serde(default)]
+    pub wake_sample_probability: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_classifier_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_classifier_model: Option<String>,
+    /// Periodic patrol interval in seconds; 0 disables patrol.
+    #[serde(default)]
+    pub patrol_interval_secs: u64,
+}
+
+impl Default for GroupAuthView {
+    fn default() -> Self {
+        Self {
+            channel_id: String::new(),
+            platform: String::new(),
+            group_id: String::new(),
+            status: String::new(),
+            member_scope: String::new(),
+            requester_id: String::new(),
+            requester_name: None,
+            created_at_ms: 0,
+            approved_at_ms: None,
+            group_mode: default_group_mode(),
+            proactive_min_interval_secs: default_proactive_min_interval_secs(),
+            proactive_max_per_hour: default_proactive_max_per_hour(),
+            quiet_hours: None,
+            wake_keywords: Vec::new(),
+            wake_aliases: Vec::new(),
+            allow_at_all: false,
+            wake_sample_probability: 0.0,
+            wake_classifier_provider: None,
+            wake_classifier_model: None,
+            patrol_interval_secs: 0,
+        }
+    }
 }
 
 impl GroupAuthView {
@@ -1362,6 +1490,39 @@ impl GroupAuthView {
             "仅私聊已授权成员可用"
         }
     }
+
+    pub fn group_mode_label(&self) -> &'static str {
+        match self.group_mode.as_str() {
+            GROUP_MODE_OBSERVE => "观察模式",
+            GROUP_MODE_PROACTIVE => "主动模式",
+            _ => "仅 @ 模式",
+        }
+    }
+
+    pub fn records_timeline(&self) -> bool {
+        self.status == "approved" && self.group_mode != GROUP_MODE_MENTION
+    }
+
+    pub fn proactive_enabled(&self) -> bool {
+        self.status == "approved" && self.group_mode == GROUP_MODE_PROACTIVE
+    }
+}
+
+/// Partial update for per-group wake/proactive settings; `None` leaves the field unchanged.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GroupSettingsPatch {
+    pub group_mode: Option<String>,
+    pub proactive_min_interval_secs: Option<u64>,
+    pub proactive_max_per_hour: Option<u32>,
+    pub quiet_hours: Option<String>,
+    pub wake_keywords: Option<Vec<String>>,
+    pub wake_aliases: Option<Vec<String>>,
+    pub allow_at_all: Option<bool>,
+    pub wake_sample_probability: Option<f64>,
+    pub wake_classifier_provider: Option<String>,
+    pub wake_classifier_model: Option<String>,
+    pub patrol_interval_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1478,6 +1639,7 @@ impl GroupStore {
             requester_name,
             created_at_ms: now_ms,
             approved_at_ms: None,
+            ..GroupAuthView::default()
         });
         self.persist_locked(&entries)?;
         Ok(GroupTouchOutcome::RegisteredPending)
@@ -1534,6 +1696,7 @@ impl GroupStore {
                 requester_name: req_name,
                 created_at_ms: now_ms,
                 approved_at_ms: Some(now_ms),
+                ..GroupAuthView::default()
             });
         }
         let view = entries
@@ -1566,6 +1729,142 @@ impl GroupStore {
             return Ok(Some(view));
         }
         Ok(None)
+    }
+
+    pub fn set_group_mode(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        group_mode: &str,
+    ) -> io::Result<Option<GroupAuthView>> {
+        if !valid_group_mode(group_mode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid group mode: {group_mode}"),
+            ));
+        }
+        self.update_group_settings(
+            channel_id,
+            group_id,
+            GroupSettingsPatch {
+                group_mode: Some(group_mode.to_owned()),
+                ..GroupSettingsPatch::default()
+            },
+        )
+    }
+
+    pub fn update_group_settings(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        patch: GroupSettingsPatch,
+    ) -> io::Result<Option<GroupAuthView>> {
+        if let Some(mode) = patch.group_mode.as_deref()
+            && !valid_group_mode(mode)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid group mode: {mode}"),
+            ));
+        }
+        if let Some(secs) = patch.proactive_min_interval_secs
+            && secs < 5
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "proactiveMinIntervalSecs must be >= 5",
+            ));
+        }
+        if let Some(max) = patch.proactive_max_per_hour
+            && max == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "proactiveMaxPerHour must be >= 1",
+            ));
+        }
+        if let Some(hours) = patch.quiet_hours.as_deref()
+            && !hours.trim().is_empty()
+            && !valid_quiet_hours(hours)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "quietHours must use HH:MM-HH:MM (e.g. 23:00-08:00)",
+            ));
+        }
+        if let Some(probability) = patch.wake_sample_probability
+            && !(0.0..=1.0).contains(&probability)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "wakeSampleProbability must be between 0.0 and 1.0",
+            ));
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = entries.iter_mut().find(|g| {
+            g.channel_id == channel_id && g.group_id == group_id && g.status == "approved"
+        }) else {
+            return Ok(None);
+        };
+        if let Some(mode) = patch.group_mode {
+            e.group_mode = mode;
+        }
+        if let Some(secs) = patch.proactive_min_interval_secs {
+            e.proactive_min_interval_secs = secs;
+        }
+        if let Some(max) = patch.proactive_max_per_hour {
+            e.proactive_max_per_hour = max;
+        }
+        if let Some(hours) = patch.quiet_hours {
+            let trimmed = hours.trim();
+            e.quiet_hours = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        if let Some(keywords) = patch.wake_keywords {
+            e.wake_keywords = keywords
+                .into_iter()
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .collect();
+        }
+        if let Some(aliases) = patch.wake_aliases {
+            e.wake_aliases = aliases
+                .into_iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+        }
+        if let Some(allow) = patch.allow_at_all {
+            e.allow_at_all = allow;
+        }
+        if let Some(probability) = patch.wake_sample_probability {
+            e.wake_sample_probability = probability;
+        }
+        if let Some(provider) = patch.wake_classifier_provider {
+            let trimmed = provider.trim();
+            e.wake_classifier_provider = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        if let Some(model) = patch.wake_classifier_model {
+            let trimmed = model.trim();
+            e.wake_classifier_model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        if let Some(secs) = patch.patrol_interval_secs {
+            e.patrol_interval_secs = secs;
+        }
+        let view = e.clone();
+        self.persist_locked(&entries)?;
+        Ok(Some(view))
     }
 
     /// Revoke group authorization (removes from both pending and approved).
@@ -1665,5 +1964,164 @@ mod group_store_tests {
                 .approved
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn group_settings_roundtrip_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = GroupStore::load(tmp.path());
+        store
+            .approve_group("c1", "qq", "G1", None, None, 1000)
+            .unwrap();
+        let default = store.get("c1", "G1").unwrap();
+        assert_eq!(default.group_mode, GROUP_MODE_MENTION);
+        assert_eq!(default.proactive_min_interval_secs, 60);
+        assert_eq!(default.proactive_max_per_hour, 3);
+        assert!(!default.allow_at_all);
+        assert!(!default.records_timeline());
+        assert!(!default.proactive_enabled());
+
+        let updated = store
+            .update_group_settings(
+                "c1",
+                "G1",
+                GroupSettingsPatch {
+                    group_mode: Some(GROUP_MODE_PROACTIVE.to_owned()),
+                    proactive_min_interval_secs: Some(30),
+                    proactive_max_per_hour: Some(5),
+                    quiet_hours: Some("23:00-08:00".to_owned()),
+                    wake_keywords: Some(vec![
+                        " 帮我 ".to_owned(),
+                        "".to_owned(),
+                        "总结".to_owned(),
+                    ]),
+                    wake_aliases: Some(vec!["小布".to_owned()]),
+                    allow_at_all: Some(true),
+                    wake_sample_probability: Some(0.25),
+                    wake_classifier_provider: Some(" openai ".to_owned()),
+                    wake_classifier_model: Some(" gpt-4o-mini ".to_owned()),
+                    patrol_interval_secs: Some(120),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.group_mode, GROUP_MODE_PROACTIVE);
+        assert!(updated.proactive_enabled());
+        assert!(updated.records_timeline());
+        assert_eq!(updated.proactive_min_interval_secs, 30);
+        assert_eq!(updated.proactive_max_per_hour, 5);
+        assert_eq!(updated.quiet_hours.as_deref(), Some("23:00-08:00"));
+        assert_eq!(updated.wake_keywords, vec!["帮我", "总结"]);
+        assert_eq!(updated.wake_aliases, vec!["小布"]);
+        assert!(updated.allow_at_all);
+        assert_eq!(updated.wake_sample_probability, 0.25);
+        assert_eq!(updated.wake_classifier_provider.as_deref(), Some("openai"));
+        assert_eq!(
+            updated.wake_classifier_model.as_deref(),
+            Some("gpt-4o-mini")
+        );
+        assert_eq!(updated.patrol_interval_secs, 120);
+
+        // Reload from disk preserves the new fields (serde defaults keep old files compatible).
+        let reloaded = GroupStore::load(tmp.path()).get("c1", "G1").unwrap();
+        assert_eq!(reloaded, updated);
+
+        // Empty strings clear optional values.
+        let cleared = store
+            .update_group_settings(
+                "c1",
+                "G1",
+                GroupSettingsPatch {
+                    quiet_hours: Some(String::new()),
+                    wake_classifier_provider: Some(String::new()),
+                    wake_classifier_model: Some(String::new()),
+                    ..GroupSettingsPatch::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(cleared.quiet_hours.is_none());
+        assert!(cleared.wake_classifier_provider.is_none());
+        assert!(cleared.wake_classifier_model.is_none());
+
+        // Invalid values are rejected.
+        assert!(
+            store
+                .update_group_settings(
+                    "c1",
+                    "G1",
+                    GroupSettingsPatch {
+                        group_mode: Some("invalid".to_owned()),
+                        ..GroupSettingsPatch::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update_group_settings(
+                    "c1",
+                    "G1",
+                    GroupSettingsPatch {
+                        proactive_min_interval_secs: Some(1),
+                        ..GroupSettingsPatch::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update_group_settings(
+                    "c1",
+                    "G1",
+                    GroupSettingsPatch {
+                        quiet_hours: Some("25:00-08:00".to_owned()),
+                        ..GroupSettingsPatch::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update_group_settings(
+                    "c1",
+                    "missing",
+                    GroupSettingsPatch {
+                        group_mode: Some(GROUP_MODE_OBSERVE.to_owned()),
+                        ..GroupSettingsPatch::default()
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Quiet-hours parsing and cross-midnight windows.
+        assert_eq!(parse_quiet_hours("23:00-08:00"), Some((1380, 480)));
+        assert!(quiet_hours_active("23:00-08:00", 23 * 60 + 30));
+        assert!(quiet_hours_active("23:00-08:00", 7 * 60 + 59));
+        assert!(!quiet_hours_active("23:00-08:00", 8 * 60));
+        assert!(quiet_hours_active("09:00-17:00", 12 * 60));
+        assert!(!quiet_hours_active("09:00-17:00", 18 * 60));
+        assert!(!quiet_hours_active("bad", 0));
+    }
+
+    #[test]
+    fn legacy_group_json_defaults_new_fields() {
+        let parsed: GroupAuthView = serde_json::from_str(
+            r#"{"channelId":"c1","platform":"qq","groupId":"G1","status":"approved","memberScope":"authorized","requesterId":"u1","createdAtMs":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.group_mode, GROUP_MODE_MENTION);
+        assert_eq!(parsed.proactive_min_interval_secs, 60);
+        assert_eq!(parsed.proactive_max_per_hour, 3);
+        assert!(parsed.quiet_hours.is_none());
+        assert!(parsed.wake_keywords.is_empty());
+        assert!(!parsed.allow_at_all);
+        assert_eq!(parsed.patrol_interval_secs, 0);
+
+        let cfg = ChannelConfig::default();
+        assert_eq!(cfg.timeline_retention_days, 7);
+        assert_eq!(cfg.timeline_max_messages_per_group, 2000);
+        assert!(cfg.ark_template_id.is_none());
     }
 }

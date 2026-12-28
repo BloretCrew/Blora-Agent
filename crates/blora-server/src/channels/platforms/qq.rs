@@ -15,12 +15,15 @@
 
 use super::super::adapter::{
     AdapterError, AdapterRunContext, BoxFuture, ChannelAdapter, ChannelEvent, ChannelState,
-    ChatTarget, ChatType, InboundMessage, SendReceipt, truncate,
+    ChatTarget, ChatType, InboundMessage, SendOptions, SendReceipt, chunk_text, truncate,
 };
 use super::super::ws_util::{connect_ws, http_agent, send_text, set_read_timeout};
+use base64::Engine;
 use blora_types::channels::ChannelConfig;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::Message;
@@ -345,10 +348,19 @@ fn extract_mention_targets(text: &str) -> Vec<String> {
 }
 
 /// Rewrite mention tags into QQ's official markdown `<qqbot-at-user>` tags.
+#[cfg(test)]
 fn mentions_to_markdown(text: &str) -> String {
+    mentions_to_markdown_with(text, true)
+}
+
+fn mentions_to_markdown_with(text: &str, allow_at_all: bool) -> String {
     rewrite_mention_tags(text, |id| {
         if id == "all" {
-            "@全体成员".to_owned()
+            if allow_at_all {
+                "<qqbot-at-everyone />".to_owned()
+            } else {
+                String::new()
+            }
         } else {
             format!("<qqbot-at-user id=\"{id}\" />")
         }
@@ -356,10 +368,19 @@ fn mentions_to_markdown(text: &str) -> String {
 }
 
 /// Rewrite mention tags into legacy `<@id>` text protocol.
+#[cfg(test)]
 fn mentions_to_legacy_text(text: &str) -> String {
+    mentions_to_legacy_text_with(text, true)
+}
+
+fn mentions_to_legacy_text_with(text: &str, allow_at_all: bool) -> String {
     rewrite_mention_tags(text, |id| {
         if id == "all" {
-            "@全体成员".to_owned()
+            if allow_at_all {
+                "@全体成员".to_owned()
+            } else {
+                String::new()
+            }
         } else {
             format!("<@{id}>")
         }
@@ -367,10 +388,23 @@ fn mentions_to_legacy_text(text: &str) -> String {
 }
 
 /// Rewrite mention tags into plain readable `@昵称` labels (guaranteed deliverable).
+#[cfg(test)]
 fn mentions_to_plain_labels(text: &str, names: &HashMap<String, String>) -> String {
+    mentions_to_plain_labels_with(text, names, true)
+}
+
+fn mentions_to_plain_labels_with(
+    text: &str,
+    names: &HashMap<String, String>,
+    allow_at_all: bool,
+) -> String {
     rewrite_mention_tags(text, |id| {
         if id == "all" {
-            return "@全体成员".to_owned();
+            return if allow_at_all {
+                "@全体成员".to_owned()
+            } else {
+                String::new()
+            };
         }
         match names
             .get(id)
@@ -435,7 +469,8 @@ fn rewrite_mention_tags(text: &str, render: impl Fn(&str) -> String) -> String {
 }
 
 /// Parse an official QQ gateway dispatch event into a unified inbound message.
-/// `GROUP_MESSAGE_CREATE`（全量群消息）有意不处理，避免未开启全量权限时误收群聊所有消息。
+/// Supports `GROUP_MESSAGE_CREATE` (full group messages) in addition to the @-triggered
+/// events; `mentioned_bot` distinguishes whether the bot was mentioned.
 pub(crate) fn parse_qq_message_event(
     channel_id: &str,
     event_type: &str,
@@ -451,7 +486,7 @@ pub(crate) fn parse_qq_message_event(
     }
 
     let (chat_id, chat_type, user_id, kind) = match event_type {
-        "GROUP_AT_MESSAGE_CREATE" => {
+        "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE" => {
             let gid = nonempty_str(d, "group_openid")?;
             let uid =
                 nonempty_str(&author, "member_openid").or_else(|| nonempty_str(&author, "id"))?;
@@ -567,10 +602,24 @@ pub(crate) fn parse_qq_message_event(
         }
     }
 
+    let mentioned_bot = if event_type == "GROUP_AT_MESSAGE_CREATE" {
+        true
+    } else if event_type == "GROUP_MESSAGE_CREATE" {
+        d.get("mentions")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("is_you").and_then(Value::as_bool) == Some(true))
+            })
+    } else {
+        true
+    };
+
     let mut text = text.trim().to_owned();
     if text.is_empty() {
-        // 只 @ 了机器人没带正文时，返回本群状态/申请指引而不是静默丢弃，避免“@了没反应”。
-        if chat_type == ChatType::Group {
+        if chat_type == ChatType::Group && mentioned_bot {
+            // 只 @ 了机器人没带正文时，返回本群状态/申请指引而不是静默丢弃，避免“@了没反应”。
             text = "/group".to_owned();
         } else {
             return None;
@@ -582,6 +631,11 @@ pub(crate) fn parse_qq_message_event(
         .unwrap_or_else(|| format!("qq-{}", uuid::Uuid::new_v4().simple()));
     let msg_idx = extract_msg_idx(d);
     let dedup_key = format!("{message_id}:{msg_idx}");
+    let reply_to_message_id = if chat_type == ChatType::Group && !mentioned_bot {
+        None
+    } else {
+        Some(message_id.clone())
+    };
 
     Some(ParsedQqMessage {
         message: InboundMessage {
@@ -594,8 +648,8 @@ pub(crate) fn parse_qq_message_event(
             user_name,
             message_id: message_id.clone(),
             text,
-            reply_to_message_id: Some(message_id),
-            mentioned_bot: true,
+            reply_to_message_id,
+            mentioned_bot,
             sender_role,
             chat_name: None,
             chat_member_count: None,
@@ -1034,18 +1088,12 @@ fn parse_group_info(v: &Value) -> Option<QqGroupInfo> {
         .get("group_member_num")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
-    (name.is_some() || member_count.is_some()).then_some(QqGroupInfo {
-        name,
-        member_count,
-    })
+    (name.is_some() || member_count.is_some()).then_some(QqGroupInfo { name, member_count })
 }
 
 fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Option<QqGroupInfo> {
     {
-        let cache = shared
-            .group_info
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cache = shared.group_info.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((info, at)) = cache.get(group_openid) {
             let ttl = if info.is_some() {
                 Duration::from_secs(10 * 60)
@@ -1075,10 +1123,7 @@ fn fetch_group_info(api: &QqApi, shared: &QqShared, group_openid: &str) -> Optio
             None
         }
     };
-    let mut cache = shared
-        .group_info
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = shared.group_info.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() > 2048 {
         cache.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(10 * 60));
     }
@@ -1312,6 +1357,46 @@ impl QqAdapter {
         };
         (kind, path)
     }
+
+    fn send_text_inner<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        text: &'a str,
+        reply_to: Option<&'a str>,
+        options: SendOptions,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        let (kind, path) = self.chat_kind_and_url(target);
+        let anchor = reply_to
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                target
+                    .reply_anchor_message_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
+        let text = text.to_owned();
+        let shared = Arc::clone(&self.shared);
+        let api = self.api.clone();
+        let ark = self.cfg.ark_template_id.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                post_message_rich(
+                    &api,
+                    &shared,
+                    kind,
+                    &path,
+                    &text,
+                    anchor.as_deref(),
+                    &options,
+                    ark.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| AdapterError::retryable(format!("QQ 发送任务异常: {e}")))?
+        })
+    }
 }
 
 fn url_segment(value: &str) -> String {
@@ -1370,12 +1455,7 @@ fn classify_ws_close(
     }
 }
 
-fn handle_interaction_event(
-    api: &QqApi,
-    shared: &QqShared,
-    ctx: &AdapterRunContext,
-    d: &Value,
-) {
+fn handle_interaction_event(api: &QqApi, shared: &QqShared, ctx: &AdapterRunContext, d: &Value) {
     let Some(parsed) = parse_qq_interaction_event(&ctx.channel_id, d) else {
         tracing::warn!(
             channel_id = %ctx.channel_id,
@@ -1548,10 +1628,8 @@ fn run_ws_session_blocking(
                             }
                             None => {
                                 let (intents, extra) = {
-                                    let neg = shared
-                                        .intents
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let neg =
+                                        shared.intents.lock().unwrap_or_else(|e| e.into_inner());
                                     (neg.request_intents(), neg.active)
                                 };
                                 (
@@ -1598,10 +1676,8 @@ fn run_ws_session_blocking(
                                         Some((sid.to_owned(), seq));
                                 }
                                 let warning = {
-                                    let mut neg = shared
-                                        .intents
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut neg =
+                                        shared.intents.lock().unwrap_or_else(|e| e.into_inner());
                                     neg.on_ready();
                                     neg.warning()
                                 };
@@ -1635,6 +1711,7 @@ fn run_ws_session_blocking(
                                 ctx.set_status(ChannelState::Online, warning);
                             }
                             "GROUP_AT_MESSAGE_CREATE"
+                            | "GROUP_MESSAGE_CREATE"
                             | "C2C_MESSAGE_CREATE"
                             | "AT_MESSAGE_CREATE"
                             | "DIRECT_MESSAGE_CREATE" => {
@@ -1658,6 +1735,7 @@ fn run_ws_session_blocking(
                                         chat_member_count = parsed.message.chat_member_count,
                                         user_id = %parsed.message.user_id,
                                         sender_role = parsed.message.sender_role.as_deref().unwrap_or(""),
+                                        mentioned_bot = parsed.message.mentioned_bot,
                                         author_id = %d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or(""),
                                         user_openid = %d.pointer("/author/user_openid").and_then(|v| v.as_str()).unwrap_or(""),
                                         union_openid = %d.pointer("/author/union_openid").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1665,9 +1743,14 @@ fn run_ws_session_blocking(
                                         "QQ 收到入站消息事件"
                                     );
                                     shared.record_target(&parsed.message.chat_id, parsed.kind);
-                                    let _ = ctx
-                                        .inbound
-                                        .blocking_send(ChannelEvent::Message(parsed.message));
+                                    let event = if parsed.message.chat_type == ChatType::Group
+                                        && !parsed.message.mentioned_bot
+                                    {
+                                        ChannelEvent::GroupObserved(parsed.message)
+                                    } else {
+                                        ChannelEvent::Message(parsed.message)
+                                    };
+                                    let _ = ctx.inbound.blocking_send(event);
                                 } else {
                                     tracing::info!(
                                         channel_id = %ctx.channel_id,
@@ -1870,10 +1953,7 @@ fn run_ws_session_blocking(
                 let _ = ws.close(None);
                 if code == 4014 && requested_extra != 0 {
                     let (downgraded, next_intents, warning) = {
-                        let mut neg = shared
-                            .intents
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut neg = shared.intents.lock().unwrap_or_else(|e| e.into_inner());
                         let changed = neg.on_rejected(requested_extra);
                         (changed, neg.request_intents(), neg.warning())
                     };
@@ -1986,28 +2066,17 @@ impl ChannelAdapter for QqAdapter {
         text: &'a str,
         reply_to: Option<&'a str>,
     ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
-        let (kind, path) = self.chat_kind_and_url(target);
-        let anchor = reply_to
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                target
-                    .reply_anchor_message_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            });
-        let text = text.to_owned();
-        let shared = Arc::clone(&self.shared);
-        // Reserve target kind in shared map is already done; spawn_blocking needs owned QqApi too.
-        let api = self.api.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                post_message_owned(&api, &shared, kind, &path, &text, anchor.as_deref())
-            })
-            .await
-            .map_err(|e| AdapterError::retryable(format!("QQ 发送任务异常: {e}")))?
-        })
+        self.send_text_inner(target, text, reply_to, SendOptions::default())
+    }
+
+    fn send_text_with_options<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        text: &'a str,
+        reply_to: Option<&'a str>,
+        options: &'a SendOptions,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        self.send_text_inner(target, text, reply_to, options.clone())
     }
 
     fn send_group_notice<'a>(
@@ -2021,10 +2090,20 @@ impl ChannelAdapter for QqAdapter {
         let text = text.to_owned();
         let shared = Arc::clone(&self.shared);
         let api = self.api.clone();
+        let ark = self.cfg.ark_template_id.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let path = format!("/v2/groups/{}/messages", url_segment(&group_id));
-                post_message_owned(&api, &shared, QqChatKind::Group, &path, &text, None)
+                post_message_rich(
+                    &api,
+                    &shared,
+                    QqChatKind::Group,
+                    &path,
+                    &text,
+                    None,
+                    &SendOptions::default(),
+                    ark.as_deref(),
+                )
             })
             .await
             .map_err(|e| AdapterError::retryable(format!("QQ 群通知任务异常: {e}")))?
@@ -2113,13 +2192,273 @@ impl ChannelAdapter for QqAdapter {
     }
 }
 
-fn post_message_owned(
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+enum RichSegment {
+    Text(String),
+    Image { alt: String, src: String },
+    File { name: String, src: String },
+}
+
+fn parse_md_link(input: &str) -> Option<(String, String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let close_bracket = input[1..].find(']')? + 1;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let after = &input[close_bracket + 2..];
+    let close_paren = after.find(')')?;
+    let target = after[..close_paren].trim();
+    if target.is_empty() || target.contains('\n') {
+        return None;
+    }
+    let label = input[1..close_bracket].trim().to_owned();
+    let consumed = close_bracket + 2 + close_paren + 1;
+    Some((label, target.to_owned(), consumed))
+}
+
+fn parse_rich_segments(text: &str) -> Vec<RichSegment> {
+    let mut segments = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("![")
+            && let Some((alt, src, consumed)) = parse_md_link(&rest[1..])
+        {
+            if !buf.is_empty() {
+                segments.push(RichSegment::Text(std::mem::take(&mut buf)));
+            }
+            segments.push(RichSegment::Image { alt, src });
+            i += 1 + consumed;
+            continue;
+        }
+        if rest.starts_with('[')
+            && let Some((label, target, consumed)) = parse_md_link(rest)
+        {
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+            {
+                buf.push_str(&rest[..consumed]);
+            } else {
+                if !buf.is_empty() {
+                    segments.push(RichSegment::Text(std::mem::take(&mut buf)));
+                }
+                segments.push(RichSegment::File {
+                    name: label,
+                    src: target,
+                });
+            }
+            i += consumed;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    if !buf.is_empty() {
+        segments.push(RichSegment::Text(buf));
+    }
+    segments
+}
+
+fn looks_markdown(text: &str) -> bool {
+    text.contains("**")
+        || text.contains("__")
+        || text.contains("```")
+        || text.contains('`')
+        || text.contains("](")
+        || text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('#')
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("> ")
+                || trimmed.starts_with("1. ")
+        })
+}
+
+fn merge_receipt(target: &mut SendReceipt, source: SendReceipt) {
+    if source.message_id.is_some() {
+        target.message_id = source.message_id;
+    }
+    target.degraded.extend(source.degraded);
+    target.failures.extend(source.failures);
+}
+
+fn files_path_for(message_path: &str) -> String {
+    message_path
+        .strip_suffix("/messages")
+        .map(|prefix| format!("{prefix}/files"))
+        .unwrap_or_else(|| message_path.to_owned())
+}
+
+fn resolve_local_media(
+    workspace: Option<&Path>,
+    src: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), String> {
+    let workspace = workspace.ok_or_else(|| "当前会话未配置工作区，无法读取本地文件".to_owned())?;
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("工作区不可用: {e}"))?;
+    let raw = Path::new(src.trim());
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        ws.join(raw)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|e| format!("文件不存在或无法读取: {e}"))?;
+    if !canonical.starts_with(&ws) {
+        return Err("路径超出当前会话工作区范围".to_owned());
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("无法读取文件信息: {e}"))?;
+    if !meta.is_file() {
+        return Err("目标不是普通文件".to_owned());
+    }
+    if meta.len() as usize > max_bytes {
+        return Err(format!("文件过大（上限 {} MB）", max_bytes / 1024 / 1024));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("读取文件失败: {e}"))?;
+    let name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("file")
+        .to_owned();
+    Ok((bytes, name))
+}
+
+fn download_media(url: &str, max_bytes: usize) -> Result<(Vec<u8>, String), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持 http/https 远程 URL".to_owned());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirects(2)
+        .build();
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("下载失败: {e}"))?;
+    let name = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.path_segments().and_then(|s| s.last().map(str::to_owned)))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "download".to_owned());
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取远程内容失败: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "远程文件过大（上限 {} MB）",
+            max_bytes / 1024 / 1024
+        ));
+    }
+    Ok((bytes, name))
+}
+
+fn resolve_media(
+    workspace: Option<&Path>,
+    src: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), String> {
+    if src.starts_with("http://") || src.starts_with("https://") {
+        download_media(src, max_bytes)
+    } else {
+        resolve_local_media(workspace, src, max_bytes)
+    }
+}
+
+fn upload_qq_media(
+    api: &QqApi,
+    kind: QqChatKind,
+    message_path: &str,
+    file_type: u8,
+    bytes: &[u8],
+    file_name: &str,
+) -> Result<String, AdapterError> {
+    if kind == QqChatKind::Guild {
+        return Err(AdapterError::fatal("QQ 频道暂不支持富媒体上传"));
+    }
+    let files_path = files_path_for(message_path);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let body = json!({
+        "file_type": file_type,
+        "file_data": encoded,
+        "file_name": file_name,
+        "srv_send_msg": false,
+    });
+    let v = api.authorized_call("POST", &files_path, Some(&body))?;
+    nonempty_str(&v, "file_info")
+        .map(str::to_owned)
+        .ok_or_else(|| AdapterError::fatal("QQ 富媒体上传响应缺少 file_info"))
+}
+
+fn send_media_message(
+    api: &QqApi,
+    shared: &QqShared,
+    kind: QqChatKind,
+    path: &str,
+    file_info: &str,
+    anchor: Option<&str>,
+    limit: u32,
+) -> Result<SendReceipt, AdapterError> {
+    let reserved = anchor.and_then(|a| shared.reserve_seq(a, limit));
+    let mut body = json!({ "msg_type": 7, "media": { "file_info": file_info } });
+    if let (Some(a), Some(seq)) = (anchor.filter(|_| reserved.is_some()), reserved) {
+        body["msg_id"] = json!(a);
+        if kind != QqChatKind::Guild {
+            body["msg_seq"] = json!(seq);
+        }
+    }
+    try_send_once(api, path, &body, "")
+}
+
+fn try_send_ark(
+    api: &QqApi,
+    path: &str,
+    template_id: &str,
+    text: &str,
+    base: &Value,
+) -> Result<SendReceipt, AdapterError> {
+    let template_value = match template_id.trim().parse::<i64>() {
+        Ok(n) => json!(n),
+        Err(_) => json!(template_id.trim()),
+    };
+    let mut body = base.clone();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("content");
+    }
+    body["msg_type"] = json!(3);
+    body["ark"] = json!({
+        "template_id": template_value,
+        "kv": [ { "key": "#TEXT#", "value": text } ],
+    });
+    try_send_once(api, path, &body, text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_text_variant(
     api: &QqApi,
     shared: &QqShared,
     kind: QqChatKind,
     path: &str,
     text: &str,
     anchor: Option<&str>,
+    allow_at_all: bool,
+    ark_template_id: Option<&str>,
 ) -> Result<SendReceipt, AdapterError> {
     let limit = kind.passive_seq_limit();
     let reserved = anchor.and_then(|a| shared.reserve_seq(a, limit));
@@ -2134,46 +2473,81 @@ fn post_message_owned(
         }
     }
 
-    // Proactive @ user in QQ group chats: official mention tag <qqbot-at-user> is a
-    // markdown-only capability. Try markdown mention first, then legacy <@id> text,
-    // then plain @昵称 labels so the reply always reaches the group.
+    if kind == QqChatKind::Group
+        && let Some(template_id) = ark_template_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(receipt) = try_send_ark(api, path, template_id, text, &base)
+    {
+        return Ok(receipt);
+    }
+
     if kind == QqChatKind::Group {
         let targets = extract_mention_targets(text);
-        if !targets.is_empty() {
+        let has_mentions = text.contains("<@") || text.contains("<qqbot-at-user");
+        let md_text = mentions_to_markdown_with(text, allow_at_all);
+        let md_needed = !targets.is_empty() || has_mentions || looks_markdown(text);
+        if md_needed {
             let mut md_body = base.clone();
             if let Some(obj) = md_body.as_object_mut() {
                 obj.remove("content");
             }
             md_body["msg_type"] = json!(2);
-            md_body["markdown"] = json!({ "content": mentions_to_markdown(text) });
-            if let Ok(receipt) = try_send_once(api, path, &md_body, text) {
+            md_body["markdown"] = json!({ "content": md_text });
+            if !md_text.trim().is_empty()
+                && let Ok(receipt) = try_send_once(api, path, &md_body, &md_text)
+            {
                 return Ok(receipt);
             }
-
-            let legacy_text = mentions_to_legacy_text(text);
-            let mut legacy_body = base.clone();
-            legacy_body["msg_type"] = json!(0);
-            legacy_body["content"] = json!(legacy_text);
-            if legacy_text.trim() != text.trim() {
-                if let Ok(receipt) = try_send_once(api, path, &legacy_body, &legacy_text) {
-                    return Ok(receipt);
+            if !targets.is_empty() || has_mentions {
+                let legacy_text = mentions_to_legacy_text_with(text, allow_at_all);
+                if legacy_text.trim() != text.trim() {
+                    let mut legacy_body = base.clone();
+                    legacy_body["msg_type"] = json!(0);
+                    legacy_body["content"] = json!(legacy_text);
+                    if let Ok(mut receipt) = try_send_once(api, path, &legacy_body, &legacy_text) {
+                        receipt.degraded.push(
+                            "markdown mention send failed; used legacy mention text".to_owned(),
+                        );
+                        return Ok(receipt);
+                    }
                 }
+                let cached_names: HashMap<String, String> = {
+                    let cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
+                    cache
+                        .iter()
+                        .filter_map(|(id, (name, _))| {
+                            name.as_ref().map(|n| (id.clone(), n.clone()))
+                        })
+                        .collect()
+                };
+                let label_text = mentions_to_plain_labels_with(text, &cached_names, allow_at_all);
+                let mut label_body = base.clone();
+                label_body["msg_type"] = json!(0);
+                label_body["content"] = json!(label_text);
+                let mut receipt = send_plain_body(
+                    api, shared, path, label_body, label_text, anchor, limit, reserved,
+                )?;
+                receipt
+                    .degraded
+                    .push("markdown mention send failed; used plain @labels".to_owned());
+                return Ok(receipt);
             }
-
-            let cached_names: HashMap<String, String> = {
-                let cache = shared.names.lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .iter()
-                    .filter_map(|(id, (name, _))| name.as_ref().map(|n| (id.clone(), n.clone())))
-                    .collect()
-            };
-            let label_text = mentions_to_plain_labels(text, &cached_names);
-            let mut label_body = base.clone();
-            label_body["msg_type"] = json!(0);
-            label_body["content"] = json!(label_text);
-            return send_plain_body(
-                api, shared, path, label_body, label_text, anchor, limit, reserved,
-            );
+            let mut plain_body = base.clone();
+            plain_body["msg_type"] = json!(0);
+            plain_body["content"] = json!(text);
+            let mut receipt = send_plain_body(
+                api,
+                shared,
+                path,
+                plain_body,
+                text.to_owned(),
+                anchor,
+                limit,
+                reserved,
+            )?;
+            receipt
+                .degraded
+                .push("markdown send failed; fell back to plain text".to_owned());
+            return Ok(receipt);
         }
     }
 
@@ -2187,6 +2561,257 @@ fn post_message_owned(
         limit,
         reserved,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_rich_text_chunks(
+    api: &QqApi,
+    shared: &QqShared,
+    kind: QqChatKind,
+    path: &str,
+    text: &str,
+    anchor: Option<&str>,
+    allow_at_all: bool,
+    ark_template_id: Option<&str>,
+    receipt: &mut SendReceipt,
+    first_sent: &mut bool,
+    last_error: &mut Option<AdapterError>,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    for chunk in chunk_text(trimmed, 1600) {
+        let chunk_anchor = if *first_sent { None } else { anchor };
+        match send_text_variant(
+            api,
+            shared,
+            kind,
+            path,
+            &chunk,
+            chunk_anchor,
+            allow_at_all,
+            ark_template_id,
+        ) {
+            Ok(source) => {
+                merge_receipt(receipt, source);
+                *first_sent = true;
+            }
+            Err(err) => *last_error = Some(err),
+        }
+    }
+}
+
+fn post_message_rich(
+    api: &QqApi,
+    shared: &QqShared,
+    kind: QqChatKind,
+    path: &str,
+    text: &str,
+    anchor: Option<&str>,
+    options: &SendOptions,
+    ark_template_id: Option<&str>,
+) -> Result<SendReceipt, AdapterError> {
+    let limit = kind.passive_seq_limit();
+    let segments = parse_rich_segments(text);
+    let mut receipt = SendReceipt::default();
+    let mut first_sent = false;
+    let mut last_error: Option<AdapterError> = None;
+
+    for segment in segments {
+        match segment {
+            RichSegment::Text(chunk) => {
+                send_rich_text_chunks(
+                    api,
+                    shared,
+                    kind,
+                    path,
+                    &chunk,
+                    anchor,
+                    options.allow_at_all,
+                    ark_template_id,
+                    &mut receipt,
+                    &mut first_sent,
+                    &mut last_error,
+                );
+            }
+            RichSegment::Image { alt, src } => {
+                match resolve_media(options.workspace.as_deref(), &src, MAX_IMAGE_BYTES) {
+                    Ok((bytes, file_name)) => {
+                        let chunk_anchor = if first_sent { None } else { anchor };
+                        let sent = upload_qq_media(api, kind, path, 1, &bytes, &file_name)
+                            .and_then(|file_info| {
+                                send_media_message(
+                                    api,
+                                    shared,
+                                    kind,
+                                    path,
+                                    &file_info,
+                                    chunk_anchor,
+                                    limit,
+                                )
+                            });
+                        match sent {
+                            Ok(source) => {
+                                merge_receipt(&mut receipt, source);
+                                first_sent = true;
+                            }
+                            Err(err) => {
+                                receipt
+                                    .failures
+                                    .push(format!("图片发送失败，已降级为文本: {}", err.message));
+                                let fallback =
+                                    if src.starts_with("http://") || src.starts_with("https://") {
+                                        if alt.trim().is_empty() {
+                                            src.clone()
+                                        } else {
+                                            format!("[图片: {}] {}", alt, src)
+                                        }
+                                    } else if alt.trim().is_empty() {
+                                        format!("[图片] {src}")
+                                    } else {
+                                        format!("[图片: {alt}] {src}")
+                                    };
+                                send_rich_text_chunks(
+                                    api,
+                                    shared,
+                                    kind,
+                                    path,
+                                    &fallback,
+                                    anchor,
+                                    options.allow_at_all,
+                                    ark_template_id,
+                                    &mut receipt,
+                                    &mut first_sent,
+                                    &mut last_error,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        receipt
+                            .failures
+                            .push(format!("图片无法读取，已保留为文本: {err}"));
+                        let fallback = if alt.trim().is_empty() {
+                            format!("![图片]({src})")
+                        } else {
+                            format!("![{alt}]({src})")
+                        };
+                        send_rich_text_chunks(
+                            api,
+                            shared,
+                            kind,
+                            path,
+                            &fallback,
+                            anchor,
+                            options.allow_at_all,
+                            ark_template_id,
+                            &mut receipt,
+                            &mut first_sent,
+                            &mut last_error,
+                        );
+                    }
+                }
+            }
+            RichSegment::File { name, src } => {
+                if src.starts_with("http://") || src.starts_with("https://") {
+                    let fallback = if name.trim().is_empty() {
+                        src.clone()
+                    } else {
+                        format!("[{name}]({src})")
+                    };
+                    send_rich_text_chunks(
+                        api,
+                        shared,
+                        kind,
+                        path,
+                        &fallback,
+                        anchor,
+                        options.allow_at_all,
+                        ark_template_id,
+                        &mut receipt,
+                        &mut first_sent,
+                        &mut last_error,
+                    );
+                    continue;
+                }
+                match resolve_local_media(options.workspace.as_deref(), &src, MAX_FILE_BYTES) {
+                    Ok((bytes, resolved_name)) => {
+                        let display_name = if name.trim().is_empty() {
+                            resolved_name.clone()
+                        } else {
+                            name.clone()
+                        };
+                        let chunk_anchor = if first_sent { None } else { anchor };
+                        let sent = upload_qq_media(api, kind, path, 4, &bytes, &resolved_name)
+                            .and_then(|file_info| {
+                                send_media_message(
+                                    api,
+                                    shared,
+                                    kind,
+                                    path,
+                                    &file_info,
+                                    chunk_anchor,
+                                    limit,
+                                )
+                            });
+                        match sent {
+                            Ok(source) => {
+                                merge_receipt(&mut receipt, source);
+                                first_sent = true;
+                            }
+                            Err(err) => {
+                                receipt
+                                    .failures
+                                    .push(format!("文件发送失败，已降级为文本: {}", err.message));
+                                let fallback = format!("[文件: {display_name}] {src}");
+                                send_rich_text_chunks(
+                                    api,
+                                    shared,
+                                    kind,
+                                    path,
+                                    &fallback,
+                                    anchor,
+                                    options.allow_at_all,
+                                    ark_template_id,
+                                    &mut receipt,
+                                    &mut first_sent,
+                                    &mut last_error,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        receipt
+                            .failures
+                            .push(format!("文件无法读取，已保留为文本: {err}"));
+                        let fallback = format!("[{name}]({src})");
+                        send_rich_text_chunks(
+                            api,
+                            shared,
+                            kind,
+                            path,
+                            &fallback,
+                            anchor,
+                            options.allow_at_all,
+                            ark_template_id,
+                            &mut receipt,
+                            &mut first_sent,
+                            &mut last_error,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if first_sent || receipt.message_id.is_some() {
+        Ok(receipt)
+    } else if let Some(err) = last_error {
+        Err(err)
+    } else {
+        Ok(receipt)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2216,6 +2841,8 @@ fn send_plain_body(
                     let v = api.authorized_call("POST", path, Some(&b2))?;
                     return Ok(SendReceipt {
                         message_id: nonempty_str(&v, "id").map(str::to_owned),
+                        degraded: vec!["URL stripped after 40054010".to_owned()],
+                        ..SendReceipt::default()
                     });
                 }
             }
@@ -2233,6 +2860,7 @@ fn try_send_once(
     match api.authorized_call("POST", path, Some(body)) {
         Ok(v) => Ok(SendReceipt {
             message_id: nonempty_str(&v, "id").map(str::to_owned),
+            ..SendReceipt::default()
         }),
         Err(err) => {
             let passive_expired = ["40034005", "304103", "40034128", "40034024", "40034027"]
@@ -2247,6 +2875,10 @@ fn try_send_once(
                 let v = api.authorized_call("POST", path, Some(&b))?;
                 return Ok(SendReceipt {
                     message_id: nonempty_str(&v, "id").map(str::to_owned),
+                    degraded: vec![
+                        "passive anchor expired; resent as proactive message".to_owned(),
+                    ],
+                    ..SendReceipt::default()
                 });
             }
             Err(err)
@@ -2257,6 +2889,68 @@ fn try_send_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_segments_parse_mentions_media_and_fallbacks() {
+        let segments = parse_rich_segments(
+            "看 ![图](img.png) 和 [报告](docs/a.pdf) 以及 [链接](https://example.com) <@U1> <@all>",
+        );
+        assert_eq!(
+            segments,
+            vec![
+                RichSegment::Text("看 ".to_owned()),
+                RichSegment::Image {
+                    alt: "图".to_owned(),
+                    src: "img.png".to_owned()
+                },
+                RichSegment::Text(" 和 ".to_owned()),
+                RichSegment::File {
+                    name: "报告".to_owned(),
+                    src: "docs/a.pdf".to_owned()
+                },
+                RichSegment::Text(" 以及 [链接](https://example.com) <@U1> <@all>".to_owned()),
+            ]
+        );
+        assert_eq!(
+            mentions_to_markdown_with("hi <@U1> <@all>", true),
+            "hi <qqbot-at-user id=\"U1\" /> <qqbot-at-everyone />"
+        );
+        assert_eq!(
+            mentions_to_markdown_with("hi <@U1> <@all>", false),
+            "hi <qqbot-at-user id=\"U1\" /> "
+        );
+        let names = HashMap::from([("U1".to_owned(), "小明".to_owned())]);
+        assert_eq!(
+            mentions_to_plain_labels_with("<@U1> <@all>", &names, false),
+            "@小明 "
+        );
+        assert_eq!(
+            files_path_for("/v2/groups/G1/messages"),
+            "/v2/groups/G1/files"
+        );
+        assert!(looks_markdown("# 标题"));
+        assert!(looks_markdown("**加粗**"));
+        assert!(!looks_markdown("普通文本"));
+    }
+
+    #[test]
+    fn local_media_resolution_enforces_workspace_and_size_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), b"hello").unwrap();
+        let (bytes, name) = resolve_local_media(Some(&ws), "a.txt", 1024).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(name, "a.txt");
+
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let err = resolve_local_media(Some(&ws), "../secret.txt", 1024).unwrap_err();
+        assert!(err.contains("超出"), "{err}");
+        let err = resolve_local_media(Some(&ws), "a.txt", 2).unwrap_err();
+        assert!(err.contains("过大"), "{err}");
+        assert!(resolve_local_media(None, "a.txt", 1024).is_err());
+    }
 
     #[test]
     fn expands_mentions_to_names_and_builds_outbound_mention_variants() {
@@ -2434,14 +3128,37 @@ mod tests {
         assert_eq!(cp.message.user_id, "USER_OPENID_1");
         assert_eq!(cp.message.text, "私聊你好");
 
-        // bot 自身消息、戳一戳、全量群消息事件都不处理
+        // bot 自身消息、戳一戳不处理；全量群消息按 @ 与否区分触发
         let mut bot = c.clone();
         bot["author"]["bot"] = json!(true);
         assert!(parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &bot).is_none());
         let mut nudge = c.clone();
         nudge["message_type"] = json!(104);
         assert!(parse_qq_message_event("qq-main", "C2C_MESSAGE_CREATE", &nudge).is_none());
-        assert!(parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &g).is_none());
+        let observed = parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &g).unwrap();
+        assert_eq!(observed.kind, QqChatKind::Group);
+        assert_eq!(observed.message.chat_id, "GROUP_OPENID_1");
+        assert!(!observed.message.mentioned_bot);
+        assert!(observed.message.reply_to_message_id.is_none());
+        assert!(observed.message.text.contains("看看这张风景照"));
+
+        let mut mentioned = g.clone();
+        mentioned["mentions"] = json!([{ "id": "BOT", "is_you": true }]);
+        let mentioned =
+            parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &mentioned).unwrap();
+        assert!(mentioned.message.mentioned_bot);
+        assert_eq!(
+            mentioned.message.reply_to_message_id.as_deref(),
+            Some("MSG_G1")
+        );
+
+        let mut empty_observed = g.clone();
+        empty_observed["content"] = json!("");
+        empty_observed["attachments"] = json!([]);
+        assert!(
+            parse_qq_message_event("qq-main", "GROUP_MESSAGE_CREATE", &empty_observed).is_none()
+        );
+
         assert!(parse_qq_message_event("qq-main", "GROUP_AT_MESSAGE_CREATE", &json!({})).is_none());
 
         // 只 @ 机器人、没有正文的群消息不再丢弃，返回群状态查询
@@ -2551,16 +3268,13 @@ mod tests {
             parse_extra_intents_spec(Some("group_member, interaction")),
             DEFAULT_EXTRA_INTENTS
         );
-        assert_eq!(
-            parse_extra_intents_spec(Some("24")),
-            INTENT_GROUP_MEMBER
-        );
-        assert_eq!(
-            parse_extra_intents_spec(Some("26")),
-            INTENT_INTERACTION
-        );
+        assert_eq!(parse_extra_intents_spec(Some("24")), INTENT_GROUP_MEMBER);
+        assert_eq!(parse_extra_intents_spec(Some("26")), INTENT_INTERACTION);
         // 未知配置项回退默认；与合法项混用时只保留合法项
-        assert_eq!(parse_extra_intents_spec(Some("bogus")), DEFAULT_EXTRA_INTENTS);
+        assert_eq!(
+            parse_extra_intents_spec(Some("bogus")),
+            DEFAULT_EXTRA_INTENTS
+        );
         assert_eq!(
             parse_extra_intents_spec(Some("bogus,interaction")),
             INTENT_INTERACTION

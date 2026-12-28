@@ -7,6 +7,8 @@ pub(crate) mod adapter;
 pub(crate) mod api;
 pub(crate) mod authz;
 pub(crate) mod dispatcher;
+pub(crate) mod group_bridge;
+pub(crate) mod im_send;
 pub(crate) mod login;
 pub(crate) mod manager;
 pub(crate) mod platforms;
@@ -14,9 +16,9 @@ pub(crate) mod ws_util;
 
 pub(crate) use manager::ChannelManager;
 
+use axum::Router;
 use axum::extract::{DefaultBodyLimit, Extension, Path};
 use axum::routing::{get, post};
-use axum::Router;
 use std::sync::Arc;
 
 use crate::AppState;

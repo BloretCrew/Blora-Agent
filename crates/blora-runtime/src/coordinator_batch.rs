@@ -63,7 +63,7 @@ impl Runtime {
             });
         let parallel_delegates = child_batch && calls.iter().all(|call| call.name == "delegate");
         let parallel_subagents = child_batch
-            && mode == Mode::Agent
+            && (mode == Mode::Agent || mode == Mode::Group)
             && calls.iter().all(|call| {
                 call.name == "subagent"
                     && parse_tool_arguments(&call.arguments)

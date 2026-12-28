@@ -5,9 +5,10 @@
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::view::{Hit, SettingsDialog};
+use blora_storage::{GroupMessageRecord, GroupWakeLogRecord};
 use blora_types::channels::{
-    ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, GroupSnapshot, PairingSnapshot,
-    QrLoginStartResponse, QrLoginStatusResponse,
+    ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, GroupAuthView, GroupSettingsPatch,
+    GroupSnapshot, PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qrcode::QrCode;
@@ -44,6 +45,7 @@ pub(crate) enum ChannelsScreen {
     Qr,
     Pairing,
     Groups,
+    Group,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,8 @@ pub(crate) enum ChannelsRow {
         scope: &'static str,
     },
     GroupRevokeBtn(usize),
+    GroupItem(usize),
+    GroupField(usize),
     PairingApproveBtn(usize),
     PairingRevokeBtn(usize),
     /// Clickable quick-action button in the settings quick bar.
@@ -99,6 +103,7 @@ pub(crate) enum ChannelsQuick {
     Add,
     Pairing,
     Groups,
+    Group,
     Refresh,
     Back,
     Save,
@@ -697,6 +702,8 @@ enum JobKey {
     Mutation(u64),
     QrStart(QrKind),
     QrPoll(QrKind, String),
+    Group,
+    GroupMutation(u64),
 }
 
 struct JobResult {
@@ -708,6 +715,14 @@ enum JobOutcome {
     List(Result<Vec<ChannelStatusInfo>, String>),
     Pairing(Result<PairingSnapshot, String>),
     Groups(Result<GroupSnapshot, String>),
+    GroupData {
+        online: bool,
+        groups: GroupSnapshot,
+        timeline: Vec<GroupMessageRecord>,
+        logs: Vec<GroupWakeLogRecord>,
+        selected_key: Option<String>,
+    },
+    GroupUpdated(Result<String, String>),
     Saved {
         result: Result<ChannelStatusInfo, String>,
         is_create: bool,
@@ -738,6 +753,7 @@ struct ChannelsJobs {
     last_groups_refresh: Option<Instant>,
     last_qr_poll: Option<Instant>,
     last_qr_restart: Option<Instant>,
+    last_group_refresh: Option<Instant>,
     next_mutation_seq: u64,
 }
 
@@ -753,6 +769,7 @@ impl ChannelsJobs {
             last_groups_refresh: None,
             last_qr_poll: None,
             last_qr_restart: None,
+            last_group_refresh: None,
             next_mutation_seq: 1,
         }
     }
@@ -867,6 +884,42 @@ fn spawn_groups_refresh(dialog: &mut ChannelsState, client: Option<&DaemonClient
     });
 }
 
+fn spawn_group_refresh(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    let Some(client) = client else { return };
+    let selected = dialog
+        .selected_group()
+        .map(|g| (g.channel_id.clone(), g.group_id.clone()));
+    let selected_key = dialog.selected_group_key();
+    dialog.jobs.last_group_refresh = Some(Instant::now());
+    spawn_job(dialog, client, JobKey::Group, move |client| {
+        let online = client
+            .channels_qq_status()
+            .ok()
+            .and_then(|value| value.get("online").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let groups = client.channels_groups_list(None).unwrap_or_default();
+        let (timeline, logs) = if let Some((channel_id, group_id)) = &selected {
+            (
+                client
+                    .channels_group_timeline(channel_id, group_id, 80, None)
+                    .unwrap_or_default(),
+                client
+                    .channels_group_wake_logs(Some(channel_id), Some(group_id), 60)
+                    .unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        JobOutcome::GroupData {
+            online,
+            groups,
+            timeline,
+            logs,
+            selected_key,
+        }
+    });
+}
+
 fn refresh_both(dialog: &mut ChannelsState, client: Option<&DaemonClient>, show_spinner: bool) {
     spawn_list_refresh(dialog, client, show_spinner);
     spawn_pairing_refresh(dialog, client);
@@ -906,6 +959,14 @@ pub(crate) struct ChannelsState {
     pub pairing: PairingSnapshot,
     pub groups: GroupSnapshot,
     pub groups_cursor: usize,
+    pub group_online: bool,
+    pub group_cursor: usize,
+    pub group_field: usize,
+    pub group_edit: Option<(usize, String)>,
+    pub group_timeline: Vec<GroupMessageRecord>,
+    pub group_logs: Vec<GroupWakeLogRecord>,
+    pub group_selected_key: Option<String>,
+    pub group_pending_hint: bool,
     pub pairing_section: PairingSection,
     pub pairing_cursor: usize,
     pub loading: bool,
@@ -974,6 +1035,14 @@ impl ChannelsState {
                 approved: Vec::new(),
             },
             groups_cursor: 0,
+            group_online: false,
+            group_cursor: 0,
+            group_field: 0,
+            group_edit: None,
+            group_timeline: Vec::new(),
+            group_logs: Vec::new(),
+            group_selected_key: None,
+            group_pending_hint: false,
             pairing: PairingSnapshot {
                 pending: Vec::new(),
                 approved: Vec::new(),
@@ -1127,8 +1196,34 @@ impl ChannelsState {
         self.field_cursor = self
             .field_cursor
             .min(self.form_rows().len().saturating_sub(1));
+        self.group_cursor = self
+            .group_cursor
+            .min(self.groups.approved.len().saturating_sub(1));
+        self.group_field = self.group_field.min(GROUP_FIELD_COUNT.saturating_sub(1));
+    }
+
+    pub(crate) fn qq_online(&self) -> bool {
+        self.items.iter().any(|item| {
+            item.config.platform == PLATFORM_QQ
+                && item.state == "online"
+                && item.connected_at.is_some()
+        })
+    }
+
+    pub(crate) fn selected_group(&self) -> Option<&GroupAuthView> {
+        self.groups.approved.get(
+            self.group_cursor
+                .min(self.groups.approved.len().saturating_sub(1)),
+        )
+    }
+
+    pub(crate) fn selected_group_key(&self) -> Option<String> {
+        self.selected_group()
+            .map(|g| format!("{}::{}", g.channel_id, g.group_id))
     }
 }
+
+pub(crate) const GROUP_FIELD_COUNT: usize = 11;
 
 fn screen_menu_len(dialog: &ChannelsState) -> usize {
     match dialog.screen {
@@ -1140,6 +1235,7 @@ fn screen_menu_len(dialog: &ChannelsState) -> usize {
         ChannelsScreen::Edit => dialog.form_rows().len(),
         ChannelsScreen::Pairing => dialog.active_pairing_len(),
         ChannelsScreen::Groups => dialog.groups.pending.len() + dialog.groups.approved.len(),
+        ChannelsScreen::Group => dialog.groups.approved.len(),
         ChannelsScreen::Qr => 0,
     }
 }
@@ -1154,6 +1250,7 @@ fn screen_cursor_mut(dialog: &mut ChannelsState) -> Option<&mut usize> {
         ChannelsScreen::Edit => Some(&mut dialog.field_cursor),
         ChannelsScreen::Pairing => Some(&mut dialog.pairing_cursor),
         ChannelsScreen::Groups => Some(&mut dialog.groups_cursor),
+        ChannelsScreen::Group => Some(&mut dialog.group_cursor),
         ChannelsScreen::Qr => None,
     }
 }
@@ -1180,6 +1277,7 @@ fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
         ChannelsScreen::Detail
         | ChannelsScreen::Pairing
         | ChannelsScreen::Groups
+        | ChannelsScreen::Group
         | ChannelsScreen::AddPlatform => {
             dialog.screen = ChannelsScreen::List;
             dialog.status.clear();
@@ -1294,6 +1392,44 @@ fn apply_job_result(
                 dialog.groups = snapshot;
                 dialog.clamp_cursors();
             }
+        }
+        JobOutcome::GroupData {
+            online,
+            groups,
+            timeline,
+            logs,
+            selected_key,
+        } => {
+            dialog.group_online = online;
+            dialog.groups = groups;
+            if let Some(key) = selected_key
+                && let Some(idx) = dialog
+                    .groups
+                    .approved
+                    .iter()
+                    .position(|g| format!("{}::{}", g.channel_id, g.group_id) == key)
+            {
+                dialog.group_cursor = idx;
+            }
+            dialog.clamp_cursors();
+            dialog.group_timeline = timeline;
+            dialog.group_logs = logs;
+            dialog.group_pending_hint = !dialog.groups.pending.is_empty();
+        }
+        JobOutcome::GroupUpdated(result) => {
+            dialog.busy = false;
+            match result {
+                Ok(msg) => {
+                    dialog.status = msg.clone();
+                    dialog.error = None;
+                    service.status = Some(msg);
+                }
+                Err(err) => {
+                    dialog.error = Some(err.clone());
+                    dialog.status = err;
+                }
+            }
+            spawn_group_refresh(dialog, client);
         }
         JobOutcome::Saved { result, is_create } => {
             dialog.busy = false;
@@ -1490,6 +1626,7 @@ pub(crate) fn service_channels_state(
     slot: Option<&mut ChannelsState>,
     client: Option<&DaemonClient>,
     active: bool,
+    group_active: bool,
 ) -> ChannelsService {
     let mut service = ChannelsService {
         changed: false,
@@ -1525,6 +1662,16 @@ pub(crate) fn service_channels_state(
     if active && !dialog.initialized {
         init_channels_panel(dialog, Some(client));
         service.changed = true;
+    }
+
+    if group_active || dialog.screen == ChannelsScreen::Group {
+        let due = dialog
+            .jobs
+            .last_group_refresh
+            .is_none_or(|last| last.elapsed() >= LIST_POLL_INTERVAL);
+        if due {
+            spawn_group_refresh(dialog, Some(client));
+        }
     }
 
     match dialog.screen {
@@ -2111,6 +2258,293 @@ fn handle_groups_key(
     ChannelsInputOutcome::Consumed
 }
 
+fn handle_group_key(
+    settings: &mut SettingsDialog,
+    key: KeyEvent,
+    client: Option<&DaemonClient>,
+    status: &mut String,
+) -> ChannelsInputOutcome {
+    let dialog = &mut settings.channels;
+    if let Some((field, mut buffer)) = dialog.group_edit.take() {
+        match key.code {
+            KeyCode::Enter => {
+                commit_group_field_edit(dialog, client, field, buffer);
+            }
+            KeyCode::Esc => {
+                dialog.status = "已取消编辑".to_owned();
+            }
+            KeyCode::Backspace => {
+                buffer.pop();
+                dialog.group_edit = Some((field, buffer));
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                buffer.push(ch);
+                dialog.group_edit = Some((field, buffer));
+            }
+            _ => {
+                dialog.group_edit = Some((field, buffer));
+            }
+        }
+        return ChannelsInputOutcome::Consumed;
+    }
+    match key.code {
+        KeyCode::Up => {
+            dialog.group_field = dialog.group_field.saturating_sub(1);
+        }
+        KeyCode::Down => {
+            dialog.group_field = (dialog.group_field + 1).min(GROUP_FIELD_COUNT - 1);
+        }
+        KeyCode::Left | KeyCode::Right => {
+            let forward = key.code == KeyCode::Right;
+            if dialog.groups.approved.is_empty() {
+                return ChannelsInputOutcome::Consumed;
+            }
+            let max = dialog.groups.approved.len().saturating_sub(1);
+            dialog.group_cursor = if forward {
+                dialog.group_cursor.saturating_add(1).min(max)
+            } else {
+                dialog.group_cursor.saturating_sub(1)
+            };
+            dialog.group_timeline.clear();
+            dialog.group_logs.clear();
+            spawn_group_refresh(dialog, client);
+        }
+        KeyCode::Enter => {
+            let Some(group) = dialog.selected_group().cloned() else {
+                dialog.status = "暂无已批准群聊".to_owned();
+                return ChannelsInputOutcome::Consumed;
+            };
+            match dialog.group_field {
+                0 => {
+                    let next = match group.group_mode.as_str() {
+                        "mention" => "observe",
+                        "observe" => "proactive",
+                        _ => "mention",
+                    };
+                    submit_group_patch(
+                        dialog,
+                        client,
+                        group.channel_id.clone(),
+                        group.group_id.clone(),
+                        GroupSettingsPatch {
+                            group_mode: Some(next.to_owned()),
+                            ..GroupSettingsPatch::default()
+                        },
+                    );
+                }
+                6 => submit_group_patch(
+                    dialog,
+                    client,
+                    group.channel_id.clone(),
+                    group.group_id.clone(),
+                    GroupSettingsPatch {
+                        allow_at_all: Some(!group.allow_at_all),
+                        ..GroupSettingsPatch::default()
+                    },
+                ),
+                field => {
+                    dialog.group_edit = Some((field, group_field_value(&group, field)));
+                    dialog.status = "输入后按 Enter 保存，Esc 取消".to_owned();
+                }
+            }
+        }
+        KeyCode::Char('r') if plain_char(key, 'r') => {
+            dialog.jobs.last_group_refresh = None;
+            spawn_group_refresh(dialog, client);
+            dialog.status = "正在刷新群聊数据…".to_owned();
+        }
+        KeyCode::Char('c') if plain_char(key, 'c') => {
+            if let Some(group) = dialog.selected_group().cloned() {
+                let Some(client) = require_client(dialog, client) else {
+                    return ChannelsInputOutcome::Consumed;
+                };
+                let key = next_group_mutation_key(dialog);
+                let (cid, gid) = (group.channel_id.clone(), group.group_id.clone());
+                dialog.busy = true;
+                dialog.status = format!("正在清空群 {} 时间线…", group.group_id);
+                spawn_job(dialog, &client, key, move |client| {
+                    JobOutcome::GroupUpdated(
+                        client
+                            .channels_group_clear_timeline(&cid, &gid)
+                            .map(|_| format!("已清空群 {gid} 时间线"))
+                            .map_err(|err| error_text(&err)),
+                    )
+                });
+            }
+        }
+        KeyCode::Esc => {
+            if settings.page == crate::settings::GROUP_SETTINGS_PAGE {
+                return ChannelsInputOutcome::PassThrough;
+            }
+            return step_back(dialog);
+        }
+        _ if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            return ChannelsInputOutcome::PassThrough;
+        }
+        _ => {}
+    }
+    status.clone_from(&dialog.status);
+    ChannelsInputOutcome::Consumed
+}
+
+pub(crate) fn group_field_value(group: &GroupAuthView, field: usize) -> String {
+    match field {
+        0 => group.group_mode.clone(),
+        1 => group.proactive_min_interval_secs.to_string(),
+        2 => group.proactive_max_per_hour.to_string(),
+        3 => group.quiet_hours.clone().unwrap_or_default(),
+        4 => group.wake_keywords.join(", "),
+        5 => group.wake_aliases.join(", "),
+        6 => if group.allow_at_all { "true" } else { "false" }.to_owned(),
+        7 => group.wake_classifier_provider.clone().unwrap_or_default(),
+        8 => group.wake_classifier_model.clone().unwrap_or_default(),
+        9 => group.patrol_interval_secs.to_string(),
+        10 => format!("{:.2}", group.wake_sample_probability),
+        _ => String::new(),
+    }
+}
+
+fn next_group_mutation_key(dialog: &mut ChannelsState) -> JobKey {
+    loop {
+        let seq = dialog.jobs.next_mutation_seq.max(1);
+        dialog.jobs.next_mutation_seq = seq.wrapping_add(1).max(1);
+        let key = JobKey::GroupMutation(seq);
+        if !dialog.jobs.is_active(&key) {
+            return key;
+        }
+    }
+}
+
+fn submit_group_patch(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+    channel_id: String,
+    group_id: String,
+    patch: GroupSettingsPatch,
+) {
+    if dialog.busy {
+        return;
+    }
+    let Some(client) = require_client(dialog, client) else {
+        return;
+    };
+    let key = next_group_mutation_key(dialog);
+    dialog.busy = true;
+    dialog.error = None;
+    dialog.status = format!("正在更新群 {group_id}…");
+    spawn_job(dialog, &client, key, move |client| {
+        JobOutcome::GroupUpdated(
+            client
+                .channels_group_settings(&channel_id, &group_id, &patch)
+                .map(|view| {
+                    format!(
+                        "已更新群 {}：{}（{}）",
+                        view.group_id,
+                        view.group_mode_label(),
+                        view.group_mode
+                    )
+                })
+                .map_err(|err| error_text(&err)),
+        )
+    });
+}
+
+fn commit_group_field_edit(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+    field: usize,
+    buffer: String,
+) {
+    let Some(group) = dialog.selected_group().cloned() else {
+        return;
+    };
+    let value = buffer.trim().to_owned();
+    let parse_list = |raw: &str| -> Vec<String> {
+        raw.split([',', '\n', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let patch = match field {
+        1 => match value.parse::<u64>() {
+            Ok(n) if n >= 5 => GroupSettingsPatch {
+                proactive_min_interval_secs: Some(n),
+                ..GroupSettingsPatch::default()
+            },
+            _ => {
+                dialog.status = "最小间隔必须是不小于 5 的整数".to_owned();
+                return;
+            }
+        },
+        2 => match value.parse::<u32>() {
+            Ok(n) if n >= 1 => GroupSettingsPatch {
+                proactive_max_per_hour: Some(n),
+                ..GroupSettingsPatch::default()
+            },
+            _ => {
+                dialog.status = "每小时上限必须是不小于 1 的整数".to_owned();
+                return;
+            }
+        },
+        3 => GroupSettingsPatch {
+            quiet_hours: Some(value.clone()),
+            ..GroupSettingsPatch::default()
+        },
+        4 => GroupSettingsPatch {
+            wake_keywords: Some(parse_list(&value)),
+            ..GroupSettingsPatch::default()
+        },
+        5 => GroupSettingsPatch {
+            wake_aliases: Some(parse_list(&value)),
+            ..GroupSettingsPatch::default()
+        },
+        7 => GroupSettingsPatch {
+            wake_classifier_provider: Some(value.clone()),
+            ..GroupSettingsPatch::default()
+        },
+        8 => GroupSettingsPatch {
+            wake_classifier_model: Some(value.clone()),
+            ..GroupSettingsPatch::default()
+        },
+        9 => match value.parse::<u64>() {
+            Ok(n) => GroupSettingsPatch {
+                patrol_interval_secs: Some(n),
+                ..GroupSettingsPatch::default()
+            },
+            Err(_) => {
+                dialog.status = "巡场间隔必须是非负整数（0 关闭）".to_owned();
+                return;
+            }
+        },
+        10 => match value.parse::<f64>() {
+            Ok(p) if (0.0..=1.0).contains(&p) => GroupSettingsPatch {
+                wake_sample_probability: Some(p),
+                ..GroupSettingsPatch::default()
+            },
+            _ => {
+                dialog.status = "抽样概率必须是 0 到 1 之间的数字".to_owned();
+                return;
+            }
+        },
+        _ => return,
+    };
+    submit_group_patch(
+        dialog,
+        client,
+        group.channel_id.clone(),
+        group.group_id.clone(),
+        patch,
+    );
+}
+
 fn toggle_selected_group_scope(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
         if is_pending {
@@ -2285,36 +2719,45 @@ fn handle_pairing_key(
     ChannelsInputOutcome::Consumed
 }
 
-/// 渠道分页按键处理；仅在 `settings.page == CHANNELS_SETTINGS_PAGE` 时接管。
+/// 渠道分页按键处理；仅在 `settings.page == CHANNELS_SETTINGS_PAGE` 或群聊分页时接管。
 pub(crate) fn handle_channels_key(
     settings: &mut SettingsDialog,
     key: KeyEvent,
     client: Option<&DaemonClient>,
     status: &mut String,
 ) -> ChannelsInputOutcome {
-    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE || settings.minimized {
+    if !(settings.page == crate::settings::CHANNELS_SETTINGS_PAGE
+        || settings.page == crate::settings::GROUP_SETTINGS_PAGE)
+        || settings.minimized
+    {
         return ChannelsInputOutcome::PassThrough;
     }
     if key.code == KeyCode::Tab {
         if settings.channels.text_editing {
             settings.channels.text_editing = false;
         }
+        settings.channels.group_edit = None;
         settings.next_page(crate::settings::SETTINGS_PAGE_COUNT);
         *status = "已切换设置分页".to_owned();
         return ChannelsInputOutcome::Consumed;
     }
     if key.code == KeyCode::BackTab {
         settings.channels.text_editing = false;
+        settings.channels.group_edit = None;
         let count = crate::settings::SETTINGS_PAGE_COUNT;
         settings.page = (settings.page + count - 1) % count;
         settings.selected = 0;
         return ChannelsInputOutcome::Consumed;
+    }
+    if settings.page == crate::settings::GROUP_SETTINGS_PAGE {
+        return handle_group_key(settings, key, client, status);
     }
 
     match settings.channels.screen {
         ChannelsScreen::Edit => return handle_edit_key(settings, key, client),
         ChannelsScreen::Pairing => return handle_pairing_key(settings, key, client),
         ChannelsScreen::Groups => return handle_groups_key(settings, key, client),
+        ChannelsScreen::Group => return handle_group_key(settings, key, client, status),
         _ => {}
     }
 
@@ -2340,6 +2783,17 @@ pub(crate) fn handle_channels_key(
             }
             _ if plain_char(key, 'g') => {
                 open_groups_screen(dialog, client);
+            }
+            _ if plain_char(key, 'G') => {
+                if dialog.qq_online() {
+                    settings.page = crate::settings::GROUP_SETTINGS_PAGE;
+                    dialog.screen = ChannelsScreen::Group;
+                    dialog.group_edit = None;
+                    dialog.jobs.last_group_refresh = None;
+                    dialog.status = "正在加载 Group 群聊数据…".to_owned();
+                } else {
+                    dialog.status = "QQ 渠道未在线，Group 群聊入口仅在 QQ 在线时可用".to_owned();
+                }
             }
             _ if plain_char(key, 'p') => {
                 dialog.screen = ChannelsScreen::Pairing;
@@ -2454,9 +2908,21 @@ pub(crate) fn handle_channels_key(
 }
 
 pub(crate) fn handle_channels_paste(settings: &mut SettingsDialog, text: &str) -> bool {
-    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE
-        || settings.channels.screen != ChannelsScreen::Edit
+    if !(settings.page == crate::settings::CHANNELS_SETTINGS_PAGE
+        || settings.page == crate::settings::GROUP_SETTINGS_PAGE)
     {
+        return false;
+    }
+    if settings.page == crate::settings::GROUP_SETTINGS_PAGE
+        || settings.channels.screen == ChannelsScreen::Group
+    {
+        if let Some((field, buffer)) = settings.channels.group_edit.take() {
+            settings.channels.group_edit = Some((field, format!("{buffer}{text}")));
+            return true;
+        }
+        return false;
+    }
+    if settings.channels.screen != ChannelsScreen::Edit {
         return false;
     }
     paste_channels_text(&mut settings.channels, text);
@@ -2469,7 +2935,10 @@ pub(crate) fn handle_channels_pointer(
     client: Option<&DaemonClient>,
     status: &mut String,
 ) -> ChannelsInputOutcome {
-    if settings.page != crate::settings::CHANNELS_SETTINGS_PAGE || settings.minimized {
+    if !(settings.page == crate::settings::CHANNELS_SETTINGS_PAGE
+        || settings.page == crate::settings::GROUP_SETTINGS_PAGE)
+        || settings.minimized
+    {
         return ChannelsInputOutcome::PassThrough;
     }
     let Some(hit) = hit else {
@@ -2477,6 +2946,7 @@ pub(crate) fn handle_channels_pointer(
     };
     if let Hit::SettingsTab(index) = hit {
         settings.channels.text_editing = false;
+        settings.channels.group_edit = None;
         settings.select_page(*index, crate::settings::SETTINGS_PAGE_COUNT);
         return ChannelsInputOutcome::Consumed;
     }
@@ -2490,8 +2960,24 @@ pub(crate) fn handle_channels_pointer(
     if settings.channels.text_editing {
         settings.channels.text_editing = false;
     }
+    let group_page = settings.page == crate::settings::GROUP_SETTINGS_PAGE;
     let dialog = &mut settings.channels;
     match (*row, dialog.screen) {
+        (ChannelsRow::GroupItem(index), _)
+            if group_page || dialog.screen == ChannelsScreen::Group =>
+        {
+            if index < dialog.groups.approved.len() {
+                dialog.group_cursor = index;
+                dialog.group_timeline.clear();
+                dialog.group_logs.clear();
+                spawn_group_refresh(dialog, client);
+            }
+        }
+        (ChannelsRow::GroupField(index), _)
+            if group_page || dialog.screen == ChannelsScreen::Group =>
+        {
+            dialog.group_field = index.min(GROUP_FIELD_COUNT - 1);
+        }
         (ChannelsRow::Item(index), ChannelsScreen::List) => {
             if index < dialog.items.len() {
                 dialog.selected = index;
@@ -2609,6 +3095,30 @@ fn run_quick_action(
     client: Option<&DaemonClient>,
     status: &mut String,
 ) -> ChannelsInputOutcome {
+    if settings.page == crate::settings::GROUP_SETTINGS_PAGE
+        || settings.channels.screen == ChannelsScreen::Group
+    {
+        let key = match action {
+            ChannelsQuick::Refresh => KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            ChannelsQuick::Revoke => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            ChannelsQuick::Back => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            _ => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        };
+        return handle_channels_key(settings, key, client, status);
+    }
+    if matches!(action, ChannelsQuick::Group) {
+        if settings.channels.qq_online() {
+            settings.page = crate::settings::GROUP_SETTINGS_PAGE;
+            settings.channels.screen = ChannelsScreen::Group;
+            settings.channels.group_edit = None;
+            settings.channels.jobs.last_group_refresh = None;
+            settings.channels.status = "正在加载 Group 群聊数据…".to_owned();
+        } else {
+            settings.channels.status = "QQ 渠道未在线，Group 群聊入口仅在 QQ 在线时可用".to_owned();
+        }
+        *status = settings.channels.status.clone();
+        return ChannelsInputOutcome::Consumed;
+    }
     if settings.channels.screen == ChannelsScreen::Groups {
         let key = match action {
             ChannelsQuick::Approve => Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -2644,6 +3154,7 @@ fn run_quick_action(
         ChannelsQuick::Add => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
         ChannelsQuick::Pairing => KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
         ChannelsQuick::Groups => KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+        ChannelsQuick::Group => KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
         ChannelsQuick::Refresh | ChannelsQuick::QrRefresh => {
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
         }
@@ -2678,7 +3189,21 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
         ChannelsScreen::Groups => {
             "直接点击权限按钮即可切换 · ↑↓ 选择 · Enter 批准为所有人可用 · Esc 返回"
         }
+        ChannelsScreen::Group => {
+            "←→ 切换群 · ↑↓ 字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Esc 返回"
+        }
     }
+}
+
+pub(crate) fn group_hint(settings: &SettingsDialog) -> &'static str {
+    let dialog = &settings.channels;
+    if dialog.group_edit.is_some() {
+        return "输入中 · Enter 保存 · Esc 取消 · Tab 切页";
+    }
+    if !(dialog.group_online || dialog.qq_online()) {
+        return "QQ 渠道未在线 · 请先在渠道分页连接 QQ 机器人 · Tab 切页";
+    }
+    "←→ 切换群 · ↑↓ 选字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Tab 切页"
 }
 
 #[cfg(test)]
@@ -3177,14 +3702,19 @@ mod tests {
 
     #[test]
     fn settings_page_count_and_tab_labels_include_channels() {
-        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 8);
+        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 9);
         assert_eq!(crate::settings::CHANNELS_SETTINGS_PAGE, 6);
         assert_eq!(crate::settings::NEW_SESSION_PAGE, 7);
+        assert_eq!(crate::settings::GROUP_SETTINGS_PAGE, 8);
         let settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
         let text = render_channels(&settings, 0);
         assert!(text.contains("渠道"));
         assert!(text.contains("尚未配置渠道"));
         assert!(text.contains("在设置中统一管理"));
+        let group_settings = SettingsDialog::new(crate::settings::GROUP_SETTINGS_PAGE);
+        let group_text = render_channels(&group_settings, 0);
+        assert!(group_text.contains("Group群聊"));
+        assert!(group_text.contains("QQ未在线") || group_text.contains("QQ在线"));
     }
 
     #[test]
@@ -3366,6 +3896,7 @@ mod tests {
                 requester_name: Some("小明".into()),
                 created_at_ms: 100,
                 approved_at_ms: None,
+                ..Default::default()
             }],
             approved: vec![blora_types::channels::GroupAuthView {
                 channel_id: "qq-main".into(),
@@ -3377,6 +3908,7 @@ mod tests {
                 requester_name: None,
                 created_at_ms: 200,
                 approved_at_ms: Some(300),
+                ..Default::default()
             }],
         };
         handle_channels_key(
@@ -3503,6 +4035,7 @@ mod tests {
             requester_name: None,
             created_at_ms: 200,
             approved_at_ms: Some(300),
+            ..Default::default()
         }];
         settings.channels.groups.pending = vec![blora_types::channels::GroupAuthView {
             channel_id: "qq-main".into(),
@@ -3514,6 +4047,7 @@ mod tests {
             requester_name: Some("小明".into()),
             created_at_ms: 100,
             approved_at_ms: None,
+            ..Default::default()
         }];
 
         let theme = Theme::dark();
@@ -3596,5 +4130,75 @@ mod tests {
         assert_eq!(posts[0]["memberScope"], "all");
         assert_eq!(posts[1]["groupId"], "G_P1");
         assert_eq!(posts[1]["memberScope"], "all");
+    }
+
+    #[test]
+    fn group_page_renders_online_groups_timeline_logs_and_edits_fields() {
+        let mut settings = SettingsDialog::new(crate::settings::GROUP_SETTINGS_PAGE);
+        settings
+            .channels
+            .items
+            .push(sample_info("qq-main", "qq", "online"));
+        settings.channels.group_online = true;
+        settings.channels.groups.approved.push(GroupAuthView {
+            channel_id: "qq-main".to_owned(),
+            platform: "qq".to_owned(),
+            group_id: "G1".to_owned(),
+            status: "approved".to_owned(),
+            member_scope: "all".to_owned(),
+            group_mode: "proactive".to_owned(),
+            wake_keywords: vec!["总结".to_owned()],
+            allow_at_all: true,
+            ..GroupAuthView::default()
+        });
+        let now = chrono::Utc::now();
+        settings.channels.group_timeline.push(GroupMessageRecord {
+            seq: 1,
+            id: "gm-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "M1".to_owned(),
+            timestamp: now,
+            sender_id: "U1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "时间线消息".to_owned(),
+            mentions: vec![],
+            reply_to_message_id: None,
+            attachments: "[]".to_owned(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: now,
+        });
+        settings.channels.group_logs.push(GroupWakeLogRecord {
+            seq: 1,
+            id: "gw-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            timestamp: now,
+            trigger: "keyword:总结".to_owned(),
+            decision: "wake".to_owned(),
+            reason: "keyword:总结".to_owned(),
+            run_id: Some("run-1".to_owned()),
+            details: "{}".to_owned(),
+        });
+
+        let text = render_channels(&settings, 0);
+        assert!(text.contains("Group群聊·QQ在线"), "{text}");
+        assert!(text.contains("G1"));
+        assert!(text.contains("主动模式"));
+        assert!(text.contains("时间线消息"));
+        assert!(text.contains("keyword:总结"));
+
+        let mut status = String::new();
+        handle_channels_key(&mut settings, key(KeyCode::Down), None, &mut status);
+        assert_eq!(settings.channels.group_field, 1);
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(
+            settings.channels.group_edit.as_ref().map(|(f, _)| *f),
+            Some(1)
+        );
+        handle_channels_key(&mut settings, key(KeyCode::Esc), None, &mut status);
+        assert!(settings.channels.group_edit.is_none());
     }
 }

@@ -10,7 +10,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blora_types::channels::{
-    ChannelConfig, GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, PairingApproveOutcome,
+    ChannelConfig, GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, GroupSettingsPatch,
+    PairingApproveOutcome,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +26,18 @@ pub(crate) fn management_routes<S: Clone + Send + Sync + 'static>() -> Router<S>
         .route("/api/channels/groups", get(list_groups).post(upsert_group))
         .route("/api/channels/groups/scope", post(set_group_scope))
         .route("/api/channels/groups/revoke", post(revoke_group_auth))
+        .route("/api/channels/groups/settings", post(update_group_settings))
+        .route("/api/channels/groups/timeline", get(group_timeline))
+        .route(
+            "/api/channels/groups/timeline/clear",
+            post(clear_group_timeline),
+        )
+        .route("/api/channels/groups/wake-logs", get(group_wake_logs))
+        .route(
+            "/api/channels/groups/channel-settings",
+            post(update_group_channel_settings),
+        )
+        .route("/api/channels/qq/status", get(qq_status))
         .route("/api/channels/weixin/qr/start", post(weixin_qr_start))
         .route("/api/channels/weixin/qr/{login_id}", get(weixin_qr_status))
         .route(
@@ -116,7 +129,7 @@ async fn create_channel(
 async fn update_channel(
     Extension(mgr): Extension<Arc<ChannelManager>>,
     Path(id): Path<String>,
-    Json(mut cfg): Json<ChannelConfig>,
+    Json(value): Json<Value>,
 ) -> axum::response::Response {
     let existing = match mgr.store.get(&id) {
         Ok(Some(cfg)) => cfg,
@@ -127,6 +140,28 @@ async fn update_channel(
                 &format!("读取配置失败: {err}"),
             );
         }
+    };
+    // Preserve group-chat settings when older clients omit them from a channel update.
+    let mut value = value;
+    if let Some(obj) = value.as_object_mut() {
+        let existing_value = serde_json::to_value(&existing).unwrap_or(Value::Null);
+        for key in [
+            "wakeClassifierProvider",
+            "wakeClassifierModel",
+            "timelineRetentionDays",
+            "timelineMaxMessagesPerGroup",
+            "arkTemplateId",
+        ] {
+            if !obj.contains_key(key)
+                && let Some(previous) = existing_value.get(key)
+            {
+                obj.insert(key.to_owned(), previous.clone());
+            }
+        }
+    }
+    let mut cfg: ChannelConfig = match serde_json::from_value(value) {
+        Ok(cfg) => cfg,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, &format!("无效的渠道配置: {err}")),
     };
     cfg.id = id.clone();
     if cfg.platform.trim().is_empty() {
@@ -558,4 +593,249 @@ async fn revoke_group_auth(
             &format!("撤销群授权失败: {err}"),
         ),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupSettingsBody {
+    channel_id: String,
+    group_id: String,
+    #[serde(flatten)]
+    patch: GroupSettingsPatch,
+}
+
+async fn update_group_settings(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupSettingsBody>,
+) -> axum::response::Response {
+    if body.channel_id.trim().is_empty() || body.group_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "channelId 和 groupId 不能为空");
+    }
+    match mgr
+        .groups
+        .update_group_settings(&body.channel_id, &body.group_id, body.patch)
+    {
+        Ok(Some(view)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(view).unwrap_or(Value::Null)),
+        )
+            .into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "该群尚未批准，请先批准群授权"),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, &format!("更新群设置失败: {err}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupTimelineQuery {
+    channel_id: String,
+    group_id: String,
+    limit: Option<usize>,
+    before_seq: Option<i64>,
+    after_seq: Option<i64>,
+}
+
+async fn group_timeline(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Query(q): Query<GroupTimelineQuery>,
+) -> axum::response::Response {
+    let Some(runtime) = mgr.runtime() else {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "运行时尚未就绪");
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(after) = q.after_seq {
+            runtime.list_group_messages_after(&q.channel_id, &q.group_id, after, limit)
+        } else if let Some(before) = q.before_seq {
+            runtime.list_group_messages_before(&q.channel_id, &q.group_id, before, limit)
+        } else {
+            runtime.list_group_messages(&q.channel_id, &q.group_id, limit)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(messages)) => (StatusCode::OK, Json(json!({ "messages": messages }))).into_response(),
+        Ok(Err(err)) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取群时间线失败: {err}"),
+        ),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取群时间线异常: {err}"),
+        ),
+    }
+}
+
+async fn clear_group_timeline(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupRevokeBody>,
+) -> axum::response::Response {
+    let Some(runtime) = mgr.runtime() else {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "运行时尚未就绪");
+    };
+    let channel_id = body.channel_id.trim().to_owned();
+    let group_id = body.group_id.trim().to_owned();
+    if channel_id.is_empty() || group_id.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "channelId 和 groupId 不能为空");
+    }
+    let result =
+        tokio::task::spawn_blocking(move || runtime.clear_group_timeline(&channel_id, &group_id))
+            .await;
+    match result {
+        Ok(Ok(cleared)) => (StatusCode::OK, Json(json!({ "cleared": cleared }))).into_response(),
+        Ok(Err(err)) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("清空群时间线失败: {err}"),
+        ),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("清空群时间线异常: {err}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WakeLogQuery {
+    channel_id: Option<String>,
+    group_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn group_wake_logs(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Query(q): Query<WakeLogQuery>,
+) -> axum::response::Response {
+    let Some(runtime) = mgr.runtime() else {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "运行时尚未就绪");
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let result = tokio::task::spawn_blocking(move || {
+        runtime.list_group_wake_logs(q.channel_id.as_deref(), q.group_id.as_deref(), limit)
+    })
+    .await;
+    match result {
+        Ok(Ok(logs)) => (StatusCode::OK, Json(json!({ "logs": logs }))).into_response(),
+        Ok(Err(err)) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取唤醒日志失败: {err}"),
+        ),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取唤醒日志异常: {err}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupChannelSettingsBody {
+    channel_id: String,
+    wake_classifier_provider: Option<String>,
+    wake_classifier_model: Option<String>,
+    timeline_retention_days: Option<u32>,
+    timeline_max_messages_per_group: Option<u32>,
+    ark_template_id: Option<String>,
+    group_policy: Option<String>,
+}
+
+async fn update_group_channel_settings(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupChannelSettingsBody>,
+) -> axum::response::Response {
+    let cid = body.channel_id.trim();
+    if cid.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "channelId 不能为空");
+    }
+    let Some(mut cfg) = mgr.store.get(cid).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "渠道不存在");
+    };
+    if let Some(days) = body.timeline_retention_days {
+        if days == 0 {
+            return err_json(StatusCode::BAD_REQUEST, "timelineRetentionDays 必须 >= 1");
+        }
+        cfg.timeline_retention_days = days;
+    }
+    if let Some(max) = body.timeline_max_messages_per_group {
+        if max == 0 {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "timelineMaxMessagesPerGroup 必须 >= 1",
+            );
+        }
+        cfg.timeline_max_messages_per_group = max;
+    }
+    let normalize = |value: String| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+    if let Some(provider) = body.wake_classifier_provider {
+        cfg.wake_classifier_provider = normalize(provider);
+    }
+    if let Some(model) = body.wake_classifier_model {
+        cfg.wake_classifier_model = normalize(model);
+    }
+    if let Some(ark) = body.ark_template_id {
+        cfg.ark_template_id = normalize(ark);
+    }
+    if let Some(policy) = body.group_policy {
+        let policy = policy.trim().to_owned();
+        if !matches!(
+            policy.as_str(),
+            "disabled" | "mention" | "allowlist" | "open" | "pairing"
+        ) {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                &format!("未知 group_policy: {policy}"),
+            );
+        }
+        cfg.group_policy = policy;
+    }
+    match mgr.upsert_channel(cfg).await {
+        Ok(info) => ok_info(info),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn qq_status(Extension(mgr): Extension<Arc<ChannelManager>>) -> axum::response::Response {
+    let list = mgr.list_status().await;
+    let mut online = false;
+    let mut channels = Vec::new();
+    for info in list {
+        if info.config.platform != "qq" {
+            continue;
+        }
+        let is_online = info.state == "online" && info.connected_at.is_some();
+        online |= is_online;
+        channels.push(json!({
+            "id": info.config.id,
+            "name": info.config.name,
+            "enabled": info.config.enabled,
+            "state": info.state,
+            "online": is_online,
+            "lastError": info.last_error,
+            "connectedAt": info.connected_at,
+            "groupPolicy": info.config.group_policy,
+            "timelineRetentionDays": info.config.timeline_retention_days,
+            "timelineMaxMessagesPerGroup": info.config.timeline_max_messages_per_group,
+            "wakeClassifierProvider": info.config.wake_classifier_provider,
+            "wakeClassifierModel": info.config.wake_classifier_model,
+            "arkTemplateId": info.config.ark_template_id,
+        }));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "online": online,
+            "channels": channels,
+            "diagnostics": {
+                "fullGroupMessageHint": "若群内非 @ 消息没有出现在时间线，请在 QQ 开放平台为机器人开通「群聊全量消息」权限（GROUP_MESSAGE_CREATE）；未开通时仅能基于被 @ 的消息积累上下文，observe/proactive 仍可工作但感知不完整。"
+            }
+        })),
+    )
+        .into_response()
 }

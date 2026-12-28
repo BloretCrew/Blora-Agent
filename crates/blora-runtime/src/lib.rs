@@ -13,6 +13,7 @@ mod coordinator_helpers;
 mod cron;
 mod external;
 mod goals;
+mod group_timeline;
 pub mod hooks;
 pub mod host_tools;
 mod inbox;

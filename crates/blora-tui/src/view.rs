@@ -63,8 +63,8 @@ mod question_dialog;
 mod session_dialogs;
 mod session_picker;
 pub(super) use session_picker::{render_folder_picker, render_project_picker};
-mod connect_dialog;
 mod channels_dialog;
+mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
 pub(super) use session_dialogs::{
@@ -77,11 +77,11 @@ mod tool_dialog;
 mod transcript;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
 pub(crate) use crate::git_status::{git_graph_commit_hash, git_primary_action};
+pub(crate) use channels_dialog::{render_channels_settings, render_group_settings};
 pub(super) use connect_dialog::render_connect_dialog;
 pub use connect_dialog::{
     ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectSection, ConnectWizardStep,
 };
-pub(crate) use channels_dialog::render_channels_settings;
 pub(super) use dialog_render::{
     paint_dialog_frame, render_add_provider_dialog, render_git_dialog, render_passport_dialog,
     render_provider_dialog,

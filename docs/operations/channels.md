@@ -235,7 +235,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - WebSocket 先收 `op=10` Hello，发送 `op=2` Identify（`token: "QQBot <access_token>"`）。基础订阅始终包含 `1 << 25` `GROUP_AND_C2C_EVENT`（群聊 @ 与 C2C 单聊），并默认同时探测 `1 << 24` `GROUP_MEMBER_EVENT`（群成员加入/退出、入群申请）与 `1 << 26` `INTERACTION`（消息按钮/快捷菜单互动）；可用环境变量 `BLORA_QQ_EXTRA_INTENTS` 调整（`group_member`、`interaction`，或 `none` 关闭扩展探测）。若平台因未开通对应事件权限返回关闭码 `4014`，适配器会自动缩窄/逐位探测 intent 并回退到 `1 << 25` 基础订阅继续运行，同时在日志与渠道状态 `lastError` 中提示申请权限；**未申请也能正常使用群聊与单聊基础能力**。权限申请通过后重启渠道（或重启服务）即自动启用扩展事件，无需改代码。支持心跳 `op=1`/`op=11`、`op=6` Resume 断线补发、`op=7` 网关要求重连，以及 `op=9` 会话失效自动重登。
    - 收到 `40011027`（AccessToken 无效/过期）或 HTTP 401 时自动作废缓存重新换取 `access_token`，并**用完全相同的 `msg_id` 与 `msg_seq` 幂等重试一次**。
 3. **群聊与私聊权限策略**：
-   - **群聊**：只响应 `GROUP_AT_MESSAGE_CREATE`（用户在群里 @ 机器人），`mentioned_bot` 恒为 `true`；明确忽略 `GROUP_MESSAGE_CREATE`（全量群消息）避免误处理非 @ 消息。`groupPolicy` 默认 `disabled`，群聊使用请设为 **`mention`**（@ 即可对话，也可配 `groupAllowedIds` 限定 `group_openid`）。
+   - **群聊**：`GROUP_AT_MESSAGE_CREATE`（群里 @ 机器人）`mentioned_bot` 恒为 `true`，走正常消息处理；`GROUP_MESSAGE_CREATE`（全量群消息）在 `mentions[].is_you=true` 时同样走消息处理，否则作为 `ChannelEvent::GroupObserved` 进入群时间线/唤醒门控（未开通 QQ 群聊全量消息权限时收不到该事件，会自动降级为仅基于 @ 消息积累上下文）。`groupPolicy` 默认 `disabled`，群聊使用请设为 **`mention`**（@ 即可对话，也可配 `groupAllowedIds` 限定 `group_openid`）。
    - **QQ 单聊（C2C）**：响应 `C2C_MESSAGE_CREATE`，走标准 `dmPolicy`（默认 `pairing`，陌生人收到 8 位配对码，管理员用 `blora channels pairing approve` 或 Web/TUI 批准）。会话运行模式为 `Mode::Agent`。
    - **ID 说明**：QQ 官方 OpenAPI 返回的是 OpenID 而不是 QQ 号——群 ID 是 `group_openid`（32 位左右的字符串），发言人在群内标识是 `member_openid`，私聊用户标识是 `user_openid`，白名单与群白名单均填对应 OpenID。群内会话按 `(group_openid, member_openid)` 隔离成员上下文。
    - 消息去重按 `id` + `message_scene.ext` 中的 `msg_idx` 去重，并自动过滤机器人自己（`author.bot = true`）与「戳一戳」（`message_type = 104`）消息。
@@ -244,7 +244,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
      - `1<<24` `GROUP_MEMBER_EVENT`：`GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 记录结构化日志（`group_openid`、`member_openid`、`user_openid`、`timestamp` 等）并使群资料缓存失效；`GROUP_JOIN_REQUEST` 记录 `join_request_id`、申请人、来源、验证信息、风险提示与自动审批策略 ID（仅记录日志，不自动审批；官方要求机器人是群管理员才能收到）。
      - `1<<26` `INTERACTION`：收到 `INTERACTION_CREATE` 后，`type=11`（消息按钮回调）与 `type=12`（单聊快捷菜单）会立即调用 `PUT /interactions/{interaction_id}`（`{"code":0}`）回应，避免客户端一直 loading，并转换为入站消息交给 Agent（群聊场景 `chat_id=group_openid`、`user_id=group_member_openid`，私聊场景 `chat_id/user_id=user_openid`，`message_id` 与被动回复锚点为互动事件 ID，可直接被动回复）；`type=13` 消息反馈、`14` 清空会话、`15` 故事集、`16` 切换模型、`18/19` 授权等仅记录结构化日志，无需回应。同一 `interaction_id` 只回应一次。
 4. **回复方式与官方限制**：
-   - **发消息地址**：群聊 `POST /v2/groups/{group_openid}/messages`，私聊 `POST /v2/users/{user_openid}/messages`；使用纯文本 `msg_type: 0`（不依赖 Markdown 模板审核权限），单条按段落切分（单段 ≤1600 字，避免触发 `40054007` 超长限制）。
+   - **发消息地址**：群聊 `POST /v2/groups/{group_openid}/messages`，私聊 `POST /v2/users/{user_openid}/messages`。所有 QQ 出站消息统一经过富文本管线：输入仍为 Markdown 字符串，含 Markdown 语法或 `@` 时优先尝试 `msg_type: 2`（`markdown.content`），失败自动降级为 legacy `<@id>` 文本、纯 `@昵称` 标签或纯文本 `msg_type: 0`；`<@openid>` 转为 `<qqbot-at-user id="..." />`，`<@all>` 仅在群配置 `allowAtAll=true` 时转为 `<qqbot-at-everyone />`，否则移除。`![说明](工作区路径或URL)` 会读取/下载图片（工作区路径经 canonicalize 限制在工作区内；远程 URL 限 5MB / 15s）并上传 `POST /v2/groups/{group_openid}/files` 后以 `msg_type: 7` 发送；`[文件名](工作区路径)` 以同样方式上传文件（上限 20MB）；读取/上传失败会记录到返回结果的 `failures` 并降级为文本，不阻断后续内容。配置了渠道 `arkTemplateId` 时可尝试 `msg_type: 3` Ark 卡片，失败回退 Markdown/文本。单条文本按段落切分（单段 ≤1600 字，避免触发 `40054007` 超长限制）。
    - **被动回复优先**：携带用户消息 `msg_id` 并自动递增 `msg_seq`（官方限制：单聊每条消息 60 分钟内最多被动回复 4 次、群聊默认 5 次，本框架保留 1 次余量给后续交互）。当遇到 `msg_id` 过期/无效/被动回复次数耗尽（`40034005`、`304103`、`40034128`、`40034024` 等），或长任务跑完后 `msg_seq` 已用满，**自动去掉 `msg_id` 转为官方主动消息发送兜底**。
    - **主动消息注意**：主动消息受 QQ 官方频控（如单关系维度 20 条/分钟、1000 条/天）与用户「允许接收主动消息」开关限制；若用户关闭推送返回 `40054013`（用户拒收）或群未开启主动发言开关返回 `40034105`，不会无限重试。部分场景禁发 URL（`40054010`）时会自动剔除裸链接重试一次。
    - **不支持编辑/群聊流式**：QQ 群消息不支持流式参数与消息原地编辑，因此默认等 Agent 完整生成后再分段发送；私聊任务执行期间会节流发送官方「输入中」状态（`msg_type = 6` `input_notify`）。需要工具审批时回复 `/approve` 或 `/deny`。
@@ -255,6 +255,19 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - WS 关闭码 `4013` / `4014`：基础群聊/单聊事件权限未开通（若仅扩展 intent `1<<24`/`1<<26` 被拒，Blora 会自动降级到 `1<<25` 并继续运行，只在日志与渠道状态 `lastError` 中提示到 q.qq.com 申请；只有基础 intent 也被拒绝时才停止自动重连并给出中文指引）。
    - WS 关闭码 `4914` / `4915`：机器人已下架仅沙箱可用（勾选沙箱环境）/ 已被封禁（去 q.qq.com 查看处罚）。
    - 频道场景兼容：代码也能解析 `AT_MESSAGE_CREATE` / `DIRECT_MESSAGE_CREATE` 并回复到 `/channels/{channel_id}/messages`，但默认不订阅频道 intent；需要时可自行扩展 intents。
+
+## 群聊实时感知、主动发言与 Group 模式
+
+- **按群三档模式**（管理员在 Web/TUI 的 Group 页面或 `blora channels groups mode/settings` 配置，默认 `mention`）：
+  - `mention`：现状，仅 @/回复/命令触发，按成员隔离会话，不记录群消息。
+  - `observe`：记录群内实时消息到持久化时间线；BA 仅在被 @/回复/命令时运行，运行时能看到未读时间线上下文；群内共享一个 `Mode::Group` 会话（会话键 `im:{channel}:group:{chat_id}`，话题群保持 thread 共享）。
+  - `proactive`：在 `observe` 基础上由唤醒门控决定是否主动叫醒 BA；被叫醒后可调用 `im_send` 主动发言、@ 成员，或输出 `[SILENT]` 保持沉默。
+- **时间线与唤醒日志**：保存在 `~/.blora/state.sqlite` 的 `group_messages` / `group_wake_logs` 表（迁移 32）。默认保留 7 天且每群最多 2000 条，可在 Group 页面或 `blora channels groups timeline` 查看/清空；群成员范围 `authorized` 时只记录私聊已授权成员的消息。每次唤醒命中/未命中都会写入唤醒日志（trigger/decision/reason/run_id），便于 Group 页面观测调优。
+- **唤醒门控（混合式）**：本地规则基线——冷却（`proactiveMinIntervalSecs` 默认 60）、每小时上限（`proactiveMaxPerHour` 默认 3）、免打扰时段（`quietHours` 如 `23:00-08:00`）、关键词（`wakeKeywords`）与别名（`wakeAliases`）大小写不敏感匹配、60 秒内 ≥8 条消息的活跃度阈值、可选随机抽样概率（`wakeSampleProbability` 默认 0），命中后 1 秒防抖合并突发消息。可选轻量判定模型默认关闭，可在渠道级设置默认 `wakeClassifierProvider`/`wakeClassifierModel` 并按群覆盖，复用现有供应商凭据，8 秒超时；错误/超时/非 JSON/缺少字段一律 fail closed（不唤醒）。定时巡场按群 `patrolIntervalSecs` 周期性把未读时间线批量交给 BA，默认 0 关闭。
+- **`im_send` 工具**：仅 `Mode::Group` 声明与执行；只允许发到当前群会话绑定的群。参数 `content`（Markdown 字符串）与可选 `reply_to_message_id`；每次调用经过富文本出站管线并受冷却/每小时上限约束（同一 run 内多次调用绕过冷却但仍计入每小时预算）。一次运行中至少成功调用一次后，抑制最终回复文本；未调用时最终文本照常发送（主动运行无 anchor，被 @ 的回复保留引用）。`[SILENT]` 或主动运行空文本不发送任何消息。
+- **独立 Group 界面**：仅当 QQ 渠道 `online` 时显示入口（Web 侧栏「Group 群聊」与智能体模式选择中的 Group 选项；TUI 设置「群聊」分页与模式选择器 Group 选项）。页面只做监控与配置：只读群列表/状态（批准/成员范围仍在 IM 渠道设置的「群聊授权」中管理）、持久化时间线、唤醒日志、群模式与主动发言/唤醒配置、判定模型覆盖、渠道级默认设置与时间线保留/清空。QQ 渠道未开通群聊全量消息权限时页面会显示诊断提示，此时 observe/proactive 仍可基于被 @ 的消息积累上下文。
+- **CLI**：`blora channels groups mode <channel> <group> <mention|observe|proactive>`、`blora channels groups settings <channel> <group> [--mode ...] [--min-interval-secs N] [--max-per-hour N] [--quiet-hours HH:MM-HH:MM] [--wake-keyword K]... [--wake-alias A]... [--allow-at-all true|false] [--sample-probability P] [--classifier-provider P] [--classifier-model M] [--patrol-interval-secs N]`、`blora channels groups timeline <channel> <group> [--limit N] [--before-seq S] [--clear]`、`blora channels groups logs [--channel C] [--group G] [--limit N]`。
+- **隐私与存储**：时间线与唤醒日志仅保存在本地 `state.sqlite`；渠道配置与群授权继续保存在 0600 权限 JSON 文件中，判定模型不新增密钥字段。
 
 ## 测试与验证
 

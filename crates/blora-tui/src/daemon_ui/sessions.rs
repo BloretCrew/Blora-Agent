@@ -1629,7 +1629,13 @@ mod tests {
             "选择 session mode：↑/↓ 浏览，Enter 应用，Esc 取消。"
         );
         let (last, _) = begin_mode_picker(Some(blora_types::Mode::Imagine));
-        assert_eq!(last, crate::view::MODE_OPTIONS.len() - 1);
+        assert_eq!(
+            last,
+            crate::view::MODE_OPTIONS
+                .iter()
+                .position(|option| option.mode == blora_types::Mode::Imagine)
+                .unwrap()
+        );
         let (default, _) = begin_mode_picker(None);
         assert_eq!(default, 0);
     }

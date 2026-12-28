@@ -13,6 +13,8 @@ pub enum Mode {
     Agent,
     /// Generate images from a description and save them in the workspace.
     Imagine,
+    /// Shared group chat session with proactive IM messaging tools.
+    Group,
 }
 
 impl Mode {
@@ -23,6 +25,7 @@ impl Mode {
             Self::Work => "work",
             Self::Agent => "agent",
             Self::Imagine => "imagine",
+            Self::Group => "group",
         }
     }
 
@@ -32,6 +35,7 @@ impl Mode {
             "work" => Ok(Self::Work),
             "agent" => Ok(Self::Agent),
             "imagine" => Ok(Self::Imagine),
+            "group" => Ok(Self::Group),
             other => Err(crate::BloraError::Other(format!("unknown mode: {other}"))),
         }
     }
@@ -46,5 +50,12 @@ mod tests {
         assert_eq!(Mode::parse("imagine").unwrap(), Mode::Imagine);
         assert_eq!(Mode::Imagine.as_str(), "imagine");
         assert!(Mode::parse("picture").is_err());
+    }
+
+    #[test]
+    fn parses_group_mode() {
+        assert_eq!(Mode::parse("group").unwrap(), Mode::Group);
+        assert_eq!(Mode::Group.as_str(), "group");
+        assert_eq!(serde_json::to_string(&Mode::Group).unwrap(), "\"group\"");
     }
 }

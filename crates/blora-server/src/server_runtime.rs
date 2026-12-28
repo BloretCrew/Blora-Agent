@@ -144,7 +144,8 @@ where
         }
     });
     let runtime_for_shutdown = runtime.clone();
-    let channels_root = blora_types::channels::ChannelStore::default_root(connector_home.as_deref());
+    let channels_root =
+        blora_types::channels::ChannelStore::default_root(connector_home.as_deref());
     let channels_base = if bind.ip().is_unspecified() {
         format!("http://127.0.0.1:{}", bind.port())
     } else {
@@ -180,11 +181,8 @@ where
         })),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
-    let channels_mgr = crate::channels::ChannelManager::new(
-        channels_root,
-        state.workspace.clone(),
-        channels_base,
-    );
+    let channels_mgr =
+        crate::channels::ChannelManager::new(channels_root, state.workspace.clone(), channels_base);
     let channels_mgr_start = channels_mgr.clone();
     let state_for_channels = state.clone();
     let channels_start_task = tokio::spawn(async move {

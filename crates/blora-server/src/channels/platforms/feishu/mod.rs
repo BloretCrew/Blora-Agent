@@ -949,6 +949,7 @@ impl ChannelAdapter for FeishuAdapter {
                 }
                 Ok(SendReceipt {
                     message_id: last_mid,
+                    ..SendReceipt::default()
                 })
             })
             .await
@@ -1003,6 +1004,7 @@ impl ChannelAdapter for FeishuAdapter {
                 .map_err(|e| AdapterError::retryable(e.to_string()))?;
                 Ok(SendReceipt {
                     message_id: if id.is_empty() { None } else { Some(id) },
+                    ..SendReceipt::default()
                 })
             })
             .await

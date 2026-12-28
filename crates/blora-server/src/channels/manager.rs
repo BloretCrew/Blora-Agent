@@ -5,6 +5,7 @@
 
 use super::adapter::{AdapterRunContext, ChannelAdapter, ChannelEvent, ChannelState};
 use super::authz::{AuthzDecision, check_access, check_group_access};
+use super::group_bridge::GroupBridge;
 use super::login::LoginManager;
 use super::platforms::bluebubbles::{parse_webhook, verify_webhook_token};
 use super::platforms::build_adapter;
@@ -35,6 +36,8 @@ pub(crate) struct ChannelManager {
     running: tokio::sync::Mutex<HashMap<String, RunningChannel>>,
     statuses: Arc<Mutex<HashMap<String, RuntimeStatus>>>,
     dispatcher_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub group_bridge: Arc<GroupBridge>,
+    runtime: Mutex<Option<Arc<blora_runtime::Runtime>>>,
 }
 
 struct RunningChannel {
@@ -71,11 +74,35 @@ impl ChannelManager {
             running: tokio::sync::Mutex::new(HashMap::new()),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             dispatcher_handle: Mutex::new(None),
+            group_bridge: Arc::new(GroupBridge::new()),
+            runtime: Mutex::new(None),
         })
+    }
+
+    pub fn set_runtime(&self, runtime: Arc<blora_runtime::Runtime>) {
+        *self.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
+    }
+
+    pub fn runtime(&self) -> Option<Arc<blora_runtime::Runtime>> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Start the dispatcher loop and all enabled channels from disk.
     pub async fn start_all(self: &Arc<Self>, app_state: crate::AppState) {
+        self.set_runtime(app_state.runtime.clone());
+        if let Err(error) =
+            app_state
+                .runtime
+                .register_tool(std::sync::Arc::new(super::im_send::ImSendTool::new(
+                    self.clone(),
+                    tokio::runtime::Handle::current(),
+                )))
+        {
+            tracing::debug!(error = %error, "im_send host tool not registered (may already exist)");
+        }
         {
             let mut rx_slot = self.event_rx.lock().await;
             if let Some(rx) = rx_slot.take() {

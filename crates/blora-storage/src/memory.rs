@@ -1072,4 +1072,90 @@ impl RuntimeStore for InMemoryStore {
     fn user_by_token(&self, token: &str) -> Result<Option<UserRecord>> {
         self.inner.user_by_token(token)
     }
+    fn insert_group_message(&self, record: &GroupMessageRecord) -> Result<bool> {
+        self.inner.insert_group_message(record)
+    }
+    fn list_group_messages(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.inner.list_group_messages(channel_id, group_id, limit)
+    }
+    fn list_group_messages_after(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.inner
+            .list_group_messages_after(channel_id, group_id, after_seq, limit)
+    }
+    fn list_group_messages_before(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        before_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.inner
+            .list_group_messages_before(channel_id, group_id, before_seq, limit)
+    }
+    fn unseen_group_messages(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.inner
+            .unseen_group_messages(channel_id, group_id, limit)
+    }
+    fn mark_group_messages_consumed(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        up_to_seq: i64,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.inner
+            .mark_group_messages_consumed(channel_id, group_id, up_to_seq, now)
+    }
+    fn prune_group_messages(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        cutoff: DateTime<Utc>,
+        max_messages: usize,
+    ) -> Result<usize> {
+        self.inner
+            .prune_group_messages(channel_id, group_id, cutoff, max_messages)
+    }
+    fn prune_all_group_messages(
+        &self,
+        retention_days: u32,
+        max_messages: u32,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.inner
+            .prune_all_group_messages(retention_days, max_messages, now)
+    }
+    fn clear_group_timeline(&self, channel_id: &str, group_id: &str) -> Result<usize> {
+        self.inner.clear_group_timeline(channel_id, group_id)
+    }
+    fn insert_group_wake_log(&self, record: &GroupWakeLogRecord) -> Result<()> {
+        self.inner.insert_group_wake_log(record)
+    }
+    fn list_group_wake_logs(
+        &self,
+        channel_id: Option<&str>,
+        group_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<GroupWakeLogRecord>> {
+        self.inner.list_group_wake_logs(channel_id, group_id, limit)
+    }
+    fn prune_group_wake_logs(&self, retention_days: u32, now: DateTime<Utc>) -> Result<usize> {
+        self.inner.prune_group_wake_logs(retention_days, now)
+    }
 }

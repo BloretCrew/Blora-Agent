@@ -23,6 +23,8 @@ const LIQUID_SWITCH_JS: &str = include_str!("../../../web/liquid-switch.js");
 const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
 const BA_SETTINGS_JS: &str = include_str!("../../../web/ba-settings.js");
 const BA_SETTINGS_CSS: &str = include_str!("../../../web/ba-settings.css");
+const BA_GROUP_JS: &str = include_str!("../../../web/ba-group.js");
+const BA_GROUP_CSS: &str = include_str!("../../../web/ba-group.css");
 const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
 const DOM_JS: &str = include_str!("../../../web/dom.js");
@@ -95,6 +97,14 @@ pub(super) async fn ba_settings_js(headers: HeaderMap) -> Response {
 
 pub(super) async fn ba_settings_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, BA_SETTINGS_CSS)
+}
+
+pub(super) async fn ba_group_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_GROUP_JS)
+}
+
+pub(super) async fn ba_group_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, BA_GROUP_CSS)
 }
 
 pub(super) async fn ba_pty_js(headers: HeaderMap) -> Response {
@@ -370,11 +380,16 @@ mod tests {
     fn embedded_web_exposes_settings_and_channels_ui() {
         assert!(super::INDEX_HTML.contains("/ba-settings.js"));
         assert!(super::INDEX_HTML.contains("/ba-settings.css"));
+        assert!(super::INDEX_HTML.contains("/ba-group.js"));
+        assert!(super::INDEX_HTML.contains("/ba-group.css"));
         assert!(super::INDEX_HTML.contains("data-open-channels"));
         assert!(super::INDEX_HTML.contains("id=\"baSettingsBtn\""));
         assert!(super::BA_SETTINGS_JS.contains("window.BloraSettings"));
         assert!(super::BA_SETTINGS_JS.contains("✦"));
         assert!(super::BA_SETTINGS_CSS.contains(".ba-settings-shell"));
+        assert!(super::BA_GROUP_JS.contains("window.BloraGroup"));
+        assert!(super::BA_GROUP_JS.contains("/api/channels/qq/status"));
+        assert!(super::BA_GROUP_CSS.contains(".ba-group-page"));
         assert!(super::BLORA_AGENT_JS.contains("command === 'channels'"));
         assert!(super::BLORA_AGENT_JS.contains("command === 'settings'"));
     }

@@ -37,6 +37,6 @@ pub(super) fn offered_in(mode: Mode, name: &str) -> bool {
                 | "computer"
                 | "subagent"
         ),
-        Mode::Agent => name != "generate_image",
+        Mode::Agent | Mode::Group => name != "generate_image",
     }
 }

@@ -4,9 +4,10 @@
 //! IM channel management, pairing, and onboarding endpoints on the daemon.
 
 use super::{DaemonClient, DaemonClientError, encode_query_component};
+use blora_storage::{GroupMessageRecord, GroupWakeLogRecord};
 use blora_types::channels::{
-    ChannelConfig, ChannelStatusInfo, GroupAuthView, GroupSnapshot, PairingSnapshot,
-    QrLoginStartResponse, QrLoginStatusResponse,
+    ChannelConfig, ChannelStatusInfo, GroupAuthView, GroupSettingsPatch, GroupSnapshot,
+    PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
 };
 use serde_json::Value;
 
@@ -230,5 +231,95 @@ impl DaemonClient {
                 "groupId": group_id,
             }),
         )
+    }
+
+    pub fn channels_group_settings(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        patch: &GroupSettingsPatch,
+    ) -> Result<GroupAuthView, DaemonClientError> {
+        require_channels_capability(self)?;
+        let mut body = serde_json::to_value(patch).unwrap_or(Value::Null);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("channelId".to_owned(), Value::String(channel_id.to_owned()));
+            obj.insert("groupId".to_owned(), Value::String(group_id.to_owned()));
+        }
+        self.post_json("/api/channels/groups/settings", &body)
+    }
+
+    pub fn channels_group_timeline(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<Vec<GroupMessageRecord>, DaemonClientError> {
+        require_channels_capability(self)?;
+        let mut path = format!(
+            "/api/channels/groups/timeline?channelId={}&groupId={}&limit={}",
+            encode_query_component(channel_id),
+            encode_query_component(group_id),
+            limit
+        );
+        if let Some(before) = before_seq {
+            path.push_str(&format!("&beforeSeq={before}"));
+        }
+        let value: Value = self.get_json(&path)?;
+        let items = value
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect())
+    }
+
+    pub fn channels_group_clear_timeline(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+    ) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/groups/timeline/clear",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "groupId": group_id,
+            }),
+        )
+    }
+
+    pub fn channels_group_wake_logs(
+        &self,
+        channel_id: Option<&str>,
+        group_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<GroupWakeLogRecord>, DaemonClientError> {
+        require_channels_capability(self)?;
+        let mut path = format!("/api/channels/groups/wake-logs?limit={limit}");
+        if let Some(channel) = channel_id {
+            path.push_str(&format!("&channelId={}", encode_query_component(channel)));
+        }
+        if let Some(group) = group_id {
+            path.push_str(&format!("&groupId={}", encode_query_component(group)));
+        }
+        let value: Value = self.get_json(&path)?;
+        let items = value
+            .get("logs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect())
+    }
+
+    pub fn channels_qq_status(&self) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.get_json("/api/channels/qq/status")
     }
 }

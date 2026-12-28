@@ -41,7 +41,7 @@ impl Runtime {
                 })
                 .collect();
         for declaration in
-            self.host_tool_declarations(options, options.read_only || plan_mode, plan_mode)
+            self.host_tool_declarations(options, options.read_only || plan_mode, plan_mode, mode)
         {
             let read_only = self
                 .custom_tools

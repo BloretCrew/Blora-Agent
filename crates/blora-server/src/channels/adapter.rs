@@ -62,6 +62,9 @@ impl InboundMessage {
 #[derive(Clone, Debug)]
 pub enum ChannelEvent {
     Message(InboundMessage),
+    /// Non-mentioned group message observed from a platform that supports
+    /// full group message delivery (e.g. QQ `GROUP_MESSAGE_CREATE`).
+    GroupObserved(InboundMessage),
     ApprovalDecision {
         channel_id: String,
         approval_id: String,
@@ -70,9 +73,22 @@ pub enum ChannelEvent {
     },
 }
 
+/// Extra context for rich outbound rendering (mentions, media paths, workspace bounds).
+#[derive(Clone, Debug, Default)]
+pub struct SendOptions {
+    /// Whether `<@all>` may be rendered as a platform at-everyone tag.
+    pub allow_at_all: bool,
+    /// Session workspace used to resolve local media paths in Markdown.
+    pub workspace: Option<std::path::PathBuf>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SendReceipt {
     pub message_id: Option<String>,
+    /// Human-readable notes about fallbacks/degradations applied while sending.
+    pub degraded: Vec<String>,
+    /// Non-fatal per-segment failures (e.g. media upload failed and degraded to text).
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +217,18 @@ pub trait ChannelAdapter: Send + Sync {
         text: &'a str,
         reply_to: Option<&'a str>,
     ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>>;
+
+    /// Send text with extra rich-rendering options. Platforms with a rich outbound
+    /// pipeline override this; the default forwards to `send_text`.
+    fn send_text_with_options<'a>(
+        &'a self,
+        target: &'a ChatTarget,
+        text: &'a str,
+        reply_to: Option<&'a str>,
+        _options: &'a SendOptions,
+    ) -> BoxFuture<'a, Result<SendReceipt, AdapterError>> {
+        self.send_text(target, text, reply_to)
+    }
 
     /// Best-effort lookup of a human-readable sender nickname when the event only
     /// carried an opaque openid. Cached by platform implementations.

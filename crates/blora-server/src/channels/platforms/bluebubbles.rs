@@ -661,7 +661,7 @@ impl ChannelAdapter for BlueBubblesAdapter {
             .await
             .map_err(|e| AdapterError::retryable(format!("BlueBubbles 发送任务异常: {e}")))?;
             match result {
-                Ok(_) => Ok(SendReceipt { message_id: None }),
+                Ok(_) => Ok(SendReceipt::default()),
                 Err(err) => Err(AdapterError::retryable(err)),
             }
         })
