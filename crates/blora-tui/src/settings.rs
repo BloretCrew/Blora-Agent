@@ -20,6 +20,122 @@ pub(crate) const NEW_SESSION_PAGE: usize = 7;
 pub(crate) const GROUP_SETTINGS_PAGE: usize = 8;
 pub(crate) const NEW_SESSION_ROWS: usize = 4;
 
+/// Visual grouping used by the settings sidebar and narrow-screen tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsGroup {
+    Preferences,
+    Model,
+    Services,
+}
+
+impl SettingsGroup {
+    pub(crate) const ALL: [Self; 3] = [Self::Preferences, Self::Model, Self::Services];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Preferences => "偏好",
+            Self::Model => "模型与能力",
+            Self::Services => "服务与连接",
+        }
+    }
+}
+
+/// Single source of truth for settings page navigation and page headers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SettingsPageMeta {
+    pub index: usize,
+    pub group: SettingsGroup,
+    pub icon: &'static str,
+    pub title: &'static str,
+    pub short_title: &'static str,
+    pub subtitle: &'static str,
+}
+
+pub(crate) const SETTINGS_PAGES: [SettingsPageMeta; SETTINGS_PAGE_COUNT] = [
+    SettingsPageMeta {
+        index: 0,
+        group: SettingsGroup::Preferences,
+        icon: "◈",
+        title: "通用",
+        short_title: "通用",
+        subtitle: "权限、工具显示与首次引导",
+    },
+    SettingsPageMeta {
+        index: 1,
+        group: SettingsGroup::Preferences,
+        icon: "◐",
+        title: "外观",
+        short_title: "外观",
+        subtitle: "主题配色、动效与界面布局",
+    },
+    SettingsPageMeta {
+        index: 2,
+        group: SettingsGroup::Model,
+        icon: "◇",
+        title: "模型与内核",
+        short_title: "模型",
+        subtitle: "当前供应商、模型与上下文窗口",
+    },
+    SettingsPageMeta {
+        index: 3,
+        group: SettingsGroup::Services,
+        icon: "⚙",
+        title: "Daemon",
+        short_title: "Daemon",
+        subtitle: "守护进程状态、控制与影子评估",
+    },
+    SettingsPageMeta {
+        index: 4,
+        group: SettingsGroup::Model,
+        icon: "⌁",
+        title: "联网访问",
+        short_title: "联网",
+        subtitle: "当前会话的网页搜索、读取与诊断",
+    },
+    SettingsPageMeta {
+        index: 5,
+        group: SettingsGroup::Services,
+        icon: "⇄",
+        title: "远程访问",
+        short_title: "网络",
+        subtitle: "Daemon 监听范围、鉴权与局域网登录",
+    },
+    SettingsPageMeta {
+        index: 6,
+        group: SettingsGroup::Services,
+        icon: "✉",
+        title: "消息渠道",
+        short_title: "渠道",
+        subtitle: "微信、飞书、企微、iMessage 与 QQ 渠道",
+    },
+    SettingsPageMeta {
+        index: 7,
+        group: SettingsGroup::Preferences,
+        icon: "✦",
+        title: "新对话默认",
+        short_title: "新对话",
+        subtitle: "新建对话时自动应用的模型、模式与权限",
+    },
+    SettingsPageMeta {
+        index: 8,
+        group: SettingsGroup::Services,
+        icon: "☰",
+        title: "群聊",
+        short_title: "群聊",
+        subtitle: "QQ 群聊监控、群配置与唤醒日志",
+    },
+];
+
+pub(crate) fn page_meta(page: usize) -> &'static SettingsPageMeta {
+    SETTINGS_PAGES.get(page).unwrap_or(&SETTINGS_PAGES[0])
+}
+
+pub(crate) fn group_pages(group: SettingsGroup) -> impl Iterator<Item = &'static SettingsPageMeta> {
+    SETTINGS_PAGES
+        .iter()
+        .filter(move |meta| meta.group == group)
+}
+
 const NEW_SESSION_MODES: [&str; 6] = ["", "code", "work", "agent", "imagine", "group"];
 const NEW_SESSION_PERMISSIONS: [&str; 6] = [
     "",

@@ -62,6 +62,7 @@ pub(crate) use permission_dialog::{PermissionAction, PermissionDialog};
 mod question_dialog;
 mod session_dialogs;
 mod session_picker;
+mod settings_page;
 pub(super) use session_picker::{render_folder_picker, render_project_picker};
 mod channels_dialog;
 mod connect_dialog;

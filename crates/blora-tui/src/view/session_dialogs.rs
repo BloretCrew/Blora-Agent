@@ -248,468 +248,99 @@ fn render_settings_body(
     hits: &mut HitMap,
 ) {
     if let Some(tabs) = tabs {
-        let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-        let pages = [
-            "常规",
-            "外观",
-            native_settings.as_str(),
-            "Daemon",
-            "联网",
-            "网络",
-            "渠道",
-            "新对话",
-            "群聊",
-        ];
-        debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
-        let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
-        let visible_pages: Vec<(usize, &str)> = pages
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
-            .map(|(index, label)| (index, *label))
-            .collect();
-        let tab_width = (tabs.width / visible_pages.len().max(1) as u16).max(1);
-        for (pos, (index, label)) in visible_pages.iter().enumerate() {
-            let rect = Rect {
-                x: tabs.x + tab_width * pos as u16,
-                y: tabs.y,
-                width: if pos + 1 == visible_pages.len() {
-                    tabs.width.saturating_sub(tab_width * pos as u16)
-                } else {
-                    tab_width
-                },
-                height: tabs.height,
-            };
-            hits.settings_tabs.push((rect, *index));
-            let selected = *index == dialog.page;
-            let tab_hovered = model
-                .pointer
-                .is_some_and(|(col, row)| contains(rect, col, row));
-            let fill = if selected {
-                theme.bg_select
-            } else if tab_hovered {
-                liquid::mix(theme.bg_raised, theme.bg_select, 0.5)
-            } else {
-                theme.bg_raised
-            };
-            let style = if selected {
-                theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
-            } else {
-                theme.fg(theme.text_dim).bg(fill)
-            };
-            let marker = if selected { "▸ " } else { "  " };
-            let label_width = label.width() + marker.width();
-            let pad = usize::from(rect.width).saturating_sub(label_width) / 2;
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" ".repeat(pad), style),
-                    Span::styled(marker, theme.fg(theme.accent).bg(fill)),
-                    Span::styled((*label).to_owned(), style),
-                ]))
-                .style(Style::default().bg(fill)),
-                rect,
+        super::settings_page::render_settings_tabs(frame, tabs, model, dialog, theme, hits);
+    }
+    let hint_text = match dialog.page {
+        crate::settings::CHANNELS_SETTINGS_PAGE => {
+            crate::view::render_channels_settings(
+                frame,
+                body,
+                &dialog.channels,
+                model.pointer,
+                theme,
+                model.tick,
+                hits,
             );
+            crate::channels_wizard::channels_hint(dialog)
         }
-    }
-    if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
-        crate::view::render_channels_settings(
-            frame,
-            body,
-            &dialog.channels,
-            model.pointer,
-            theme,
-            model.tick,
-            hits,
-        );
-        render_settings_hint(
-            frame,
-            hint,
-            crate::channels_wizard::channels_hint(dialog),
-            theme,
-        );
-        return;
-    }
-    if dialog.page == crate::settings::GROUP_SETTINGS_PAGE {
-        crate::view::render_group_settings(
-            frame,
-            body,
-            &dialog.channels,
-            model.pointer,
-            theme,
-            model.tick,
-            hits,
-        );
-        render_settings_hint(
-            frame,
-            hint,
-            crate::channels_wizard::group_hint(dialog),
-            theme,
-        );
-        return;
-    }
-    if dialog.page == crate::settings::NEW_SESSION_PAGE {
-        render_new_session_group(frame, body, hint, model, dialog, theme, hits);
-        return;
-    }
-    let permission_name = i18n::permission_name(model.permission_mode);
-    let permission_label = i18n::tr("dialog.permission", "权限模式");
-    let context_label = match blora_catalog::context_limit(model.model) {
-        Some(limit) if limit > 0 => format!("{}K", limit / 1000),
-        _ => "自动".to_owned(),
-    };
-    let bool_label = |enabled: bool| {
-        if enabled {
-            "开启".to_owned()
-        } else {
-            "关闭".to_owned()
+        crate::settings::GROUP_SETTINGS_PAGE => {
+            crate::view::render_group_settings(
+                frame,
+                body,
+                &dialog.channels,
+                model.pointer,
+                theme,
+                model.tick,
+                hits,
+            );
+            crate::channels_wizard::group_hint(dialog)
         }
-    };
-    let rows: Vec<(String, String)> = match dialog.page {
-        0 => vec![
-            (permission_label.to_owned(), permission_name.clone()),
-            ("隐藏工具调用".to_owned(), bool_label(model.hide_tools)),
-            ("确认提示".to_owned(), "始终显示".to_owned()),
-            ("终端标题".to_owned(), "启用".to_owned()),
-            ("首次使用引导".to_owned(), "打开".to_owned()),
-        ],
-        1 => vec![
-            ("主题".to_owned(), model.theme_name().to_owned()),
-            ("配色模式".to_owned(), theme::scheme().as_str().to_owned()),
-            (
-                "减少编辑器动画".to_owned(),
-                bool_label(model.right_panel.is_some_and(|panel| panel.reduce_motion)),
-            ),
-            ("界面语言".to_owned(), "简体中文".to_owned()),
-            ("消息角色标记".to_owned(), bool_label(model.message_roles)),
-            (
-                "专注模式 (收起侧栏)".to_owned(),
-                bool_label(crate::settings::focus_mode()),
-            ),
-            (
-                "用户消息底色".to_owned(),
-                bool_label(crate::settings::user_message_tint()),
-            ),
-            (
-                "Markdown 块间距".to_owned(),
-                bool_label(crate::settings::markdown_block_spacing()),
-            ),
-            (
-                "隐藏空会话".to_owned(),
-                bool_label(crate::settings::hide_empty_sessions()),
-            ),
-            (
-                "信息栏进度条".to_owned(),
-                bool_label(crate::settings::info_panel_bars()),
-            ),
-        ],
-        2 => vec![
-            (
-                "供应商".to_owned(),
-                if model.provider.is_empty() {
-                    "默认".to_owned()
-                } else {
-                    model.provider.to_owned()
-                },
-            ),
-            (
-                "模型".to_owned(),
-                if model.model.is_empty() {
-                    "默认".to_owned()
-                } else {
-                    model.model.to_owned()
-                },
-            ),
-            ("上下文窗口".to_owned(), context_label.clone()),
-            ("响应方式".to_owned(), "流式".to_owned()),
-        ],
-        crate::web_settings::PAGE => dialog.web_rows(model.tick),
-        crate::network_settings::PAGE => dialog.network_rows(model.tick),
+        crate::settings::NEW_SESSION_PAGE => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            "↑↓ 选择 · Enter 打开模型选择 / 重置 · ←→ 修改运行模式与权限 · Tab 切换分类 · Esc 返回"
+        }
+        crate::web_settings::PAGE => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            web_settings_hint(dialog)
+        }
+        crate::network_settings::PAGE => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            network_settings_hint(dialog)
+        }
+        crate::settings::SETTINGS_DAEMON_PAGE => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            daemon_settings_hint(dialog)
+        }
+        2 => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            "↑↓ 选择 · ← 重置供应商/模型 · Tab 切换分类 · Esc 返回对话"
+        }
         _ => {
-            let daemon = &dialog.daemon;
-            let status = if let Some(error) = &daemon.error {
-                format!("错误：{error}")
-            } else if daemon.loading {
-                "读取中…".to_owned()
-            } else if daemon.available {
-                "运行中".to_owned()
-            } else {
-                "未连接（本地模式）".to_owned()
-            };
-            let endpoint = if daemon.endpoint.is_empty() {
-                "-".to_owned()
-            } else {
-                daemon.endpoint.clone()
-            };
-            let listen_value = if daemon.bind_address.is_empty() {
-                endpoint
-            } else {
-                let scope = if daemon.listen_scope == "lan" {
-                    if daemon.auth_required {
-                        "局域网 · 鉴权"
-                    } else {
-                        "局域网"
-                    }
-                } else {
-                    "仅本机"
-                };
-                format!("{} · {scope}", daemon.bind_address)
-            };
-            let action = |row: usize| {
-                if !daemon.available {
-                    "不可用".to_owned()
-                } else if daemon.loading {
-                    "处理中…".to_owned()
-                } else if dialog.daemon_confirm == Some(row) {
-                    "再次 Enter 确认".to_owned()
-                } else {
-                    "Enter 执行".to_owned()
-                }
-            };
-            let shadow = if daemon.permission_shadow_evaluation {
-                "开启"
-            } else {
-                "关闭"
-            };
-            let rows = vec![
-                ("Daemon 状态".to_owned(), status),
-                ("监听地址".to_owned(), listen_value),
-                ("活动运行".to_owned(), daemon.active_runs.to_string()),
-                ("等待处理".to_owned(), daemon.waiting_sessions.to_string()),
-                (
-                    "中断请求".to_owned(),
-                    daemon.interrupted_requests.to_string(),
-                ),
-                (
-                    "影子评估（只记录）".to_owned(),
-                    format!("{} · ←/→ 标注最近记录", shadow),
-                ),
-                ("刷新状态".to_owned(), action(6)),
-                ("重启 Daemon".to_owned(), action(7)),
-                ("停止 Daemon".to_owned(), action(8)),
-                ("强制停止（取消运行）".to_owned(), action(9)),
-            ];
-            rows
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            "↑↓ 选择 · ←→ 修改 · Enter 确认 · Tab 切换分类 · Esc 返回对话"
         }
-    };
-    let mut rows = rows;
-    if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
-        for record in dialog.daemon.shadow_evaluations.iter().take(3) {
-            let label = record.human_verdict.as_deref().unwrap_or("未标注");
-            rows.push((
-                format!(
-                    "影子 {} {} · 人工 {}",
-                    record.capability, record.shadow_verdict, label
-                ),
-                format!(
-                    "←/→ · {} · {}ms · v{} · {}",
-                    record.model, record.elapsed_ms, record.policy_version, record.created_at
-                ),
-            ));
-        }
-    }
-    let total = rows.len();
-    let visible = usize::from(body.height).max(1).min(total.max(1));
-    let offset = catalog_window_offset(dialog.selected, visible, total);
-    let rows_area = split_n_rows(body, visible as u16);
-    for (position, (index, (label, value))) in rows
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(visible)
-        .enumerate()
-    {
-        let rect = rows_area[position];
-        let selected = index == dialog.selected;
-        let hovered = model
-            .pointer
-            .is_some_and(|(col, row)| contains(rect, col, row));
-        let style = if selected || hovered {
-            theme.base().bg(theme.bg_select)
-        } else {
-            theme.base()
-        };
-        let (val_display, val_style) = match value.as_str() {
-            "开启" => (
-                "● 开启".to_owned(),
-                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
-            ),
-            "关闭" => ("○ 关闭".to_owned(), theme.mute()),
-            "运行中" => (
-                "● 运行中".to_owned(),
-                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
-            ),
-            "不可用" | "未连接（本地模式）" => (value.clone(), theme.mute()),
-            value if value.starts_with("错误") => (value.to_owned(), theme.fg(theme.rose)),
-            other => (other.to_owned(), theme.fg(theme.sage)),
-        };
-        let mut spans = vec![
-            Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
-            Span::styled(pad_right(label, 16), theme.fg(theme.text)),
-            Span::styled(val_display, val_style),
-        ];
-        if selected {
-            let suffix = match (dialog.page, index) {
-                (0, 0..=1) | (1, 0..=2 | 4..=9) => Some("  ‹ ›"),
-                (crate::web_settings::PAGE, 0..=4) if matches!(dialog.web_status, Some(Ok(_))) => {
-                    Some("  ‹ ›")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::PORT)
-                    if dialog.port_editing() =>
-                {
-                    Some("  Enter 确认")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::PORT)
-                    if dialog.daemon.available =>
-                {
-                    Some("  ‹ › / 数字输入")
-                }
-                (crate::network_settings::PAGE, 0 | 2 | 3) if dialog.daemon.available => {
-                    Some("  ‹ ›")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::TOKEN)
-                    if dialog.daemon.available =>
-                {
-                    Some("  Enter 显示/隐藏")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::ROTATE)
-                    if dialog.daemon.available =>
-                {
-                    Some("  Enter 切换")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::SAVE)
-                    if dialog.network_dirty() =>
-                {
-                    Some("  Enter 保存")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::RESTART)
-                    if dialog.daemon.available =>
-                {
-                    Some("  Enter 重启")
-                }
-                (crate::network_settings::PAGE, crate::network_settings::PAIRING)
-                    if dialog.daemon.available =>
-                {
-                    Some("  Enter 生成")
-                }
-                (
-                    crate::network_settings::PAGE,
-                    crate::network_settings::LAN_SESSIONS | crate::network_settings::RATE_STATUS,
-                ) if dialog.daemon.available => Some("  Enter 执行"),
-                (0, 4) => Some("  Enter ↗"),
-                (2, 0..=1) if value != "默认" => Some("  ← 重置"),
-                (3, 5) if dialog.daemon.available => Some("  Enter"),
-                (3, 6..=9) if dialog.daemon.available => Some("  Enter"),
-                (3, 10..=12) if dialog.daemon.available => Some("  ←→ 标注"),
-                _ => None,
-            };
-            if let Some(suffix) = suffix {
-                spans.push(Span::styled(suffix, theme.mute()));
-            }
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
-        hits.settings_rows.push((rect, index));
-    }
-    let hint_text = if dialog.page == crate::web_settings::PAGE {
-        if dialog.web_dirty() {
-            "←→ 修改 · Enter 保存到当前工作区 · Esc 撤销"
-        } else if dialog.selected == 4 {
-            "自动模式允许将查询发给备用服务 · ←→ 修改"
-        } else {
-            "↑↓ 选择 · ←→ 修改 · Enter 保存 · Tab 切换 · Esc 返回"
-        }
-    } else if dialog.page == crate::network_settings::PAGE {
-        if !dialog.daemon.available {
-            "网络设置仅在连接 Daemon 时可用 · Tab 切换分类 · Esc 返回"
-        } else if dialog.network_editor.saving {
-            "正在保存网络设置"
-        } else if dialog.port_editing() {
-            "输入端口 1024–65535（回环可 0）· Enter 确认 · Esc 取消输入"
-        } else if dialog.network_dirty() {
-            "←→ 修改 · Enter 保存到 Daemon · Esc 撤销"
-        } else {
-            "↑↓ 选择 · ←→/数字改端口 · Enter 操作 · Tab 切换 · Esc 返回"
-        }
-    } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
-        if dialog.daemon_confirm.is_some() {
-            "再次 Enter 确认操作 · Esc 取消"
-        } else if dialog.daemon.available {
-            "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切换分类 · Esc 返回"
-        } else {
-            "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
-        }
-    } else {
-        "↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话"
     };
     render_settings_hint(frame, hint, hint_text, theme);
 }
 
-fn render_new_session_group(
-    frame: &mut Frame<'_>,
-    body: Rect,
-    hint: Rect,
-    model: &FrameModel<'_>,
-    dialog: &SettingsDialog,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    if body.height == 0 || body.width == 0 {
-        return;
+fn web_settings_hint(dialog: &SettingsDialog) -> &'static str {
+    if dialog.web_dirty() {
+        "←→ 修改 · Enter 保存到当前工作区 · Esc 撤销"
+    } else if dialog.selected == 4 {
+        "自动模式允许将查询发给备用服务 · ←→ 修改"
+    } else {
+        "↑↓ 选择 · ←→ 修改 · Enter 保存 · Tab 切换 · Esc 返回"
     }
-    let header = Rect::new(body.x, body.y, body.width, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "开启新对话时",
-                theme.fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  新建对话时自动应用以下默认值", theme.mute()),
-        ])),
-        header,
-    );
-    let ns = &dialog.new_session;
-    let rows = [
-        ("默认模型", ns.model_display()),
-        ("运行模式", ns.mode_display()),
-        ("权限模式", ns.permission_display()),
-        ("恢复跟随默认", "清空以上三项覆盖".to_owned()),
-    ];
-    for (index, (label, value)) in rows.iter().enumerate() {
-        let y = body.y + 1 + index as u16;
-        if y >= body.bottom() {
-            break;
-        }
-        let rect = Rect::new(body.x, y, body.width, 1);
-        let selected = index == dialog.selected;
-        let hovered = model
-            .pointer
-            .is_some_and(|(col, row)| contains(rect, col, row));
-        let style = if selected || hovered {
-            theme.base().bg(theme.bg_select)
-        } else {
-            theme.base()
-        };
-        let mut spans = vec![
-            Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
-            Span::styled(pad_right(label, 16), theme.fg(theme.text)),
-            Span::styled(value.clone(), theme.fg(theme.sage)),
-        ];
-        if selected {
-            let suffix = match index {
-                0 => "  Enter 选择模型",
-                1 | 2 => "  ‹ ›",
-                3 => "  Enter 重置",
-                _ => "",
-            };
-            spans.push(Span::styled(suffix, theme.mute()));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
-        hits.settings_rows.push((rect, index));
+}
+
+fn network_settings_hint(dialog: &SettingsDialog) -> &'static str {
+    if !dialog.daemon.available {
+        "网络设置仅在连接 Daemon 时可用 · Tab 切换分类 · Esc 返回"
+    } else if dialog.network_editor.saving {
+        "正在保存网络设置"
+    } else if dialog.port_editing() {
+        "输入端口 1024–65535（回环可 0）· Enter 确认 · Esc 取消输入"
+    } else if dialog.network_dirty() {
+        "←→ 修改 · Enter 保存到 Daemon · Esc 撤销"
+    } else {
+        "↑↓ 选择 · ←→/数字改端口 · Enter 操作 · Tab 切换 · Esc 返回"
     }
-    let hint_text = "↑↓ 选择 · Enter 打开模型选择 / 修改 / 重置 · ←→ 修改运行模式与权限 · Tab 切换分类 · Esc 返回";
-    render_settings_hint(frame, hint, hint_text, theme);
+}
+
+fn daemon_settings_hint(dialog: &SettingsDialog) -> &'static str {
+    if dialog.daemon_confirm.is_some() {
+        "再次 Enter 确认操作 · Esc 取消"
+    } else if dialog.daemon.available {
+        "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切换分类 · Esc 返回"
+    } else {
+        "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
+    }
 }
 
 fn render_settings_hint(frame: &mut Frame<'_>, hint: Rect, hint_text: &str, theme: &Theme) {
+    if hint.width == 0 || hint.height == 0 {
+        return;
+    }
     let hint_width = hint_text.width();
     let hint_pad = usize::from(hint.width).saturating_sub(hint_width) / 2;
     let line = if usize::from(hint.width) < hint_width {
@@ -764,46 +395,36 @@ pub(crate) fn render_settings_page_with_options(
         area.width.saturating_sub(4),
         area.height.saturating_sub(2),
     );
-    let [title, gap, tabs, rule, body, hint] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    let _ = gap;
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("设置", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-            Span::styled("  ·  主对话", theme.mute()),
-        ])),
-        title,
+    if inner.width < 4 || inner.height < 2 {
+        return hits;
+    }
+    let header = Rect::new(inner.x, inner.y, inner.width, 1);
+    let compact = inner.height < 4;
+    let tabs_height = u16::from(show_tabs && !compact);
+    let hint_height = u16::from(!compact);
+    let body_height = inner
+        .height
+        .saturating_sub(1 + tabs_height + hint_height)
+        .max(1);
+    let mut y = inner.y.saturating_add(1);
+    let tabs = (tabs_height > 0).then(|| {
+        let rect = Rect::new(inner.x, y, inner.width, 1);
+        y = y.saturating_add(1);
+        rect
+    });
+    let body = Rect::new(
+        inner.x,
+        y,
+        inner.width,
+        body_height.min(inner.bottom().saturating_sub(y)),
     );
-    frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.mute()),
-        rule,
-    );
-    let body = if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE
-        || dialog.page == crate::settings::GROUP_SETTINGS_PAGE
-    {
-        body
+    let hint = if hint_height > 0 {
+        Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1)
     } else {
-        let rows = crate::settings::settings_page_len(dialog.page) as u16
-            + u16::from(dialog.page == crate::settings::NEW_SESSION_PAGE);
-        Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1))
+        Rect::default()
     };
-    render_settings_body(
-        frame,
-        show_tabs.then_some(tabs),
-        body,
-        hint,
-        model,
-        dialog,
-        theme,
-        &mut hits,
-    );
+    super::settings_page::render_page_header(frame, header, model, dialog, theme);
+    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
     hits
 }
 
@@ -819,14 +440,13 @@ pub fn render_settings_dialog(
         return hits;
     };
     let inner = paint_dialog_frame(frame, modal, "设置", model.pointer, theme, &mut hits);
-    if dialog.minimized {
+    if dialog.minimized || inner.height == 0 {
         return hits;
     }
-    let [_, tabs, _, body, hint] = Layout::vertical([
+    let [header, tabs, body, hint] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(4),
+        Constraint::Min(3),
         Constraint::Length(1),
     ])
     .areas(inner);
@@ -836,6 +456,13 @@ pub fn render_settings_dialog(
         body.width.saturating_sub(2),
         body.height,
     );
+    let hint = Rect::new(
+        hint.x.saturating_add(1),
+        hint.y,
+        hint.width.saturating_sub(2),
+        hint.height,
+    );
+    super::settings_page::render_page_header(frame, header, model, dialog, theme);
     render_settings_body(
         frame,
         Some(tabs),

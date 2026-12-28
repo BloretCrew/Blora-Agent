@@ -6,6 +6,7 @@
 use super::*;
 use ratatui::widgets::Paragraph;
 use std::path::Path;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidebarCacheKey {
@@ -1038,45 +1039,75 @@ fn render_settings_sidebar(
         theme,
         hits,
     );
-    let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = [
-        "常规",
-        "外观",
-        native_settings.as_str(),
-        "Daemon",
-        "联网",
-        "网络",
-        "渠道",
-        "新对话",
-        "群聊",
-    ];
-    debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
-    let visible_pages: Vec<(usize, &str)> = pages
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
-        .map(|(index, label)| (index, *label))
-        .collect();
-    for (position, (index, label)) in visible_pages.iter().enumerate() {
-        let y = 5 + position as u16;
-        if y + 3 >= area.height {
+    let mut y = 5u16;
+    for group in crate::settings::SettingsGroup::ALL {
+        let pages: Vec<&'static crate::settings::SettingsPageMeta> =
+            crate::settings::group_pages(group)
+                .filter(|meta| meta.index != crate::settings::GROUP_SETTINGS_PAGE || group_visible)
+                .collect();
+        if pages.is_empty() {
+            continue;
+        }
+        if y + 2 >= area.height {
             break;
         }
-        let rect = row(y);
-        sidebar_row(
-            frame,
-            rect,
-            label,
-            Some(Hit::SettingsTab(*index)),
-            *index == dialog.page,
-            model,
-            theme,
-            hits,
+        render_settings_group_header(frame, row(y), group.title(), theme);
+        y += 1;
+        for meta in pages {
+            if y + 2 >= area.height {
+                break;
+            }
+            let rect = row(y);
+            let label = format!("{} {}", meta.icon, meta.title);
+            sidebar_row(
+                frame,
+                rect,
+                &label,
+                Some(Hit::SettingsTab(meta.index)),
+                meta.index == dialog.page,
+                model,
+                theme,
+                hits,
+            );
+            hits.settings_tabs.push((rect, meta.index));
+            y += 1;
+        }
+    }
+    let footer_y = area.height.saturating_sub(2);
+    if y < footer_y && area.height >= 20 {
+        let status = if dialog.daemon.available {
+            "Daemon 已连接"
+        } else {
+            "本地模式"
+        };
+        let text = format!("{} · {status}", crate::theme::palette().name_zh());
+        frame.render_widget(
+            Paragraph::new(ellipsize(&text, usize::from(area.width.saturating_sub(3))))
+                .style(theme.mute()),
+            row(footer_y),
         );
-        hits.settings_tabs.push((rect, *index));
     }
     render_sidebar_user(frame, area, model, theme);
+}
+
+fn render_settings_group_header(frame: &mut Frame<'_>, rect: Rect, title: &str, theme: &Theme) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let prefix = format!("─ {title} ");
+    let remaining = usize::from(rect.width).saturating_sub(prefix.width() + 1);
+    let mut spans = vec![Span::styled(
+        prefix,
+        theme.fg(theme.text_mute).add_modifier(Modifier::BOLD),
+    )];
+    if remaining > 0 {
+        spans.push(Span::styled(
+            "─".repeat(remaining),
+            theme.fg(theme.hairline),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.base()), rect);
 }
 
 fn render_sidebar_user(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, theme: &Theme) {
