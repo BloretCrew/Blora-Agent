@@ -7,6 +7,7 @@ mod crewrouter;
 mod files;
 mod git_api;
 mod git_status;
+mod github_workflow;
 mod harnesses;
 mod path_policy;
 mod projects;

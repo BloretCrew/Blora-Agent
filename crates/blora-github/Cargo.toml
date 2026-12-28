@@ -8,6 +8,7 @@ authors.workspace = true
 description = "GitHub Actions entry for Blora Agent."
 
 [dependencies]
+blora-crewrouter.workspace = true
 chrono.workspace = true
 base64.workspace = true
 ring.workspace = true

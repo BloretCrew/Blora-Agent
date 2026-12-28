@@ -2997,6 +2997,16 @@
             <div class="ba-connect-actions" data-connect-remote-actions></div>
             <div class="ba-connect-panel" data-connect-remote-panel hidden></div>
           </section>
+          <section class="ba-connect-card" data-connect-github-section>
+            <div class="ba-connect-card__head"><strong>${t('GitHub Actions 集成')}</strong></div>
+            <div class="ba-connect-status" data-connect-github-status role="status">${t('未检查工作流文件（.github/workflows/blora.yml）')}</div>
+            <p class="ba-connect-hint">${t('在当前工作区生成 blora github install 等价的工作流：支持 CrewRouter OIDC（免仓库 Secret，10 分钟令牌自动续期）或仓库 API Key 模式。')}</p>
+            <div class="ba-connect-actions">
+              <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-gh-act="toggle">${t('配置 GitHub 工作流')}</button>
+              <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-gh-act="reload">${t('重新读取')}</button>
+            </div>
+            <div class="ba-connect-panel" data-connect-github-panel hidden></div>
+          </section>
         </div>`,
         footer: `<button type="button" class="blora-button" data-variant="outline" data-connect-close>${t('关闭')}</button>`,
       });
@@ -3480,6 +3490,225 @@
         form.querySelector('[data-pair-code]')?.focus();
       };
 
+      const githubState = { loaded: false, exists: false, yaml: '', instructions: '', open: false };
+      const ghQuery = () => {
+        const id = this.localDaemonSessionId?.() || '';
+        return id ? `?session=${encodeURIComponent(id)}` : '';
+      };
+      const renderGithubStatus = (busy = false) => {
+        const host = q('[data-connect-github-status]');
+        if (!host) return;
+        if (busy) {
+          host.innerHTML = `<span data-connect-star>${bloraStar(starTick)}</span> ${escape(t('正在处理 GitHub 工作流…'))}`;
+          return;
+        }
+        host.textContent = githubState.loaded
+          ? (githubState.exists
+            ? t('已存在 .github/workflows/blora.yml（再次写入需确认覆盖）')
+            : t('尚未写入 .github/workflows/blora.yml'))
+          : t('未检查工作流文件（.github/workflows/blora.yml）');
+      };
+      const collectGithubBody = (force = false) => {
+        const panel = q('[data-connect-github-panel]');
+        const val = key => panel?.querySelector(`[data-gh-field="${key}"]`)?.value?.trim() || '';
+        return {
+          mode: val('mode') || 'crewrouter-oidc',
+          crewrouter_base_url: val('crewrouter_base_url'),
+          provider: val('provider'),
+          model: val('model'),
+          permission: val('permission') || 'auto',
+          mentions: val('mentions'),
+          force,
+        };
+      };
+      const renderGithubPanel = config => {
+        const panel = q('[data-connect-github-panel]');
+        if (!panel) return;
+        const cfg = config || {};
+        const mode = cfg.mode || 'crewrouter-oidc';
+        panel.innerHTML = `<form class="ba-connect-form" data-gh-form>
+          <div class="form-group">
+            <label>${t('鉴权模式')}</label>
+            <select class="blora-input input" data-gh-field="mode">
+              <option value="crewrouter-oidc"${mode === 'crewrouter-oidc' ? ' selected' : ''}>CrewRouter OIDC（推荐，免 Secret）</option>
+              <option value="api-key"${mode === 'api-key' ? ' selected' : ''}>仓库 API Key（GitHub Secret）</option>
+            </select>
+          </div>
+          <div class="form-group" data-gh-oidc-group>
+            <label>${t('CrewRouter 服务地址（留空则使用当前模型接入地址）')}</label>
+            <input class="blora-input input" type="url" data-gh-field="crewrouter_base_url" value="${escape(cfg.crewrouter_base_url || model.base_url || '')}" placeholder="${escape(defaultServer())}">
+          </div>
+          <div class="form-group" data-gh-provider-group hidden>
+            <label>${t('模型供应商 ID（api-key 模式必填，如 openai / anthropic）')}</label>
+            <input class="blora-input input" data-gh-field="provider" value="${escape(cfg.provider || '')}" placeholder="openai">
+          </div>
+          <div class="form-group">
+            <label>${t('模型（可选）')}</label>
+            <input class="blora-input input" data-gh-field="model" value="${escape(cfg.model || '')}" placeholder="gpt-4.1">
+          </div>
+          <div class="form-group">
+            <label>${t('权限模式')}</label>
+            <select class="blora-input input" data-gh-field="permission">
+              ${['auto', 'acceptEdits', 'default', 'plan'].map(p => `<option value="${p}"${(cfg.permission || 'auto') === p ? ' selected' : ''}>${p}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group">
+            <label>${t('触发指令（逗号分隔）')}</label>
+            <input class="blora-input input" data-gh-field="mentions" value="${escape(cfg.mentions || '/blora,/ba,@blora')}">
+          </div>
+          <div class="ba-connect-actions">
+            <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-gh-act="preview">${t('预览 YAML')}</button>
+            <button type="submit" class="blora-button" data-variant="primary" data-size="sm" data-gh-act="save">${t('写入工作流文件')}</button>
+            <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-gh-act="download">${t('下载 blora.yml')}</button>
+            <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-gh-act="close">${t('收起')}</button>
+          </div>
+          <div class="ba-connect-panel-error" data-gh-error role="alert" hidden></div>
+          <p class="ba-connect-hint" data-gh-instructions hidden></p>
+          <pre class="ba-connect-detail" data-gh-yaml style="max-height:260px;overflow:auto;white-space:pre;user-select:all" hidden></pre>
+        </form>`;
+        panel.hidden = false;
+        const form = panel.querySelector('[data-gh-form]');
+        const syncMode = () => {
+          const isOidc = form.querySelector('[data-gh-field="mode"]').value === 'crewrouter-oidc';
+          form.querySelector('[data-gh-oidc-group]').hidden = !isOidc;
+          form.querySelector('[data-gh-provider-group]').hidden = isOidc;
+        };
+        form.querySelector('[data-gh-field="mode"]').addEventListener('change', syncMode);
+        syncMode();
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          handleGithubAction('save', form.querySelector('[data-gh-act="save"]'));
+        });
+        if (githubState.yaml) showGithubYaml(githubState.yaml, githubState.instructions);
+      };
+      const showGithubYaml = (yaml, instructions) => {
+        githubState.yaml = yaml || '';
+        if (instructions !== undefined) githubState.instructions = instructions;
+        const box = q('[data-gh-yaml]');
+        if (box) { box.hidden = !githubState.yaml; box.textContent = githubState.yaml; }
+        const hint = q('[data-gh-instructions]');
+        if (hint && instructions !== undefined) {
+          hint.hidden = !githubState.instructions;
+          hint.textContent = githubState.instructions;
+        }
+      };
+      const loadGithub = async () => {
+        const data = await request(`/api/github/workflow${ghQuery()}`);
+        githubState.loaded = true;
+        githubState.exists = !!data.exists;
+        githubState.yaml = data.yaml || '';
+        renderGithubStatus();
+        return data;
+      };
+      const handleGithubAction = async (action, trigger) => {
+        try {
+          if (action === 'close') {
+            githubState.open = false;
+            const panel = q('[data-connect-github-panel]');
+            if (panel) panel.hidden = true;
+            return;
+          }
+          if (action === 'toggle') {
+            githubState.open = !githubState.open;
+            if (!githubState.open) {
+              const panel = q('[data-connect-github-panel]');
+              if (panel) panel.hidden = true;
+              return;
+            }
+            await withBusy(trigger, t('正在读取…'), async () => {
+              const data = await loadGithub();
+              renderGithubPanel(data.config);
+            });
+            return;
+          }
+          if (action === 'reload') {
+            await withBusy(trigger, t('正在刷新…'), async () => {
+              const data = await loadGithub();
+              if (githubState.open) renderGithubPanel(data.config);
+              showNotice(t('已读取最新工作流配置'), 'success');
+            });
+            return;
+          }
+          if (action === 'preview') {
+            await withBusy(trigger, t('正在生成预览…'), async () => {
+              setPanelError('[data-gh-error]', '');
+              renderGithubStatus(true);
+              try {
+                const data = await request(`/api/github/workflow/preview${ghQuery()}`, {
+                  method: 'POST',
+                  body: JSON.stringify(collectGithubBody(false)),
+                });
+                showGithubYaml(data.yaml, data.instructions);
+                showNotice(t('预览已生成，确认无误后点击「写入工作流文件」'), 'success');
+              } finally {
+                renderGithubStatus();
+              }
+            });
+            return;
+          }
+          if (action === 'save') {
+            await withBusy(trigger, t('正在写入…'), async () => {
+              setPanelError('[data-gh-error]', '');
+              renderGithubStatus(true);
+              try {
+                let data;
+                try {
+                  data = await request(`/api/github/workflow${ghQuery()}`, {
+                    method: 'POST',
+                    body: JSON.stringify(collectGithubBody(false)),
+                  });
+                } catch (error) {
+                  if (error.status !== 409) throw error;
+                  const ok = await Dialog.confirm(
+                    t('覆盖已有工作流'),
+                    t('.github/workflows/blora.yml 已存在，确认用当前配置覆盖？'),
+                    { danger: true, confirmText: t('覆盖写入') },
+                  );
+                  if (!ok || closed) return;
+                  data = await request(`/api/github/workflow${ghQuery()}`, {
+                    method: 'POST',
+                    body: JSON.stringify(collectGithubBody(true)),
+                  });
+                }
+                githubState.exists = true;
+                showGithubYaml(data.yaml, data.instructions);
+                showNotice(t('工作流已写入 .github/workflows/blora.yml，提交并推送到 GitHub 后即可使用'), 'success');
+              } catch (error) {
+                setPanelError('[data-gh-error]', error.message || String(error));
+                throw error;
+              } finally {
+                renderGithubStatus();
+              }
+            });
+            return;
+          }
+          if (action === 'download') {
+            if (!githubState.yaml) {
+              const data = await request(`/api/github/workflow/preview${ghQuery()}`, {
+                method: 'POST',
+                body: JSON.stringify(collectGithubBody(false)),
+              });
+              showGithubYaml(data.yaml, data.instructions);
+            }
+            const url = URL.createObjectURL(new Blob([githubState.yaml], { type: 'text/yaml;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'blora.yml';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }
+        } catch (error) {
+          showNotice(error.message || String(error), 'danger');
+        }
+      };
+      q('[data-connect-github-section]')?.addEventListener('click', event => {
+        const button = event.target.closest?.('[data-gh-act]');
+        if (!button || button.disabled || button.type === 'submit') return;
+        handleGithubAction(button.dataset.ghAct, button);
+      });
+
       const handleAction = async (act, trigger) => {
         try {
           if (act === 'model-login') { openModelPanel('oauth'); return; }
@@ -3587,6 +3816,7 @@
         const action = String(initialAction || '').trim().toLowerCase();
         if (action === 'login' || action === 'oauth') openModelPanel('oauth');
         else if (action === 'key' || action === 'apikey') openModelPanel('apikey');
+        else if (action === 'github') handleGithubAction('toggle', q('[data-gh-act="toggle"]'));
         else if (action === 'pair' || action === 'remote') openPairPanel();
       }
     },

@@ -79,6 +79,7 @@ impl PassportConfig {
             encode_form("user:name user:head user:email app:usertoken"),
         );
         let response = ureq::post(&format!("{}/oauth/device/code", self.base_url))
+            .set("Connection", "close")
             .set("Content-Type", "application/x-www-form-urlencoded")
             .set("Accept", "application/json")
             .timeout(Duration::from_secs(20))
@@ -146,6 +147,7 @@ impl PassportConfig {
             encode_form(refresh_token),
         );
         let response = ureq::post(&format!("{}/oauth/token", self.base_url))
+            .set("Connection", "close")
             .set("Content-Type", "application/x-www-form-urlencoded")
             .set("Accept", "application/json")
             .timeout(Duration::from_secs(20))
@@ -191,6 +193,7 @@ impl PassportConfig {
             encode_form(&device.device_code),
         );
         let response = ureq::post(&format!("{}/oauth/token", self.base_url))
+            .set("Connection", "close")
             .set("Content-Type", "application/x-www-form-urlencoded")
             .set("Accept", "application/json")
             .timeout(Duration::from_secs(20))
@@ -279,6 +282,7 @@ impl PassportConfig {
 
     fn userinfo(&self, access_token: &str) -> Result<PassportUser, AuthError> {
         let response = ureq::get(&format!("{}/oauth/userinfo", self.base_url))
+            .set("Connection", "close")
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {access_token}"))
             .timeout(Duration::from_secs(20))
@@ -303,6 +307,7 @@ impl PassportConfig {
         }
         let body = serde_json::json!({"code": code});
         let response = ureq::post(&format!("{}/app/verify", self.base_url))
+            .set("Connection", "close")
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .set("X-App-Id", &self.app_id)

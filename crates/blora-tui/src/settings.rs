@@ -15,7 +15,7 @@ static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 pub(crate) static IMAGE_PROTOCOL_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 10;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 11;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
 pub(crate) const NEW_SESSION_PAGE: usize = 7;
@@ -133,6 +133,14 @@ pub(crate) const SETTINGS_PAGES: [SettingsPageMeta; SETTINGS_PAGE_COUNT] = [
         title: "自动更新",
         short_title: "更新",
         subtitle: "版本检查、后台暂存与切换回滚",
+    },
+    SettingsPageMeta {
+        index: crate::github_settings::PAGE,
+        group: SettingsGroup::Services,
+        icon: "⌘",
+        title: "GitHub",
+        short_title: "GitHub",
+        subtitle: "GitHub Actions 工作流与 OIDC 配置",
     },
 ];
 
@@ -393,10 +401,16 @@ impl InputAction {
         })
     }
 
-    pub(super) fn key_for(key: KeyCode, network_page: bool) -> Option<Self> {
+    pub(super) fn key_for(key: KeyCode, network_page: bool, github_page: bool) -> Option<Self> {
         if network_page {
             match key {
                 KeyCode::Char(ch) if ch.is_ascii_digit() => return Some(Self::Char(ch)),
+                KeyCode::Backspace => return Some(Self::Backspace),
+                _ => {}
+            }
+        } else if github_page {
+            match key {
+                KeyCode::Char(ch) => return Some(Self::Char(ch)),
                 KeyCode::Backspace => return Some(Self::Backspace),
                 _ => {}
             }
@@ -411,6 +425,7 @@ impl InputAction {
         Self::key_for(
             key,
             dialog.is_some_and(|d| d.page == crate::network_settings::PAGE),
+            dialog.is_some_and(|d| d.page == crate::github_settings::PAGE),
         )
     }
 
@@ -455,6 +470,9 @@ impl InputAction {
                 Self::Cancel => InputOutcome::Close,
                 _ => InputOutcome::Stay,
             };
+        }
+        if dialog.page == crate::github_settings::PAGE {
+            return self.apply_github(dialog);
         }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
@@ -676,6 +694,44 @@ impl InputAction {
                 InputOutcome::Stay
             }
         }
+    }
+
+    fn apply_github(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::github_settings::ROWS;
+        if dialog.github_editor.busy {
+            if let Self::Move(down) = self {
+                dialog.github_stop_input(false);
+                dialog.move_selection(down, ROWS);
+            }
+            return InputOutcome::Stay;
+        }
+        match self {
+            Self::Char(ch) => dialog.github_type_char(ch),
+            Self::Backspace => dialog.github_backspace(),
+            Self::Move(down) => {
+                dialog.github_stop_input(false);
+                dialog.move_selection(down, ROWS);
+            }
+            Self::Cancel if dialog.github_editor.input_editing() => {
+                dialog.github_stop_input(false);
+            }
+            Self::Cancel => return InputOutcome::Close,
+            Self::NextPage => {
+                dialog.github_stop_input(false);
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+            }
+            Self::SelectPage(page) => {
+                dialog.github_stop_input(false);
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+            }
+            Self::Adjust(forward) => dialog.github_adjust(forward),
+            Self::SelectRow(row) => {
+                dialog.github_stop_input(false);
+                dialog.select_row(row, ROWS);
+            }
+            Self::Confirm => dialog.github_confirm(),
+        }
+        InputOutcome::Stay
     }
 
     fn apply_network(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
@@ -1189,6 +1245,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         1 => 10,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
+        crate::github_settings::PAGE => crate::github_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
         crate::update_settings::PAGE => crate::update_settings::ROWS,
         CHANNELS_SETTINGS_PAGE => 24,

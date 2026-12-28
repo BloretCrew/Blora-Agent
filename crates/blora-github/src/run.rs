@@ -54,6 +54,9 @@ pub struct Config {
     pub permission: String,
     pub provider: String,
     pub model: String,
+    /// When non-empty, exchange a GitHub Actions OIDC assertion for CrewRouter
+    /// gateway tokens after the commenter passes the write-permission check.
+    pub crewrouter_oidc_base: String,
     pub max_turns: u32,
     pub dry_run: bool,
     pub api_base: String,
@@ -81,6 +84,7 @@ impl Config {
             permission: "auto".into(),
             provider: String::new(),
             model: String::new(),
+            crewrouter_oidc_base: String::new(),
             max_turns: 24,
             dry_run: false,
             api_base: "https://api.github.com".into(),
@@ -638,6 +642,69 @@ mod tests {
         } = run_case(issue_event("/blora 修好"), "不会运行", true, None, api);
         assert_eq!(report.status, Status::Failed);
         assert!(report.detail.contains("没有写权限"));
+        assert!(prompts.borrow().is_empty());
+    }
+
+    #[test]
+    fn crewrouter_oidc_exchange_only_starts_after_permission_check() {
+        // Unprivileged commenter is rejected before any CrewRouter token exchange.
+        let mut api = http();
+        api.permission = "read".into();
+        let mut config = Config::new(issue_event("/blora 修好"));
+        config.crewrouter_oidc_base = "https://router.example.com".into();
+        let http_clone = api;
+        let world_rc = world();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let report = execute(
+            &config,
+            &http_clone,
+            &FakeRepo {
+                world: Rc::clone(&world_rc),
+            },
+            &FakeAgent {
+                world: world_rc,
+                text: "不应执行".into(),
+                dirty: false,
+                switch_to: None,
+                prompts: Rc::clone(&prompts),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.status, Status::Failed);
+        assert!(report.detail.contains("没有写权限"), "{}", report.detail);
+        assert!(prompts.borrow().is_empty());
+
+        // Privileged commenter passes permission check and fails at OIDC exchange
+        // (no runner OIDC environment in unit tests), without running the agent.
+        assert!(std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").is_err());
+        let api = http();
+        let mut config = Config::new(issue_event("/blora 修好"));
+        config.crewrouter_oidc_base = "https://router.example.com".into();
+        config.attachment_dir =
+            std::env::temp_dir().join(format!("blora-attachments-test-{}", std::process::id()));
+        let world_rc = world();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let report = execute(
+            &config,
+            &api,
+            &FakeRepo {
+                world: Rc::clone(&world_rc),
+            },
+            &FakeAgent {
+                world: world_rc,
+                text: "不应执行".into(),
+                dirty: false,
+                switch_to: None,
+                prompts: Rc::clone(&prompts),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.status, Status::Failed);
+        assert!(
+            report.detail.contains("CrewRouter OIDC 初始化失败"),
+            "{}",
+            report.detail
+        );
         assert!(prompts.borrow().is_empty());
     }
 

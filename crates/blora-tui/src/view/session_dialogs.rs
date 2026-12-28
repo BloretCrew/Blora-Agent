@@ -287,6 +287,10 @@ fn render_settings_body(
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
             network_settings_hint(dialog)
         }
+        crate::github_settings::PAGE => {
+            super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
+            "↑↓ 选择 · ←→ 修改 · Enter 保存/执行 · Tab 切换分类 · Esc 返回对话"
+        }
         crate::settings::SETTINGS_DAEMON_PAGE => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
             daemon_settings_hint(dialog)

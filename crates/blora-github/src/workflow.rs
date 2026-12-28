@@ -21,6 +21,10 @@ pub struct WorkflowOptions {
     pub use_github_token: bool,
     pub app_id: String,
     pub app_private_key_secret: String,
+    /// CrewRouter base URL for GitHub Actions OIDC model authentication.
+    /// When set, the workflow exchanges short-lived OIDC tokens instead of
+    /// reading `secrets.BLORA_API_KEY`.
+    pub crewrouter_oidc_base: String,
 }
 
 impl Default for WorkflowOptions {
@@ -37,6 +41,7 @@ impl Default for WorkflowOptions {
             use_github_token: false,
             app_id: String::new(),
             app_private_key_secret: String::new(),
+            crewrouter_oidc_base: String::new(),
         }
     }
 }
@@ -75,11 +80,21 @@ pub fn render_workflow(opts: &WorkflowOptions) -> String {
     } else {
         opts.action_ref.trim()
     };
+    let crewrouter_oidc_base = opts.crewrouter_oidc_base.trim();
+    let crewrouter_oidc = !crewrouter_oidc_base.is_empty();
     let mut extra_env = String::new();
     if !opts.provider.trim().is_empty() {
         extra_env.push_str(&format!(
             "\n          BLORA_PROVIDER: \"{}\"",
             yaml_quote(opts.provider.trim())
+        ));
+    } else if crewrouter_oidc {
+        extra_env.push_str("\n          BLORA_PROVIDER: \"crewrouter\"");
+    }
+    if crewrouter_oidc {
+        extra_env.push_str(&format!(
+            "\n          BLORA_CREWROUTER_OIDC_BASE: \"{}\"",
+            yaml_quote(crewrouter_oidc_base)
         ));
     }
     if !opts.model.trim().is_empty() {
@@ -90,7 +105,7 @@ pub fn render_workflow(opts: &WorkflowOptions) -> String {
     }
     let mut permissions =
         String::from("      contents: write\n      issues: write\n      pull-requests: write");
-    if opts.use_oidc && !opts.use_github_token {
+    if (opts.use_oidc && !opts.use_github_token) || crewrouter_oidc {
         permissions.push_str("\n      id-token: write");
     }
     let uses_exchange = !opts.use_github_token
@@ -132,6 +147,11 @@ pub fn render_workflow(opts: &WorkflowOptions) -> String {
     if opts.use_github_token {
         extra_env.push_str("\n          BLORA_GITHUB_USE_GITHUB_TOKEN: \"1\"");
     }
+    let api_key_env = if crewrouter_oidc {
+        String::new()
+    } else {
+        "          BLORA_API_KEY: ${{ secrets.BLORA_API_KEY }}\n".to_string()
+    };
     format!(
         r#"name: blora
 
@@ -163,8 +183,7 @@ jobs:
       - name: Run Blora Agent
         uses: bloret-crew/blora-agent/github@{action_ref}
         env:
-          BLORA_API_KEY: ${{{{ secrets.BLORA_API_KEY }}}}
-          BLORA_NETWORK: "1"{action_env}{extra_env}
+{api_key_env}          BLORA_NETWORK: "1"{action_env}{extra_env}
         with:
           mentions: "{mention_quoted}"
           permission: {permission}
@@ -192,6 +211,18 @@ pub fn install_workflow(workspace: &Path, opts: &WorkflowOptions, force: bool) -
 
 #[must_use]
 pub fn install_instructions(path: &Path) -> String {
+    install_instructions_for(&WorkflowOptions::default(), path)
+}
+
+#[must_use]
+pub fn install_instructions_for(opts: &WorkflowOptions, path: &Path) -> String {
+    if !opts.crewrouter_oidc_base.trim().is_empty() {
+        let base = opts.crewrouter_oidc_base.trim();
+        return format!(
+            "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml（无需添加 BLORA_API_KEY secret，使用 GitHub Actions OIDC 向 CrewRouter 换取短期 token）。\n2. 在 CrewRouter 服务端 config.json 开启 githubActionsOidc：\n   - enabled: true，userId 填持有模型 Key 的用户 ID，publicOrigin 配为 CrewRouter 公网地址\n   - audience 填 {base}/oauth/github-actions\n   - eventName 填 \"issue_comment\"（或用 eventNames 同时包含 push 等其他事件）\n   - repositories / refs / workflows / subjects 白名单精确填写本仓库、默认分支引用（如 refs/heads/main）、完整 workflow_ref（含 @refs/heads/main）和对应 sub\n3. 用有写权限的账号在 Issue 或 Pull Request 的评论区评论（注意：PR 的 Files 行内评论属于 pull_request_review_comment 事件，CrewRouter OIDC 不签发，请在 Conversation 页评论）。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。Blora 会先校验评论者写权限再换 token，并在运行中自动续期。",
+            path.display()
+        );
+    }
     format!(
         "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml\n2. 在仓库的 Actions secrets 里添加 BLORA_API_KEY。需要指定供应商时，重新运行 install 并加上 --provider 与 --model，或在仓库变量里设置 BLORA_PROVIDER 和 BLORA_MODEL。\n3. 用有写权限的账号在 Issue 或 Pull Request 里评论。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。评论里的要求决定 Blora 只回复，还是改代码并自动创建或更新 Pull Request。",
         path.display()
@@ -243,6 +274,25 @@ mod tests {
         assert!(yaml.contains("blora-${{ github.repository }}-${{ github.event.issue.number"));
         assert!(yaml.contains("github.workflow || github.run_id"));
         assert!(!yaml.contains("github.event.workflow"));
+    }
+
+    #[test]
+    fn crewrouter_oidc_workflow_uses_id_token_and_omits_static_api_key_secret() {
+        let opts = WorkflowOptions {
+            crewrouter_oidc_base: "https://router.example.com".into(),
+            ..WorkflowOptions::default()
+        };
+        let yaml = render_workflow(&opts);
+        assert!(yaml.contains("id-token: write"));
+        assert!(yaml.contains("contents: write"));
+        assert!(yaml.contains("issues: write"));
+        assert!(yaml.contains("pull-requests: write"));
+        assert!(yaml.contains("BLORA_PROVIDER: \"crewrouter\""));
+        assert!(yaml.contains("BLORA_CREWROUTER_OIDC_BASE: \"https://router.example.com\""));
+        assert!(!yaml.contains("secrets.BLORA_API_KEY"));
+        let instructions = install_instructions_for(&opts, Path::new("w.yml"));
+        assert!(instructions.contains("issue_comment"));
+        assert!(instructions.contains("无需添加 BLORA_API_KEY"));
     }
 
     #[test]

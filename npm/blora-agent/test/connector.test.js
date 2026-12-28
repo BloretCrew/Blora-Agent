@@ -22,7 +22,7 @@ function runBin(binPath, args, env = {}) {
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += String(chunk); });
     child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       resolve({ code, signal, stdout, stderr, output: stdout + stderr });
     });
   });
@@ -392,7 +392,7 @@ test("fresh single-package install, help, blora-connector alias, pair/status/doc
   }
 
   const runningStatus = await runBin(bloraBin, ["connect", "status"], baseEnv);
-  assert.equal(runningStatus.code, 0);
+  assert.equal(runningStatus.code, 0, runningStatus.output);
   assert.ok(runningStatus.output.includes("后台进程: 运行中"));
 
   const dupStart = await runBin(bloraBin, ["connect", "start", "--background"], baseEnv);
@@ -445,6 +445,6 @@ test("fresh single-package install, help, blora-connector alias, pair/status/doc
 
   // 6. Logout cleans config
   const logoutRes = await runBin(bloraBin, ["connect", "logout"], baseEnv);
-  assert.equal(logoutRes.code, 0);
+  assert.equal(logoutRes.code, 0, logoutRes.output);
   assert.ok(!existsSync(cfgPath));
 });

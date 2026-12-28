@@ -101,6 +101,19 @@ pub fn refresh_connection_if_stale_at(
     refresh_connection_at(path, used_access_token, None, DEFAULT_REFRESH_SKEW_SECS)
 }
 
+/// Force a re-exchange even when the token is not near expiry. Used for
+/// short-lived GitHub Actions OIDC tokens after a 401 response.
+pub fn refresh_connection_forced(used_access_token: &str) -> Result<Option<Connection>> {
+    refresh_connection_forced_at(&config_path(), used_access_token)
+}
+
+pub fn refresh_connection_forced_at(
+    path: &Path,
+    used_access_token: &str,
+) -> Result<Option<Connection>> {
+    refresh_connection_at(path, used_access_token, None, i64::MAX / 4)
+}
+
 pub(crate) fn ensure_fresh_at(
     path: &Path,
     connection: &Connection,
@@ -229,7 +242,10 @@ fn refresh_inner(
                 .ok_or_else(timeout_error)?,
         );
     }
-    let refreshed =
+    let refreshed = if crate::github_actions_oidc::is_github_actions_oidc(&credential) {
+        crate::github_actions_oidc::exchange_github_actions_oidc(&base_url, timeout)
+            .map_err(|error| BloraError::Other(format!("CrewRouter OIDC 令牌续期失败：{error}")))?
+    } else {
         refresh_oauth_with_timeout(&base_url, &credential, timeout).map_err(|error| match error
             .code
             .as_deref()
@@ -240,7 +256,8 @@ fn refresh_inner(
                 BloraError::Other("CrewRouter 登录已过期，请重新登录".into())
             }
             _ => BloraError::Other(error.to_string()),
-        })?;
+        })?
+    };
     let mut connection = disk
         .or_else(|| fallback.cloned())
         .unwrap_or_else(|| Connection {

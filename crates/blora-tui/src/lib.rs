@@ -42,6 +42,7 @@ mod traffic_controls;
 pub(crate) use interaction_state::TOOL_SUMMARY_DOUBLE_CLICK;
 pub(crate) use interaction_state::global_quit;
 use interaction_state::{DrawerAnimation, ScrollAnimation, ToolSummaryClick, TranscriptSelection};
+mod github_settings;
 mod markdown;
 mod network_settings;
 mod onboarding;
@@ -731,6 +732,25 @@ fn run_main(
                         }
                     } else {
                         dialog.finish_network_action(Err("网络操作仅支持 Daemon 模式".into()));
+                    }
+                }
+                dialog.github_editor.sync_session(session_id.clone());
+                if dialog.page == crate::github_settings::PAGE
+                    && let Some(request) = dialog.github_editor.take_request()
+                {
+                    needs_redraw = true;
+                    let kind = request.kind();
+                    if let (Some(daemon), Some(id)) = (&daemon, session_id.clone()) {
+                        if let Err(error) = daemon_ui
+                            .dispatch(daemon, main_daemon::Command::GithubWorkflow(id, request))
+                        {
+                            dialog.github_editor.finish(kind, Err(error));
+                        }
+                    } else {
+                        dialog.github_editor.finish(
+                            kind,
+                            Err("GitHub 工作流配置需要连接 Daemon 并打开会话".into()),
+                        );
                     }
                 }
                 let network_reload = dialog.take_network_reload();

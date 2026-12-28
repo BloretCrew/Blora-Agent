@@ -67,6 +67,14 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
     if let Some(message) = duplicate_run(&api, &event, &config.run_id)? {
         return Ok(report(Status::Skipped, &message, "", None, None, false));
     }
+    if !config.crewrouter_oidc_base.trim().is_empty()
+        && let Err(err) =
+            blora_crewrouter::connect_github_actions_oidc(&config.crewrouter_oidc_base)
+    {
+        let message = format!("CrewRouter OIDC 初始化失败：{err}");
+        let _ = publish(&api, &event, token, &message, None, &config.git_host);
+        return Ok(failed(&message));
+    }
     let _eyes = watch_reaction(&api, &event);
     match work(config, http, repo, agent, &api, &event, &trigger, token) {
         Ok(report) => Ok(report),

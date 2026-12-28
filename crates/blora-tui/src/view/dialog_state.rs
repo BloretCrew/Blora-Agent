@@ -659,6 +659,7 @@ pub struct SettingsDialog {
     pub web_status: Option<Result<serde_json::Value, String>>,
     pub(crate) network_editor: crate::network_settings::Editor,
     pub network_status: Option<Result<serde_json::Value, String>>,
+    pub(crate) github_editor: crate::github_settings::Editor,
     /// Row waiting for a second Enter press before a destructive action runs.
     pub daemon_confirm: Option<usize>,
     pub channels: crate::channels_wizard::ChannelsState,
@@ -685,6 +686,7 @@ impl SettingsDialog {
             web_status: None,
             network_editor: Default::default(),
             network_status: None,
+            github_editor: Default::default(),
             daemon_confirm: None,
             channels: crate::channels_wizard::ChannelsState::new(),
             new_session: Default::default(),

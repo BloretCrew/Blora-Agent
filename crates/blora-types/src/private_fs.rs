@@ -13,6 +13,19 @@ pub fn restrict_private_path(path: &Path, directory: bool) -> io::Result<()> {
     )
 }
 
+/// Module search path restricted to Windows PowerShell 5.1 directories so that
+/// spawning `powershell.exe` from a PowerShell 7 (`pwsh`) parent cannot load PS7
+/// modules (such as `Microsoft.PowerShell.Security`) into .NET Framework.
+pub fn powershell_51_module_path() -> std::ffi::OsString {
+    let windir =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let paths = [
+        std::path::PathBuf::from(&windir).join(r"system32\WindowsPowerShell\v1.0\Modules"),
+        std::path::PathBuf::from(r"C:\Program Files\WindowsPowerShell\Modules"),
+    ];
+    std::env::join_paths(paths).unwrap_or_default()
+}
+
 #[cfg(windows)]
 pub fn restrict_private_path(path: &Path, directory: bool) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
@@ -59,6 +72,7 @@ if ($env:BLORA_PRIVATE_DIRECTORY -eq '1') {
         ])
         .env("BLORA_PRIVATE_PATH", path)
         .env("BLORA_PRIVATE_DIRECTORY", if directory { "1" } else { "0" })
+        .env("PSModulePath", powershell_51_module_path())
         .output()?;
     if output.status.success() {
         Ok(())
@@ -67,7 +81,15 @@ if ($env:BLORA_PRIVATE_DIRECTORY -eq '1') {
             io::ErrorKind::PermissionDenied,
             format!(
                 "could not apply current-user-only Windows ACL: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(1200)
+                    .collect::<String>()
             ),
         ))
     }

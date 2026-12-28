@@ -25,9 +25,10 @@ def strip_ansi(text: str) -> str:
 
 
 def emit_error(title: str, body: str) -> None:
-    body = strip_ansi(body)[:8000]
-    esc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    safe_title = title.replace("%", "%25").replace("\n", " ")
+    body = strip_ansi(body)[:1400]
+    body = "".join(c for c in body if c == "\n" or (c.isprintable() and c not in "\r\t"))
+    esc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:1800]
+    safe_title = title.replace("%", "%25").replace(":", "-").replace("\n", " ")
     print(f"::error title={safe_title}::{esc}", flush=True)
 
 
@@ -121,7 +122,9 @@ def add_test_args(cmd, serial):
 
 def summarize(log_paths, stall_notes):
     failures_by_bin = []
-    reason_counts = Counter()
+    failed_names = []
+    detail_by_name = {}
+    fallback_panic = ""
     for path in log_paths:
         if not os.path.exists(path):
             continue
@@ -133,34 +136,61 @@ def summarize(log_paths, stall_notes):
                 target = s
             if s.startswith("test result: FAILED"):
                 failures_by_bin.append(f"{target} => {s}")
-        for block in text.split("---- "):
-            m = re.match(r"\S+::\S+|\S+ stdout ----", block)
-            lines = block.splitlines()
-            if not lines or "stdout ----" not in lines[0]:
+        names_here = re.findall(r"^---- (\S+) stdout ----", text, re.M)
+        names_here += re.findall(r"^test (\S+) \.\.\. FAILED\b", text, re.M)
+        last_failures = text.rfind("\nfailures:\n")
+        if last_failures != -1:
+            tail = text[last_failures:].split("\ntest result:")[0]
+            names_here += re.findall(r"^ {4}(\S+)\s*$", tail, re.M)
+        for name in names_here:
+            if name not in failed_names:
+                failed_names.append(name)
+        if not fallback_panic:
+            pi = text.rfind("panicked at")
+            if pi != -1:
+                fallback_panic = text[max(0, pi - 120):pi + 900]
+        for name in failed_names:
+            if name in detail_by_name:
                 continue
-            test_name = lines[0].split()[0]
-            for i, ln in enumerate(lines):
-                if "panicked at " in ln:
-                    loc = ln.split("panicked at ", 1)[1].strip()
-                    body = [x.strip() for x in lines[i + 1 : i + 5] if x.strip()]
-                    if not body:
-                        continue
-                    msg = body[0]
-                    extra = ""
-                    if len(body) >= 3 and body[1].startswith("left:") and body[2].startswith("right:"):
-                        extra = f" [{body[1]}; {body[2]}]"
-                    elif len(body) >= 2 and body[1].startswith("left:"):
-                        extra = f" [{body[1]}]"
-                    key = f"{loc}: {msg}{extra} ({test_name})"
-                    reason_counts[key] += 1
-                    break
+            marker = f"---- {name} stdout ----"
+            idx = text.find(marker)
+            if idx != -1:
+                chunk = text[idx + len(marker):]
+                end_idx = chunk.find("\n---- ")
+                if end_idx != -1:
+                    chunk = chunk[:end_idx]
+                cut = chunk.find("\nfailures:\n")
+                if cut != -1:
+                    chunk = chunk[:cut]
+                lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+                start = 0
+                for i, ln in enumerate(lines):
+                    if "panicked at" in ln:
+                        start = i
+                        break
+                detail_by_name[name] = "\n".join(lines[start:start + 10])[:900]
     if failures_by_bin:
-        emit_error("failed test binaries", "\n".join(failures_by_bin[:20]))
-    if reason_counts:
-        top = [f"{cnt:4d}  {key}" for key, cnt in reason_counts.most_common(15)]
-        emit_error("top failure reasons", "\n".join(top))
+        emit_error("failed test binaries", "\n".join(failures_by_bin[:15]))
+    if failed_names:
+        emit_error("failed test names", "\n".join(failed_names[:20]))
+    for name in failed_names[:5]:
+        body = detail_by_name.get(name) or fallback_panic
+        if body:
+            emit_error(f"failure: {name}", body)
     for note in stall_notes:
         emit_error("test watchdog stall", note)
+
+
+def progress_tail(path, prefix="[agent_403]", max_lines=12):
+    if not os.path.exists(path):
+        return ""
+    out = []
+    for ln in strip_ansi(open(path, "r", encoding="utf-8", errors="replace").read()).splitlines():
+        s = ln.strip()
+        if prefix in s and "heartbeat" not in s:
+            pos = s.find(prefix)
+            out.append(s[pos:])
+    return "\n".join(out[-max_lines:])
 
 
 def tail_log(path, max_lines=30):
@@ -198,7 +228,8 @@ def main() -> int:
     if stall is not None:
         info = (
             f"Command {first_cmd!r} stalled ({stall}).\n"
-            f"Last log lines from {args.log}:\n{tail_log(args.log)}"
+            f"Last progress checkpoints:\n{progress_tail(args.log)}\n"
+            f"Last log lines from {args.log}:\n{tail_log(args.log, 12)}"
         )
         if serial_first:
             stall_notes.append(info + "\n\nSerial run: last `test <name> ...` line without trailing result is the hung test.")

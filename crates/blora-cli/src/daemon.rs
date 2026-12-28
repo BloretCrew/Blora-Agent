@@ -784,9 +784,13 @@ mod tests {
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
     $acl = Get-Acl -LiteralPath $path
-    if (-not $acl.AreAccessRulesProtected) { exit 2 }
+    Write-Output ("path=" + $path + " protected=" + $acl.AreAccessRulesProtected + " current=" + $identity)
+    foreach ($rule in @($acl.Access)) {
+        Write-Output ("  rule: " + $rule.IdentityReference + " type=" + $rule.AccessControlType + " rights=" + $rule.FileSystemRights + " inherit=" + $rule.InheritanceFlags)
+    }
+    if (-not $acl.AreAccessRulesProtected) { Write-Output 'unprotected'; exit 2 }
     $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
-    if ($sids.Count -ne 1 -or $sids[0] -ne $identity) { exit 3 }
+    if ($sids.Count -ne 1 -or $sids[0] -ne $identity) { Write-Output ("unexpected sids: " + ($sids -join ',')); exit 3 }
 }
 "#;
         let result = std::process::Command::new("powershell.exe")
@@ -799,11 +803,15 @@ foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
             ])
             .env("BLORA_TEST_HOME", &home)
             .env("BLORA_TEST_TOKEN", &token)
-            .status()
+            .env("PSModulePath", blora_types::powershell_51_module_path())
+            .output()
             .unwrap();
         assert!(
-            result.success(),
-            "home or token ACL is not current-user-only"
+            result.status.success(),
+            "home or token ACL is not current-user-only (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+            result.status.code(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
         );
     }
 

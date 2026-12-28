@@ -1722,13 +1722,25 @@ mod coordinator_tests {
             );
             assert!(!picker.searching);
             assert_eq!(picker.rows[0].content.as_deref(), Some("needle in message"));
-            assert!(
-                !job.pending()
-                    || job
-                        .handle
-                        .as_ref()
-                        .is_some_and(|handle| !handle.is_finished())
-            );
+            // Applying the batch can enqueue preview work for the new rows; drain
+            // until the coordinator handle is joined rather than racing its speed.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while job.pending() {
+                poll_picker_job(
+                    &coordinator,
+                    scope,
+                    &backend,
+                    Some(&mut picker),
+                    &backend.sessions,
+                    &mut job,
+                );
+                if !job.pending() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "picker job did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(picker.rows[0].content.as_deref(), Some("needle in message"));
         });
     }
 }

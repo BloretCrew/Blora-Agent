@@ -74,11 +74,22 @@ impl CrewRouterProvider {
                     && matches!(error.as_ref(), ureq::Error::Status(401, _)) =>
             {
                 let used = used_token.as_deref().unwrap_or_default();
+                let oidc = connection
+                    .oauth
+                    .as_ref()
+                    .is_some_and(blora_crewrouter::is_github_actions_oidc);
                 // Another Blora process may have refreshed while this request
-                // was in flight; adopt its credential and retry once.
-                let refreshed = match self.config_path.as_deref() {
-                    Some(path) => blora_crewrouter::refresh_connection_if_stale_at(path, used),
-                    None => blora_crewrouter::refresh_connection_if_stale(used),
+                // was in flight; adopt its credential and retry once. OIDC
+                // tokens are short-lived, so a 401 forces a fresh exchange.
+                let refreshed = match (self.config_path.as_deref(), oidc) {
+                    (Some(path), true) => {
+                        blora_crewrouter::refresh_connection_forced_at(path, used)
+                    }
+                    (None, true) => blora_crewrouter::refresh_connection_forced(used),
+                    (Some(path), false) => {
+                        blora_crewrouter::refresh_connection_if_stale_at(path, used)
+                    }
+                    (None, false) => blora_crewrouter::refresh_connection_if_stale(used),
                 }
                 .map_err(|error| {
                     BloraError::provider(format!("CrewRouter 刷新登录失败：{error}"))

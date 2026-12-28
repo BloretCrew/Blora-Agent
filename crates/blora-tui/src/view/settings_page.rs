@@ -183,9 +183,18 @@ fn build_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
         web_settings::PAGE => web_page(model, dialog),
         network_settings::PAGE => network_page(model, dialog),
         crate::update_settings::PAGE => update_page(model, dialog),
+        crate::github_settings::PAGE => github_page(model, dialog),
         settings::NEW_SESSION_PAGE => new_session_page(dialog),
         _ => PageContent::new(None, Vec::new()),
     }
+}
+
+fn github_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
+    let mut items = vec![Item::Section("GitHub Actions 工作流")];
+    for (row, (label, value)) in dialog.github_rows(0).into_iter().enumerate() {
+        items.push(Item::Row(RowModel::new(row, label, value, Control::Info)));
+    }
+    PageContent::new(None, items)
 }
 
 fn update_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
