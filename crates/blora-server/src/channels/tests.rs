@@ -2030,6 +2030,49 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         assert_eq!(media_send.2["media"]["file_info"], json!("FI_MOCK_1"));
     }
 
+    // 图片/文件后的文本必须继续复用同一被动回复锚点，不能因 proactive 发送丢失。
+    let after_media_target = ChatTarget {
+        chat_id: "G_OPEN_1".to_owned(),
+        thread_id: None,
+        reply_anchor_message_id: Some("MSG_MEDIA_AFTER".to_owned()),
+    };
+    adapter
+        .send_text_with_options(
+            &after_media_target,
+            "![图](pic.png) 图片后的说明",
+            None,
+            &media_opts,
+        )
+        .await
+        .unwrap();
+    {
+        let sends = http_state.group_sends.lock().unwrap();
+        let media = sends
+            .iter()
+            .rev()
+            .find(|(_, _, b)| {
+                b["msg_type"] == json!(7)
+                    && b.get("msg_id").and_then(Value::as_str) == Some("MSG_MEDIA_AFTER")
+            })
+            .expect("media after text target should use passive anchor");
+        assert_eq!(media.2["msg_seq"], json!(1));
+        let after = sends
+            .iter()
+            .rev()
+            .find(|(_, _, b)| body_text(&b).contains("图片后的说明"))
+            .expect("text after media must not be dropped");
+        assert_eq!(
+            after.2["msg_id"],
+            json!("MSG_MEDIA_AFTER"),
+            "text after media must keep passive anchor"
+        );
+        assert_eq!(
+            after.2["msg_seq"],
+            json!(2),
+            "text after media must increment passive msg_seq"
+        );
+    }
+
     // 默认不允许 @全体成员时，<@all> 被移除而不是渲染成 everyone。
     adapter
         .send_text_with_options(&g_msg.target(), "hi <@all>", None, &media_opts)
@@ -2058,7 +2101,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         .await
         .unwrap();
     {
-        assert_eq!(http_state.group_uploads.lock().unwrap().len(), 1);
+        assert_eq!(http_state.group_uploads.lock().unwrap().len(), 2);
         let sends = http_state.group_sends.lock().unwrap();
         let last = sends.last().expect("degraded image send");
         assert!(body_text(&last.2).contains("![x](../outside.png)"));

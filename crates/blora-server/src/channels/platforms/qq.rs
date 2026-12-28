@@ -2691,14 +2691,13 @@ fn send_rich_text_chunks(
         return;
     }
     for chunk in chunk_text(trimmed, 1600) {
-        let chunk_anchor = if *first_sent { None } else { anchor };
         match send_text_variant(
             api,
             shared,
             kind,
             path,
             &chunk,
-            chunk_anchor,
+            anchor,
             allow_at_all,
             ark_template_id,
         ) {
@@ -2706,7 +2705,12 @@ fn send_rich_text_chunks(
                 merge_receipt(receipt, source);
                 *first_sent = true;
             }
-            Err(err) => *last_error = Some(err),
+            Err(err) => {
+                receipt
+                    .failures
+                    .push(format!("消息分段发送失败: {}", err.message));
+                *last_error = Some(err);
+            }
         }
     }
 }
@@ -2747,17 +2751,10 @@ fn post_message_rich(
             RichSegment::Image { alt, src } => {
                 match resolve_media(options.workspace.as_deref(), &src, MAX_IMAGE_BYTES) {
                     Ok((bytes, file_name)) => {
-                        let chunk_anchor = if first_sent { None } else { anchor };
                         let sent = upload_qq_media(api, kind, path, 1, &bytes, &file_name)
                             .and_then(|file_info| {
                                 send_media_message(
-                                    api,
-                                    shared,
-                                    kind,
-                                    path,
-                                    &file_info,
-                                    chunk_anchor,
-                                    limit,
+                                    api, shared, kind, path, &file_info, anchor, limit,
                                 )
                             });
                         match sent {
@@ -2851,17 +2848,10 @@ fn post_message_rich(
                         } else {
                             name.clone()
                         };
-                        let chunk_anchor = if first_sent { None } else { anchor };
                         let sent = upload_qq_media(api, kind, path, 4, &bytes, &resolved_name)
                             .and_then(|file_info| {
                                 send_media_message(
-                                    api,
-                                    shared,
-                                    kind,
-                                    path,
-                                    &file_info,
-                                    chunk_anchor,
-                                    limit,
+                                    api, shared, kind, path, &file_info, anchor, limit,
                                 )
                             });
                         match sent {
