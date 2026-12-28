@@ -83,6 +83,7 @@ pub(crate) enum ChannelsRow {
     Platform(usize),
     FeishuMode(usize),
     SnowlumaMode(usize),
+    SnowlumaWizardRow(usize),
     Field(usize),
     Confirm(usize),
     PairingPending(usize),
@@ -779,7 +780,7 @@ pub(crate) fn qr_halfblock_rows(url: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum JobKey {
+pub(crate) enum JobKey {
     List,
     Pairing,
     Mutation(u64),
@@ -788,6 +789,9 @@ enum JobKey {
     Group,
     GroupMutation(u64),
     Deploy,
+    DeployJob,
+    DeployLogs,
+    DeployTest,
 }
 
 struct JobResult {
@@ -795,7 +799,7 @@ struct JobResult {
     outcome: JobOutcome,
 }
 
-enum JobOutcome {
+pub(crate) enum JobOutcome {
     List(Result<Vec<ChannelStatusInfo>, String>),
     Pairing(Result<PairingSnapshot, String>),
     Groups(Result<GroupSnapshot, String>),
@@ -827,6 +831,12 @@ enum JobOutcome {
         result: Result<QrLoginStatusResponse, String>,
     },
     DeployStatus(Result<serde_json::Value, String>),
+    DeployJob {
+        result: Result<serde_json::Value, String>,
+        submit: bool,
+    },
+    DeployLogs(Result<serde_json::Value, String>),
+    DeployTest(Result<serde_json::Value, String>),
 }
 
 struct ChannelsJobs {
@@ -902,7 +912,7 @@ fn no_client_message() -> String {
     "未连接后台 Daemon：渠道管理需在 daemon 模式下使用".to_owned()
 }
 
-fn spawn_job<F>(dialog: &mut ChannelsState, client: &DaemonClient, key: JobKey, work: F)
+pub(crate) fn spawn_job<F>(dialog: &mut ChannelsState, client: &DaemonClient, key: JobKey, work: F)
 where
     F: FnOnce(DaemonClient) -> JobOutcome + Send + 'static,
 {
@@ -1072,11 +1082,12 @@ pub(crate) struct ChannelsState {
     pub deploy_flavor: String,
     pub deploy_mode: String,
     pub deploy_consent: bool,
+    pub sl_wizard: crate::snowluma_wizard::SlWizardState,
     base_config: ChannelConfig,
     editing_id: Option<String>,
     qr_target_channel: Option<String>,
     qr_base_url: Option<String>,
-    jobs: ChannelsJobs,
+    pub(crate) jobs: ChannelsJobs,
 }
 
 impl Default for ChannelsState {
@@ -1159,6 +1170,7 @@ impl ChannelsState {
             deploy_flavor: "full".to_owned(),
             deploy_mode: "websocket".to_owned(),
             deploy_consent: false,
+            sl_wizard: crate::snowluma_wizard::SlWizardState::default(),
             initialized: false,
             base_config: ChannelConfig::default(),
             editing_id: None,
@@ -1177,7 +1189,10 @@ impl ChannelsState {
     }
 
     pub(crate) fn animating(&self) -> bool {
-        self.loading
+        let sl_busy = self.screen == ChannelsScreen::Deploy
+            && (self.sl_wizard.testing
+                || self.sl_wizard.job.get("state").and_then(serde_json::Value::as_str) == Some("running"));
+        sl_busy || self.loading
             || self.busy
             || (self.screen == ChannelsScreen::Qr
                 && matches!(
@@ -1308,6 +1323,10 @@ impl ChannelsState {
         self.group_field = self.group_field.min(GROUP_FIELD_COUNT.saturating_sub(1));
     }
 
+    pub(crate) fn request_list_refresh(&mut self) {
+        self.jobs.last_refresh = None;
+    }
+
     pub(crate) fn qq_online(&self) -> bool {
         self.items.iter().any(|item| {
             (item.config.platform == PLATFORM_QQ || item.config.platform == PLATFORM_SNOWLUMA)
@@ -1359,7 +1378,7 @@ fn screen_menu_len(dialog: &ChannelsState) -> usize {
         ChannelsScreen::AddPlatform => SUPPORTED_PLATFORMS.len(),
         ChannelsScreen::AddFeishuMode => 2,
         ChannelsScreen::SnowlumaMode => 3,
-        ChannelsScreen::Deploy => 0,
+        ChannelsScreen::Deploy => crate::snowluma_wizard::rows(dialog).len(),
         ChannelsScreen::Edit => dialog.form_rows().len(),
         ChannelsScreen::Pairing => dialog.active_pairing_len(),
         ChannelsScreen::Groups => dialog.groups.pending.len() + dialog.groups.approved.len(),
@@ -1377,7 +1396,7 @@ fn screen_cursor_mut(dialog: &mut ChannelsState) -> Option<&mut usize> {
         ChannelsScreen::AddPlatform => Some(&mut dialog.platform_cursor),
         ChannelsScreen::AddFeishuMode => Some(&mut dialog.feishu_mode_cursor),
         ChannelsScreen::SnowlumaMode => Some(&mut dialog.platform_cursor),
-        ChannelsScreen::Deploy => Some(&mut dialog.deploy_cursor),
+        ChannelsScreen::Deploy => Some(&mut dialog.sl_wizard.cursor),
         ChannelsScreen::Edit => Some(&mut dialog.field_cursor),
         ChannelsScreen::Pairing => Some(&mut dialog.pairing_cursor),
         ChannelsScreen::Groups => Some(&mut dialog.groups_cursor),
@@ -1400,7 +1419,7 @@ pub(crate) fn scroll_channels(state: &mut ChannelsState, up: bool) {
     }
 }
 
-fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
+pub(crate) fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
     dialog.text_editing = false;
     dialog.error = None;
     match dialog.screen {
@@ -1432,7 +1451,17 @@ fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
             dialog.screen = ChannelsScreen::AddPlatform;
         }
         ChannelsScreen::Deploy => {
-            dialog.screen = ChannelsScreen::List;
+            if dialog.sl_wizard.text_editing {
+                dialog.sl_wizard.text_editing = false;
+            } else if !dialog.sl_wizard.panel_mode {
+                dialog.sl_wizard.panel_mode = true;
+                dialog.sl_wizard.cursor = 0;
+                dialog.sl_wizard.uninstall_open = false;
+            } else if dialog.sl_wizard.uninstall_open {
+                dialog.sl_wizard.uninstall_open = false;
+            } else {
+                dialog.screen = ChannelsScreen::List;
+            }
             dialog.status.clear();
         }
         ChannelsScreen::Edit => {
@@ -1683,29 +1712,12 @@ fn apply_job_result(
                 }
             }
         }
-        JobOutcome::DeployStatus(result) => {
-            dialog.loading = false;
-            match result {
-                Ok(value) => {
-                    let running = value
-                        .get("running")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    let installed = value
-                        .get("installed")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    dialog.status = format!(
-                        "SnowLuma：{} · {}",
-                        if running { "运行中" } else { "未运行" },
-                        if installed { "已安装" } else { "未安装" }
-                    );
-                    dialog.deploy_status = value;
-                }
-                Err(err) => {
-                    dialog.status = format!("查询 SnowLuma 部署状态失败：{err}");
-                }
-            }
+        JobOutcome::DeployStatus(_)
+        | JobOutcome::DeployJob { .. }
+        | JobOutcome::DeployLogs(_)
+        | JobOutcome::DeployTest(_) => {
+            let changed = crate::snowluma_wizard::apply_job_outcome(dialog, &job.outcome);
+            service.changed |= changed;
         }
         JobOutcome::QrPolled {
             kind,
@@ -1853,20 +1865,7 @@ pub(crate) fn service_channels_state(
             }
         }
         ChannelsScreen::Deploy => {
-            let due = dialog
-                .jobs
-                .last_qr_poll
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
-            if due {
-                dialog.jobs.last_qr_poll = Some(Instant::now());
-                spawn_job(dialog, client, JobKey::Deploy, move |client| {
-                    JobOutcome::DeployStatus(
-                        client
-                            .snowluma_deploy_status()
-                            .map_err(|err| error_text(&err)),
-                    )
-                });
-            }
+            crate::snowluma_wizard::service_tick(dialog, client);
         }
         ChannelsScreen::Qr => {
             if dialog.qr_state == "expired" {
@@ -2275,7 +2274,7 @@ pub(crate) fn paste_channels_text(dialog: &mut ChannelsState, text: &str) {
     }
 }
 
-fn plain_char(key: KeyEvent, c: char) -> bool {
+pub(crate) fn plain_char(key: KeyEvent, c: char) -> bool {
     matches!(key.code, KeyCode::Char(ch) if ch == c)
         && !key
             .modifiers
@@ -2958,7 +2957,9 @@ pub(crate) fn handle_channels_key(
         ChannelsScreen::SnowlumaMode => {
             return handle_snowluma_mode_key(settings, key, client, status);
         }
-        ChannelsScreen::Deploy => return handle_deploy_key(settings, key, client, status),
+        ChannelsScreen::Deploy => {
+            return crate::snowluma_wizard::handle_deploy_key(settings, key, client, status);
+        }
         _ => {}
     }
 
@@ -3125,46 +3126,40 @@ pub(crate) fn handle_channels_key(
     ChannelsInputOutcome::Consumed
 }
 
-fn open_deploy_screen(dialog: &mut ChannelsState) {
+fn start_snowluma_deploy(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+) {
+    dialog.sl_wizard.default_mode = dialog.deploy_mode.clone();
+    dialog.sl_wizard.panel_mode = false;
+    dialog.sl_wizard.step = 1;
+    dialog.sl_wizard.cursor = 0;
+    dialog.sl_wizard.text_editing = false;
+    dialog.sl_wizard.notice = None;
+    dialog.sl_wizard.job = serde_json::Value::Null;
+    dialog.sl_wizard.field_cache.clear();
+    dialog.sl_wizard.field_cache.insert("flavor".into(), dialog.deploy_flavor.clone());
+    dialog.sl_wizard.field_cache.insert("snowluma_mode".into(), dialog.deploy_mode.clone());
+    let status = dialog.deploy_status.clone();
+    dialog.sl_wizard.fields = crate::snowluma_wizard::initial_step1_fields(&status);
+    // Seed cached mode/flavor into step 1 fields for carry-over.
+    for f in &mut dialog.sl_wizard.fields {
+        if f.key == "method" {
+            f.value = "native".to_owned();
+        }
+    }
     dialog.screen = ChannelsScreen::Deploy;
-    dialog.deploy_cursor = 0;
-    dialog.jobs.last_qr_poll = None;
-    dialog.status = "正在查询 SnowLuma 部署状态…".to_owned();
-    dialog.loading = true;
+    dialog.sl_wizard.last_poll = None;
+    refresh_snowluma_state(dialog, client);
 }
 
-fn start_snowluma_deploy(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
-    let mode = dialog.deploy_mode.clone();
-    let flavor = dialog.deploy_flavor.clone();
-    let consent = dialog.deploy_consent;
-    open_deploy_screen(dialog);
-    if !consent {
-        dialog.status = "请按 c 同意 SnowLuma EULA 与隐私政策后再一键部署".to_owned();
-        dialog.error = Some(dialog.status.clone());
-        return;
-    }
-    let Some(client) = require_client(dialog, client) else {
+fn refresh_snowluma_state(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    let Some(client) = client.filter(|c| c.supports("channels.manage")).cloned() else {
         return;
     };
-    dialog.busy = true;
-    dialog.status = "正在提交 SnowLuma 一键部署任务…".to_owned();
+    dialog.loading = true;
     spawn_job(dialog, &client, JobKey::Deploy, move |client| {
-        let body = serde_json::json!({
-            "mode": mode,
-            "flavor": flavor,
-            "method": "native",
-            "channelId": "snowluma-main",
-            "acceptEula": true,
-            "acceptPrivacy": true,
-            "configPolicy": "overwrite",
-            "autoStart": true,
-            "enableChannel": true,
-        });
-        JobOutcome::DeployStatus(
-            client
-                .snowluma_deploy_install(&body)
-                .map_err(|e| error_text(&e)),
-        )
+        JobOutcome::DeployStatus(client.snowluma_deploy_status().map_err(|e| error_text(&e)))
     });
 }
 
@@ -3192,88 +3187,29 @@ fn handle_snowluma_mode_key(
         KeyCode::Esc => return step_back(dialog),
         KeyCode::Enter => match dialog.platform_cursor {
             0 | 1 => {
-                dialog.deploy_flavor = if dialog.platform_cursor == 1 {
-                    "lite".to_owned()
-                } else {
-                    "full".to_owned()
-                };
+                dialog.deploy_flavor = if dialog.platform_cursor == 1 { "lite".to_owned() } else { "full".to_owned() };
                 start_snowluma_deploy(dialog, client);
             }
             _ => open_snowluma_manual_form(dialog),
         },
         _ if plain_char(key, 'm') => {
             let modes = ["websocket", "websocket-reverse", "http-sse", "http-webhook"];
-            let cur = modes
-                .iter()
-                .position(|m| *m == dialog.deploy_mode)
-                .unwrap_or(0);
+            let cur = modes.iter().position(|m| *m == dialog.deploy_mode).unwrap_or(0);
             dialog.deploy_mode = modes[(cur + 1) % modes.len()].to_owned();
         }
-        _ if plain_char(key, 'c') => dialog.deploy_consent = !dialog.deploy_consent,
-        _ if plain_char(key, 'o') => open_deploy_screen(dialog),
+        _ if plain_char(key, 'o') => {
+            dialog.screen = ChannelsScreen::Deploy;
+            dialog.sl_wizard.panel_mode = true;
+            dialog.sl_wizard.cursor = 0;
+            dialog.sl_wizard.last_poll = None;
+            refresh_snowluma_state(dialog, client);
+        }
         _ => {}
     }
     dialog.status = format!(
-        "SnowLuma · 模式 {} · EULA {} · ↑↓ 选择 · Enter 执行 · m 切模式 · c 同意协议 · o 管理",
+        "SnowLuma · 默认连接模式 {}（按 m 切换）· ↑↓ 选择 · Enter 进入 · o 管理面板",
         dialog.deploy_mode,
-        if dialog.deploy_consent {
-            "已同意"
-        } else {
-            "未同意"
-        }
     );
-    *status = dialog.status.clone();
-    ChannelsInputOutcome::Consumed
-}
-
-fn handle_deploy_key(
-    settings: &mut SettingsDialog,
-    key: KeyEvent,
-    client: Option<&DaemonClient>,
-    status: &mut String,
-) -> ChannelsInputOutcome {
-    let dialog = &mut settings.channels;
-    match key.code {
-        KeyCode::Esc => return step_back(dialog),
-        _ if plain_char(key, 'r') => {
-            if let Some(client) = client {
-                let client = client.clone();
-                spawn_job(dialog, &client, JobKey::Deploy, move |client| {
-                    JobOutcome::DeployStatus(
-                        client.snowluma_deploy_status().map_err(|e| error_text(&e)),
-                    )
-                });
-                dialog.status = "正在刷新 SnowLuma 状态…".to_owned();
-            }
-        }
-        _ if plain_char(key, 's') || plain_char(key, 't') => {
-            let action = if plain_char(key, 's') {
-                "start"
-            } else {
-                "stop"
-            };
-            if let Some(client) = require_client(dialog, client) {
-                let action_str = action.to_owned();
-                spawn_job(dialog, &client, JobKey::Deploy, move |client| {
-                    JobOutcome::DeployStatus(
-                        client
-                            .snowluma_deploy_action(&action_str, &serde_json::json!({}))
-                            .map_err(|e| error_text(&e)),
-                    )
-                });
-                dialog.status = if action == "start" {
-                    "正在启动 SnowLuma…".to_owned()
-                } else {
-                    "正在停止 SnowLuma…".to_owned()
-                };
-            }
-        }
-        _ if plain_char(key, 'd') => {
-            dialog.deploy_consent = true;
-            start_snowluma_deploy(dialog, client);
-        }
-        _ => {}
-    }
     *status = dialog.status.clone();
     ChannelsInputOutcome::Consumed
 }
@@ -3292,6 +3228,10 @@ pub(crate) fn handle_channels_paste(settings: &mut SettingsDialog, text: &str) -
             return true;
         }
         return false;
+    }
+    if settings.channels.screen == ChannelsScreen::Deploy {
+        crate::snowluma_wizard::paste_text(&mut settings.channels, text);
+        return true;
     }
     if settings.channels.screen != ChannelsScreen::Edit {
         return false;
@@ -3382,6 +3322,10 @@ pub(crate) fn handle_channels_pointer(
                 dialog.platform_cursor = index;
                 choose_platform(dialog, index, client);
             }
+        }
+        (ChannelsRow::SnowlumaWizardRow(index), ChannelsScreen::Deploy) => {
+            crate::snowluma_wizard::handle_pointer_row(settings, index, client, status);
+            return ChannelsInputOutcome::Consumed;
         }
         (ChannelsRow::SnowlumaMode(index), ChannelsScreen::SnowlumaMode) => {
             if index < 3 {
@@ -3524,6 +3468,30 @@ fn run_quick_action(
             return handle_channels_key(settings, key, client, status);
         }
     }
+    if settings.channels.screen == ChannelsScreen::Deploy {
+        let key = match action {
+            ChannelsQuick::Save => KeyEvent::new(
+                if settings.channels.sl_wizard.panel_mode || settings.channels.sl_wizard.text_editing || settings.channels.sl_wizard.step <= 3 {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char('n')
+                },
+                KeyModifiers::NONE,
+            ),
+            ChannelsQuick::Back => {
+                if settings.channels.sl_wizard.text_editing {
+                    settings.channels.sl_wizard.text_editing = false;
+                    settings.channels.status = "已确认输入".to_owned();
+                    *status = settings.channels.status.clone();
+                    return ChannelsInputOutcome::Consumed;
+                }
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+            }
+            ChannelsQuick::Refresh => KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            _ => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        };
+        return handle_channels_key(settings, key, client, status);
+    }
     if settings.channels.screen == ChannelsScreen::Pairing {
         let dialog = &mut settings.channels;
         match action {
@@ -3575,9 +3543,15 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
         ChannelsScreen::AddPlatform => "↑↓ 选择平台 · Enter 下一步 · Esc 返回列表 · Tab 切页",
         ChannelsScreen::AddFeishuMode => "↑↓ 选择方式 · Enter 下一步 · Esc 返回 · Tab 切页",
         ChannelsScreen::SnowlumaMode => {
-            "↑↓ 选择 · Enter 执行 · m 切模式 · c 同意协议 · o 管理 · Esc 返回"
+            "↑↓ 选择 · Enter 进入 7 步向导 · m 切默认模式 · o 管理面板 · Esc 返回"
         }
-        ChannelsScreen::Deploy => "r 刷新 · s 启动 · t 停止 · d 一键部署 · Esc 返回列表",
+        ChannelsScreen::Deploy => {
+            if settings.channels.sl_wizard.text_editing {
+                "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴"
+            } else {
+                "↑↓ 选择 · ←→/Enter 修改选项或操作 · Esc 上一步/返回 · r 刷新"
+            }
+        }
         ChannelsScreen::Edit => "↑↓ 字段 · ←→ 选项/展开 · Enter 编辑 · Ctrl+S 保存 · Esc 返回",
         ChannelsScreen::Qr => "r 重新获取二维码 · Esc 返回列表",
         ChannelsScreen::Pairing => {
