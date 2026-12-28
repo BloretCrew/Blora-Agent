@@ -3146,6 +3146,55 @@ async fn session_mode_rejects_stale_sequence_without_overwriting_the_winner() {
     let current: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(current["mode"], winner["mode"]);
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_routing_can_change_while_running() {
+    let harness = OAuthHarness::new(false).await;
+    let (status, _, body) = harness
+        .request("/api/sessions", "", Some(json!({})), "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let initial: Value = serde_json::from_str(&body).unwrap();
+    let id = initial["id"].as_str().unwrap().to_owned();
+    let session = SessionId::parse(&id).unwrap();
+    let sequence = initial["last_sequence"].as_u64().unwrap();
+    let run = blora_types::RunId::generate();
+    let runtime = harness.state.runtime.clone();
+    runtime
+        .append_event(
+            &session,
+            Some(&run),
+            blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
+                mode: Mode::Code,
+                model: None,
+                permission_mode: None,
+            }),
+        )
+        .unwrap();
+    runtime
+        .append_event(
+            &session,
+            Some(&run),
+            blora_events::KnownPayload::RunStarted(blora_events::RunStarted { model: None }),
+        )
+        .unwrap();
+    let (status, _, body) = harness
+        .request(
+            &format!("/api/sessions/{id}/routing"),
+            "",
+            Some(json!({
+                "provider": "crewrouter",
+                "model": "gpt-5",
+                "expected_sequence": sequence,
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let routed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(routed["provider"], "crewrouter");
+    assert_eq!(routed["model"], "gpt-5");
+    assert_eq!(routed["status"], "active");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_fork_archive_resume_routes_persist_expected_events() {

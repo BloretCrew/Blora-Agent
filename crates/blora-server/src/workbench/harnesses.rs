@@ -66,8 +66,15 @@ pub(super) async fn set_routing(
     Json(body): Json<RoutingBody>,
 ) -> Result<Json<SessionJson>, SessionEditError> {
     let (id, _) = session(&state, &headers, &id)?;
-    let guard = session_edit_guard(&state, &id, body.expected_sequence)?;
-    idle(&state, &id)?;
+    // Routing changes only affect the next run, so they are allowed while a
+    // session is running. Active runs advance last_sequence continuously, so
+    // enforce the optimistic sequence guard only when the session is idle.
+    let expected = if idle(&state, &id).is_ok() {
+        body.expected_sequence
+    } else {
+        None
+    };
+    let guard = session_edit_guard(&state, &id, expected)?;
     if state.runtime.show_session(&id)?.harness != HarnessKind::Blora {
         return Err(ApiError("external CLI owns model configuration".to_owned()).into());
     }
