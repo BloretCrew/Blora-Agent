@@ -17,8 +17,16 @@ const installDir = path.join(__dirname);
 const executable = process.platform === "win32" ? "blora.exe" : "blora";
 const destination = path.join(installDir, executable);
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+const POWERSHELL_TIMEOUT_MS = 300_000;
 const MAX_ATTEMPTS = 6;
-const PROXY_ENV_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+const PROXY_ENV_VARS = [
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+];
 
 function platformAsset(platform = process.platform, architecture = process.arch) {
   const arch = architecture === "x64" ? "x86_64" : architecture === "arm64" ? "aarch64" : architecture;
@@ -45,6 +53,38 @@ function releaseDownloadUrl(asset) {
 
 function hasProxyEnvironment(env = process.env) {
   return PROXY_ENV_VARS.some((name) => Boolean(env[name]?.trim()));
+}
+
+function proxyUrl(env = process.env) {
+  for (const name of PROXY_ENV_VARS) {
+    const value = env[name]?.trim();
+    if (value) return value;
+  }
+  return "";
+}
+
+function powershellQuote(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+function powershellDownloadArgs(url, destinationPath, proxy = "") {
+  const proxySetup = proxy && /^https?:\/\//i.test(proxy)
+    ? `$client.Proxy = New-Object System.Net.WebProxy(${powershellQuote(proxy)})`
+    : "";
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12",
+    "$client = New-Object System.Net.WebClient",
+    "$client.Headers.Add('User-Agent', '@bloret-crew/blora-agent')",
+    proxySetup,
+    "try {",
+    `  $client.DownloadFile(${powershellQuote(url)}, ${powershellQuote(destinationPath)})`,
+    "} finally {",
+    "  $client.Dispose()",
+    "}",
+  ].filter(Boolean).join("\n");
+  return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script];
 }
 
 function curlArgs(url, destinationPath) {
@@ -113,19 +153,21 @@ function download(url, destinationPath, redirects = 0) {
   });
 }
 
-async function downloadWithRetry(url, destinationPath) {
+async function withRetries(label, destinationPath, run, options = {}) {
+  const attempts = options.attempts ?? MAX_ATTEMPTS;
+  const retryDelayMs = options.retryDelayMs ?? 1_000;
   let lastError;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      await download(url, destinationPath);
+      await run();
       return;
     } catch (error) {
       lastError = error;
+      if (error.code === "ENOENT") throw error;
       try { rmSync(destinationPath, { force: true }); } catch {}
-      if (error.code === "ECONNRESET" || error.message === "socket hang up") throw error;
-      if (attempt < MAX_ATTEMPTS) {
-        const delay = 1_000 * 2 ** (attempt - 1);
-        console.error(`Download attempt ${attempt} failed (${error.message}); retrying in ${delay / 1000}s…`);
+      if (attempt < attempts) {
+        const delay = retryDelayMs * 2 ** (attempt - 1);
+        console.error(`${label} attempt ${attempt} failed (${error.message}); retrying in ${delay / 1000}s…`);
         await wait(delay);
       }
     }
@@ -133,13 +175,90 @@ async function downloadWithRetry(url, destinationPath) {
   throw lastError;
 }
 
+async function downloadWithRetry(url, destinationPath, options = {}) {
+  await withRetries("Download", destinationPath, () => download(url, destinationPath), options);
+}
+
 async function downloadWithCurl(url, destinationPath) {
   try {
     await execFileAsync("curl", curlArgs(url, destinationPath), { maxBuffer: 1024 * 1024 });
   } catch (error) {
+    if (error.code === "ENOENT") {
+      const missing = new Error("curl is not available");
+      missing.code = "ENOENT";
+      throw missing;
+    }
     const detail = error.stderr?.trim() || error.message;
     throw new Error(`curl failed: ${detail.split("\n").slice(-1)[0] || error.message}`);
   }
+}
+
+async function downloadWithPowerShell(url, destinationPath, options = {}) {
+  const env = options.env ?? process.env;
+  const args = powershellDownloadArgs(url, destinationPath, proxyUrl(env));
+  await withRetries(
+    "PowerShell download",
+    destinationPath,
+    async () => {
+      try {
+        await execFileAsync("powershell.exe", args, {
+          maxBuffer: 1024 * 1024,
+          timeout: POWERSHELL_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (error.code === "ENOENT") {
+          const missing = new Error("powershell.exe is not available");
+          missing.code = "ENOENT";
+          throw missing;
+        }
+        const detail = (error.stderr?.trim() || error.message || "").split("\n").slice(-1)[0];
+        throw new Error(`powershell failed: ${detail || error.message}`);
+      }
+    },
+    { attempts: 3, retryDelayMs: options.retryDelayMs ?? 2_000 },
+  );
+}
+
+async function downloadBinary(url, destinationPath, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const nodeDownload = options.nodeDownload ?? ((target, file) => downloadWithRetry(target, file));
+  const curlDownload = options.curlDownload ?? downloadWithCurl;
+  const powershellDownload = options.powershellDownload
+    ?? ((target, file) => downloadWithPowerShell(target, file, { env }));
+
+  const steps = [];
+  if (hasProxyEnvironment(env)) {
+    console.error("Proxy environment detected; downloading with system downloader…");
+    steps.push(["curl", curlDownload]);
+    if (platform === "win32") steps.push(["powershell", powershellDownload]);
+    steps.push(["node", nodeDownload]);
+  } else {
+    steps.push(["node", nodeDownload]);
+    steps.push(["curl", curlDownload]);
+    if (platform === "win32") steps.push(["powershell", powershellDownload]);
+  }
+
+  const errors = [];
+  for (const [name, run] of steps) {
+    try { rmSync(destinationPath, { force: true }); } catch {}
+    try {
+      await run(url, destinationPath);
+      return;
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        errors.push(`${name}: not available`);
+        continue;
+      }
+      errors.push(`${name}: ${error.message}`);
+      if (name === "node") {
+        console.error(`Node download failed (${error.message}); trying alternative downloader…`);
+      } else {
+        console.error(`${name} download failed (${error.message}); trying next method…`);
+      }
+    }
+  }
+  throw new Error(errors.join("; "));
 }
 
 async function extract(archive, target) {
@@ -174,21 +293,7 @@ async function main() {
   const url = releaseDownloadUrl(asset);
   try {
     console.log(`Downloading Blora ${version} for ${process.platform}/${process.arch}…`);
-    if (hasProxyEnvironment()) {
-      console.error("Proxy environment detected; downloading with curl…");
-      await downloadWithCurl(url, archive);
-    } else {
-      try {
-        await downloadWithRetry(url, archive);
-      } catch (error) {
-        console.error(`Node download failed (${error.message}); retrying with curl…`);
-        try {
-          await downloadWithCurl(url, archive);
-        } catch (curlError) {
-          throw new Error(`${curlError.message} (node download failed: ${error.message})`);
-        }
-      }
-    }
+    await downloadBinary(url, archive);
     await extract(archive, target);
     const extracted = path.join(target, executable);
     if (!existsSync(extracted)) throw new Error(`release archive does not contain ${executable}`);
@@ -218,4 +323,16 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { platformAsset, releaseDownloadUrl, curlArgs, hasProxyEnvironment, download };
+module.exports = {
+  platformAsset,
+  releaseDownloadUrl,
+  curlArgs,
+  hasProxyEnvironment,
+  proxyUrl,
+  powershellDownloadArgs,
+  download,
+  downloadWithRetry,
+  downloadWithCurl,
+  downloadWithPowerShell,
+  downloadBinary,
+};

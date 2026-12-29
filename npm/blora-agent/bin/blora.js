@@ -47,7 +47,7 @@ function resolveStagedBinary(home, env = process.env) {
 function main() {
   const args = process.argv.slice(2);
   const home = bloraHome();
-  const packagedBinary = path.join(__dirname, "blora");
+  const packagedBinary = path.join(__dirname, process.platform === "win32" ? "blora.exe" : "blora");
   const stagedBinary = resolveStagedBinary(home);
   const binary = stagedBinary || packagedBinary;
 

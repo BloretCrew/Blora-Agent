@@ -4,7 +4,17 @@ const { createServer } = require("node:http");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { platformAsset, releaseDownloadUrl, curlArgs, hasProxyEnvironment, download } = require("../bin/install.js");
+const {
+  platformAsset,
+  releaseDownloadUrl,
+  curlArgs,
+  hasProxyEnvironment,
+  proxyUrl,
+  powershellDownloadArgs,
+  download,
+  downloadWithRetry,
+  downloadBinary,
+} = require("../bin/install.js");
 
 const { version } = require("../package.json");
 const asset = (name) => `blora-${version}-${name}`;
@@ -61,6 +71,100 @@ test("proxy environment detection", () => {
   assert.equal(hasProxyEnvironment({ all_proxy: "socks5://127.0.0.1:1080" }), true);
   assert.equal(hasProxyEnvironment({ HTTPS_PROXY: "  " }), false);
   assert.equal(hasProxyEnvironment({}), false);
+  assert.equal(
+    proxyUrl({ HTTP_PROXY: "http://127.0.0.1:7890", HTTPS_PROXY: "http://127.0.0.1:7891" }),
+    "http://127.0.0.1:7891",
+  );
+});
+
+test("powershell fallback enables TLS 1.2 and honors HTTP proxies", () => {
+  const args = powershellDownloadArgs(
+    "https://example.com/blora's.zip",
+    "C:\\Users\\me\\AppData\\Local\\Temp\\blora.zip",
+    "http://127.0.0.1:7890",
+  );
+  assert.equal(args[0], "-NoProfile");
+  const script = args[args.length - 1];
+  assert.ok(script.includes("Tls12"));
+  assert.ok(script.includes("DownloadFile"));
+  assert.ok(script.includes("blora''s.zip"));
+  assert.ok(script.includes("New-Object System.Net.WebProxy('http://127.0.0.1:7890')"));
+
+  const direct = powershellDownloadArgs("https://example.com/a.zip", "C:\\tmp\\a.zip");
+  assert.ok(!direct[direct.length - 1].includes("WebProxy"));
+});
+
+test("node download retries after a connection reset", async (t) => {
+  const body = Buffer.from("retried blora binary");
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests += 1;
+    if (requests === 1) {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = mkdtempSync(path.join(tmpdir(), "blora-install-retry-"));
+  t.after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const destination = path.join(dir, "blora.zip");
+  const { port } = server.address();
+  await downloadWithRetry(`http://127.0.0.1:${port}/asset`, destination, {
+    attempts: 3,
+    retryDelayMs: 10,
+  });
+  assert.equal(requests, 2);
+  assert.deepEqual(readFileSync(destination), body);
+});
+
+test("windows download falls back to powershell when curl is unavailable", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "blora-install-fallback-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const curlMissing = Object.assign(new Error("curl is not available"), { code: "ENOENT" });
+  await downloadBinary("https://example.com/blora.zip", path.join(dir, "blora.zip"), {
+    platform: "win32",
+    env: {},
+    nodeDownload: async () => {
+      calls.push("node");
+      throw new Error("socket hang up");
+    },
+    curlDownload: async () => {
+      calls.push("curl");
+      throw curlMissing;
+    },
+    powershellDownload: async () => {
+      calls.push("powershell");
+    },
+  });
+  assert.deepEqual(calls, ["node", "curl", "powershell"]);
+});
+
+test("proxy environment uses curl then powershell before node on windows", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "blora-install-proxy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const curlMissing = Object.assign(new Error("curl is not available"), { code: "ENOENT" });
+  await downloadBinary("https://example.com/blora.zip", path.join(dir, "blora.zip"), {
+    platform: "win32",
+    env: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+    nodeDownload: async () => {
+      calls.push("node");
+    },
+    curlDownload: async () => {
+      calls.push("curl");
+      throw curlMissing;
+    },
+    powershellDownload: async () => {
+      calls.push("powershell");
+    },
+  });
+  assert.deepEqual(calls, ["curl", "powershell"]);
 });
 
 test("download follows redirects and writes the response body", async (t) => {

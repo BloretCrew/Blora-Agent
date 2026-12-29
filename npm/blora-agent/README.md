@@ -11,7 +11,7 @@ blora --help
 
 The package downloads the matching `blora` executable from the GitHub release for the package version. Set `BLORA_SKIP_BINARY_DOWNLOAD=1` when creating a package archive without downloading a binary.
 
-If GitHub is slow or unreachable, the installer retries and resumes downloads; you can also point it at a proxy or mirror:
+If GitHub is slow or unreachable, the installer retries and resumes downloads; on Windows it also falls back to PowerShell when `curl` is unavailable. You can also point it at a proxy or mirror:
 
 ```bash
 HTTPS_PROXY=http://127.0.0.1:7890 npm install -g @bloret-crew/blora-agent@beta
