@@ -4691,4 +4691,115 @@ mod tests {
         assert_eq!(updated.cells, expected_cells);
         assert_eq!(cache.visible_image_targets(24, 0)[0].1.cells, updated.cells);
     }
+
+    #[test]
+    fn imagine_video_attachments_render_poster_and_caption() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("clip.mp4"), b"fake video").unwrap();
+        let probe = fake_script(
+            dir.path(),
+            "ffprobe",
+            r#"printf '%s' '{"streams":[{"width":320,"height":180,"duration":"3.0","r_frame_rate":"10/1"}]}'"#,
+        );
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(160, 90)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let poster = dir.path().join("poster.png");
+        std::fs::write(&poster, &png).unwrap();
+        let ffmpeg = fake_script(dir.path(), "ffmpeg", &format!("cat '{}'", poster.display()));
+        crate::video::set_test_tools(
+            Some(ffmpeg.to_string_lossy().into_owned()),
+            Some(probe.to_string_lossy().into_owned()),
+        );
+
+        let mut projection = SessionProjection::new();
+        projection.session = Some(blora_session::SessionRecord {
+            id: blora_types::SessionId::generate(),
+            title: None,
+            workspace_path: dir.path().display().to_string(),
+            mode: blora_types::Mode::Imagine,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        });
+        projection.transcript.push(TranscriptItem::User {
+            text: "一段海浪视频".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+            attachments: Vec::new(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "generate_video".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: None,
+            output: Some("video saved to clip.mp4".to_owned()),
+            call_id: None,
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_v".to_owned(),
+                kind: "video".to_owned(),
+                mime: "video/mp4".to_owned(),
+                name: Some("clip.mp4".to_owned()),
+                path: "clip.mp4".to_owned(),
+                sha256: "hash".to_owned(),
+                bytes: 10,
+                width: None,
+                height: None,
+            }],
+        });
+        let rendered = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Unicode,
+        );
+        assert_eq!(rendered.image_lines.len(), 1);
+        assert_eq!(
+            rendered.image_lines[0].target.kind,
+            crate::view::ImageKind::Video
+        );
+        let text = plain_transcript_lines(&rendered.lines).join("\n");
+        assert!(text.contains("一段海浪视频"), "{text}");
+        assert!(text.contains("▶ clip.mp4 · 0:03 · 320x180"), "{text}");
+        crate::video::clear_test_tools();
+    }
+
+    #[test]
+    fn video_without_ffmpeg_falls_back_to_text() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("missing.mp4"), b"fake video").unwrap();
+        crate::video::set_test_tools(
+            Some("/nonexistent/ffmpeg".to_owned()),
+            Some("/nonexistent/ffprobe".to_owned()),
+        );
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "视频：[片段](missing.mp4)".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        let rendered = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Unicode,
+        );
+        assert!(rendered.image_lines.is_empty());
+        let text = plain_transcript_lines(&rendered.lines).join("\n");
+        assert!(text.contains("[视频: 片段]"), "{text}");
+        crate::video::clear_test_tools();
+    }
 }
