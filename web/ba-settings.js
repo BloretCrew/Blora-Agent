@@ -21,62 +21,62 @@
       label: '个人微信',
       badge: '微',
       tone: '#278a52',
-      desc: 'iLink Bot 扫码登录，纯出站连接，无需公网 IP，适合 1v1 私聊。',
+      desc: '扫码登录',
     },
     feishu: {
       label: '飞书 / Lark',
       badge: '飞',
       tone: '#3370ff',
-      desc: '扫码创建应用（自动识别 feishu/lark），支持流式编辑与卡片审批。',
+      desc: '扫码创建应用',
     },
     wecom: {
       label: '企业微信 AI Bot',
       badge: '企',
       tone: '#1677ff',
-      desc: '官方 WSS 长连接，填写 Bot ID 与 Secret 即可接入群聊或私聊。',
+      desc: 'Bot ID + Secret',
     },
     bluebubbles: {
       label: 'iMessage (BlueBubbles)',
       badge: 'iM',
       tone: '#34aadc',
-      desc: '需要一台运行 BlueBubbles Server 的 Mac；自动注册回调，按气泡拆段回复。',
+      desc: '需 Mac 上的 BlueBubbles',
     },
     qq: {
       label: 'QQ 机器人（官方）',
       badge: 'Q',
       tone: '#12b7f5',
-      desc: 'QQ 开放平台官方机器人：支持 QQ 群聊 @机器人 与 QQ 单聊私聊，填 AppID/AppSecret 即可。',
+      desc: 'AppID + AppSecret',
     },
     snowluma: {
       label: 'SnowLuma (QQ OneBot)',
       badge: 'SL',
       tone: '#7c5cff',
-      desc: '通过 SnowLuma 把 QQ 原生会话转换为 OneBot v11；支持四种连接模式和内置安装向导。',
+      desc: 'QQ 原生会话',
     },
   };
 
   const PERMISSION_MODES = [
-    { value: 'auto', label: '自动模式（推荐）· 常规操作自动执行，高风险操作先询问' },
-    { value: 'ask', label: '每次询问 · 写文件和执行命令都需要审批' },
-    { value: 'default', label: '默认确认 · 写文件和执行命令都需要确认' },
-    { value: 'acceptEdits', label: '允许编辑 · 自动通过文件编辑，命令仍需审批' },
-    { value: 'plan', label: '计划（只读）· 禁止修改' },
-    { value: 'yolo', label: '全自动 · 不经过审批，仅限可信环境' },
+    { value: 'auto', label: '自动模式（推荐）' },
+    { value: 'ask', label: '每次询问' },
+    { value: 'default', label: '默认确认' },
+    { value: 'acceptEdits', label: '允许编辑' },
+    { value: 'plan', label: '计划（只读）' },
+    { value: 'yolo', label: '全自动' },
   ];
 
   const DM_POLICIES = [
-    { value: 'pairing', label: '配对码审批（推荐）· 陌生用户需先配对' },
-    { value: 'allowlist', label: '仅白名单用户可用' },
-    { value: 'open', label: '开放私聊（需同时开启“允许所有用户”）' },
+    { value: 'pairing', label: '配对码审批（推荐）' },
+    { value: 'allowlist', label: '仅白名单用户' },
+    { value: 'open', label: '开放私聊' },
     { value: 'disabled', label: '关闭私聊' },
   ];
 
   const GROUP_POLICIES = [
     { value: 'disabled', label: '不响应群聊' },
-    { value: 'mention', label: '群成员 @ 机器人即可对话' },
-    { value: 'allowlist', label: '仅白名单成员在群内可用' },
+    { value: 'mention', label: '群内 @ 机器人即可对话' },
+    { value: 'allowlist', label: '仅白名单成员可用' },
     { value: 'pairing', label: '群成员需配对审批' },
-    { value: 'open', label: '群内完全开放（需开启“允许所有用户”）' },
+    { value: 'open', label: '群内完全开放' },
   ];
 
   function escapeHtml(value) {
@@ -373,7 +373,7 @@
         if (item.tokenPreview) parts.push('Token ' + item.tokenPreview);
         break;
       case 'feishu':
-        parts.push(cfg.domain === 'lark' ? 'Lark 国际版' : '飞书');
+        if (cfg.domain === 'lark') parts.push('Lark 国际版');
         if (cfg.appId) parts.push('App ' + cfg.appId);
         if (item.appSecretPreview) parts.push('Secret ' + item.appSecretPreview);
         break;
@@ -443,19 +443,20 @@
     const updatesActive = state.section === 'updates';
     const navItem = (active, section, icon, label, extra) =>
       '<button type="button" class="ba-settings-nav__item" data-active="' + (active ? 'true' : 'false') + '" data-action="switch-section" data-section="' + section + '">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">' + icon + '</span><span>' + label + '</span>'
+      + '<span class="ba-settings-nav__icon" data-fluent-icon="' + icon + '" data-fluent-size="18" aria-hidden="true"></span>'
+      + '<span>' + label + '</span>'
       + (extra || '')
       + '</button>';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
       + '<p class="ba-settings-nav__group">常用</p>'
-      + navItem(newSessionActive, 'new-session', '✦', '新对话默认')
-      + navItem(channelsActive, 'channels', '💬', '消息渠道',
+      + navItem(newSessionActive, 'new-session', 'add-circle-20-regular', '新对话默认')
+      + navItem(channelsActive, 'channels', 'chat-20-regular', '消息渠道',
         '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>')
       + '<p class="ba-settings-nav__group">系统</p>'
-      + navItem(snowlumaActive, 'snowluma', '❄', 'SnowLuma')
-      + navItem(updatesActive, 'updates', '↻', '自动更新',
+      + navItem(snowlumaActive, 'snowluma', 'plug-connected-20-regular', 'SnowLuma')
+      + navItem(updatesActive, 'updates', 'arrow-clockwise-20-regular', '自动更新',
         '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>')
-      + navItem(aboutActive, 'about', 'ℹ️', '关于')
+      + navItem(aboutActive, 'about', 'info-20-regular', '关于')
       + '</nav>';
   }
 
@@ -492,33 +493,24 @@
       content = '<div class="ba-settings-empty">' + starHtml() + ' <span>正在读取渠道配置…</span></div>';
     } else if (!items.length) {
       content = '<div class="ba-settings-empty-card">'
-        + '<div class="ba-settings-empty-card__title">还没有接入任何 IM 渠道</div>'
-        + '<p>支持个人微信、飞书/Lark、企业微信 AI Bot、iMessage、QQ 官方机器人与 SnowLuma（QQ OneBot）。添加后在聊天软件里直接给机器人发消息即可驱动 Blora Agent。</p>'
-        + '<button type="button" class="blora-button" data-variant="primary" data-action="open-add">＋ 添加第一个渠道</button>'
+        + '<div class="ba-settings-empty-card__title">还没有接入渠道</div>'
+        + '<p>添加微信、飞书、企业微信、iMessage 或 QQ 后，在聊天里直接给机器人发消息即可使用。</p>'
+        + '<button type="button" class="blora-button" data-variant="primary" data-action="open-add">＋ 添加渠道</button>'
         + '</div>';
     } else {
-      content = '<div class="ba-settings-cards">' + items.map(item => {
+      content = '<div class="ba-settings-channel-list">' + items.map(item => {
         const cfg = item.config || {};
         const meta = PLATFORMS[cfg.platform] || { label: cfg.platform, badge: (cfg.platform || '?').slice(0, 2), tone: '#666' };
         const badge = stateBadge(item.state);
         const title = cfg.name ? (escapeHtml(cfg.name) + ' <span class="ba-settings-muted">(' + escapeHtml(cfg.id) + ')</span>') : escapeHtml(cfg.id);
-        const isWeixin = cfg.platform === 'weixin';
-        const isFeishu = cfg.platform === 'feishu';
         const running = item.state === 'online' || item.state === 'starting' || item.state === 'reconnecting';
-        return '<section class="ba-settings-card" data-channel-card="' + escapeHtml(cfg.id) + '">'
-          + '<div class="ba-settings-card__top">'
-          + '<div class="ba-settings-platform">'
+        const switchLabel = running ? '停止' : '启动';
+        return '<section class="ba-settings-channel" data-channel-card="' + escapeHtml(cfg.id) + '">'
           + '<span class="ba-settings-plat-badge" style="background:' + escapeHtml(meta.tone) + '1f;color:' + escapeHtml(meta.tone) + '">' + escapeHtml(meta.badge) + '</span>'
-          + '<div><strong>' + title + '</strong><div class="ba-settings-muted">' + escapeHtml(meta.label) + '</div></div>'
-          + '</div>'
-          + '<span class="ba-settings-state-cell" data-state-cell="' + escapeHtml(cfg.id) + '">' + renderBadge(badge) + '</span>'
-          + '</div>'
-          + '<div class="ba-settings-card__summary">'
-          + '<div>' + escapeHtml(previewSummary(item)) + '</div>'
-          + '<div class="ba-settings-muted">权限：' + escapeHtml(permissionModeLabel(cfg.permissionMode))
-          + ' · 私聊：' + escapeHtml(dmPolicyLabel(cfg.dmPolicy))
-          + ' · 群聊：' + escapeHtml(groupPolicyLabel(cfg.groupPolicy))
-          + (cfg.enabled === false ? ' · <strong>配置已停用</strong>' : '') + '</div>'
+          + '<div class="ba-settings-channel__info">'
+          + '<div class="ba-settings-channel__title"><strong>' + title + '</strong>'
+          + '<span class="ba-settings-state-cell" data-state-cell="' + escapeHtml(cfg.id) + '">' + renderBadge(badge) + '</span></div>'
+          + '<div class="ba-settings-muted">' + escapeHtml(meta.label) + ' · ' + escapeHtml(previewSummary(item)) + '</div>'
           + '<div class="ba-settings-error-text" data-error-cell="' + escapeHtml(cfg.id) + '"' + (item.lastError ? '' : ' hidden') + '>' + (item.lastError ? escapeHtml(item.lastError) : '') + '</div>'
           + (cfg.platform === 'qq' || ((item.platformPermissions || []).length > 0)
             ? '<div class="ba-settings-permission-summary" data-permission-cell="' + escapeHtml(cfg.id) + '">'
@@ -530,26 +522,18 @@
                 : '')
             : '')
           + '</div>'
-          + '<div class="ba-settings-card__actions">'
-          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="edit-channel" data-id="' + escapeHtml(cfg.id) + '">编辑</button>'
-          + (running
-            ? '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="toggle-channel" data-id="' + escapeHtml(cfg.id) + '" data-start="0">停止</button>'
-            : '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="toggle-channel" data-id="' + escapeHtml(cfg.id) + '" data-start="1">启动</button>')
-          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="restart-channel" data-id="' + escapeHtml(cfg.id) + '">重启</button>'
-          + ((isWeixin || isFeishu)
-            ? '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="start-qr" data-kind="' + (isWeixin ? 'weixin' : 'feishu') + '" data-channel-id="' + escapeHtml(cfg.id) + '">' + (isWeixin ? '重新扫码' : '扫码建应用') + '</button>'
-            : '')
-          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="filter-pairing" data-id="' + escapeHtml(cfg.id) + '">配对</button>'
-          + '<button type="button" class="blora-button ba-settings-danger-btn" data-variant="ghost" data-size="sm" data-action="delete-channel" data-id="' + escapeHtml(cfg.id) + '">删除</button>'
+          + '<div class="ba-settings-channel__actions">'
+          + '<button type="button" class="blora-button ba-settings-icon-btn" data-variant="ghost" data-size="icon" data-action="edit-channel" data-id="' + escapeHtml(cfg.id) + '" title="编辑" aria-label="编辑"><span data-fluent-icon="edit-20-regular" data-fluent-size="18" aria-hidden="true"></span></button>'
+          + '<button type="button" role="switch" aria-checked="' + (running ? 'true' : 'false') + '" aria-label="' + escapeHtml(switchLabel) + '" title="' + escapeHtml(switchLabel) + '" class="ba-settings-switch" data-active="' + (running ? 'true' : 'false') + '" data-action="toggle-channel" data-id="' + escapeHtml(cfg.id) + '" data-start="' + (running ? '0' : '1') + '"><span class="ba-settings-switch__knob"></span></button>'
           + '</div>'
           + '</section>';
       }).join('') + '</div>';
     }
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">消息渠道</h3><p class="ba-settings-muted">连接微信、飞书、企业微信、iMessage 或 QQ，在聊天里直接使用 Blora；回复 /approve 可以审批工具调用。</p></div>'
+      + '<h3 class="ba-settings-heading">消息渠道</h3>'
       + '<div class="ba-settings-actions">'
-      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">' + (state.loading ? starHtml() + ' ' : '') + '刷新</button>'
+      + '<button type="button" class="blora-button ba-settings-icon-btn" data-variant="ghost" data-size="icon" data-action="refresh" title="刷新" aria-label="刷新">' + (state.loading ? starHtml() : '<span data-fluent-icon="arrow-clockwise-20-regular" data-fluent-size="18" aria-hidden="true"></span>') + '</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="open-add">＋ 添加渠道</button>'
       + '</div></div>'
       + renderNotice(state)
@@ -600,7 +584,7 @@
       },
     ];
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">选择要接入的平台</h3><p class="ba-settings-muted">扫码方式会自动获取并保存凭证；也可以手动填写已有应用凭证。</p></div>'
+      + '<h3 class="ba-settings-heading">选择平台</h3>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回</button>'
       + '</div>'
       + '<div class="ba-settings-add-grid">'
@@ -634,7 +618,7 @@
       + (o.readonly ? ' readonly' : '')
       + (o.autocomplete !== false ? ' autocomplete="' + (type === 'password' ? 'new-password' : 'off') + '"' : '')
       + ' spellcheck="false">'
-      + (type === 'password' ? '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="toggle-secret" data-field="' + escapeHtml(field) + '">显示</button>' : '')
+      + (type === 'password' ? '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="toggle-secret" data-secret-field="' + escapeHtml(field) + '">显示</button>' : '')
       + '</div>'
       + (o.hint ? '<span class="ba-settings-hint">' + escapeHtml(o.hint) + '</span>' : '')
       + '</label>';
@@ -650,12 +634,12 @@
   }
 
   function groupPolicyHint(platform) {
-    if (platform === 'weixin') return '个人微信 iLink Bot 主要面向 1v1 私聊，群聊建议保持默认 disabled。';
-    if (platform === 'feishu') return '飞书群内默认需 @机器人；若使用「白名单」策略需将发言人加入白名单或先批准配对。';
-    if (platform === 'bluebubbles') return 'iMessage 群推荐 mention（提及关键词，默认 blora）或 allowlist 策略。';
-    if (platform === 'qq') return 'QQ 群只推送 @机器人的消息（GROUP_AT_MESSAGE_CREATE）。推荐选 mention（@即可对话）；私聊请在上方「私聊访问策略」配置。';
-    if (platform === 'snowluma') return 'SnowLuma 接入 QQ 原生群消息：群里 @机器人 或回复引用即可对话，也可在「群授权」中开启 observe / proactive 主动群聊模式。';
-    return '按需选择群聊开放范围；disabled 时机器人在群内不响应。';
+    if (platform === 'weixin') return '个人微信以 1v1 私聊为主。';
+    if (platform === 'feishu') return '群内默认需 @机器人。';
+    if (platform === 'bluebubbles') return 'iMessage 群推荐 mention 或 allowlist 策略。';
+    if (platform === 'qq') return 'QQ 群只推送 @机器人的消息，推荐 mention。';
+    if (platform === 'snowluma') return '群内 @机器人 或引用回复即可对话。';
+    return '';
   }
 
   function renderFormHtml(state) {
@@ -665,26 +649,29 @@
     let credFields = '';
     switch (f.platform) {
       case 'weixin':
-        credFields = '<div class="ba-settings-inline-banner">推荐直接'
-          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="weixin"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码自动获取凭证</button>'
-          + '；手动修改 token 时请注意保持与 accountId 匹配。</div>'
+        credFields = '<div class="ba-settings-inline-banner">'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="weixin"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码自动获取</button>'
+          + '</div>'
           + '<div class="ba-settings-form-grid">'
-          + fieldText('微信 Bot Account ID', 'accountId', f.accountId, { placeholder: '扫码后自动填入' })
-          + renderSecretField('微信 Bot Token', 'token', f.token, preview || (state.formIsEdit ? '' : ''), 'iLink 登录凭证，重新扫码可自动刷新')
-          + fieldText('iLink API 地址（可选）', 'baseUrl', f.baseUrl, { placeholder: '默认 https://ilinkai.weixin.qq.com' })
-          + '</div>';
+          + fieldText('Bot Account ID', 'accountId', f.accountId, { placeholder: '扫码后自动填入' })
+          + renderSecretField('Bot Token', 'token', f.token, preview || (state.formIsEdit ? '' : ''), '')
+          + '</div>'
+          + '<details class="ba-settings-advanced"><summary>高级选项</summary>'
+          + '<div class="ba-settings-form-grid" style="margin-top:10px">'
+          + fieldText('iLink API 地址', 'baseUrl', f.baseUrl, { placeholder: '默认 https://ilinkai.weixin.qq.com' })
+          + '</div></details>';
         break;
       case 'feishu':
-        credFields = '<div class="ba-settings-inline-banner">没有现成应用？直接'
-          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="feishu"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码创建并授权</button>'
+        credFields = '<div class="ba-settings-inline-banner">'
+          + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="start-qr" data-kind="feishu"' + (state.formIsEdit ? ' data-channel-id="' + escapeHtml(f.id) + '"' : '') + '>扫码创建应用</button>'
           + '</div>'
           + '<div class="ba-settings-form-grid">'
           + fieldText('App ID', 'appId', f.appId, { placeholder: 'cli_xxxxxxxx' })
           + renderSecretField('App Secret', 'appSecret', f.appSecret, preview, '')
           + '<label class="ba-settings-field"><span class="ba-settings-label">域名</span>'
           + '<select class="blora-input" data-field="domain">'
-          + '<option value="feishu"' + (f.domain !== 'lark' ? ' selected' : '') + '>feishu（飞书中国版）</option>'
-          + '<option value="lark"' + (f.domain === 'lark' ? ' selected' : '') + '>lark（Lark 国际版）</option>'
+          + '<option value="feishu"' + (f.domain !== 'lark' ? ' selected' : '') + '>飞书（中国版）</option>'
+          + '<option value="lark"' + (f.domain === 'lark' ? ' selected' : '') + '>Lark（国际版）</option>'
           + '</select></label>'
           + '</div>';
         break;
@@ -695,42 +682,45 @@
           + '</div>';
         break;
       case 'qq':
-        credFields = '<p class="ba-settings-hint">在 QQ 开放平台（q.qq.com）创建机器人获取 AppID 与 AppSecret；官方后台「开发设置」需添加服务器出口 IP 白名单，并开通「QQ 群聊 / 单聊」能力。连接官方 WSS 网关（intent 1&lt;&lt;25），无需公网回调地址。</p>'
-          + '<div class="ba-settings-form-grid">'
-          + fieldText('App ID *', 'appId', f.appId, { placeholder: '1020xxxxxxxx（QQ 开放平台 AppID）' })
-          + renderSecretField('App Secret *', 'appSecret', f.appSecret, preview, 'AppSecret（ClientSecret），保存时留空保留原密钥')
-          + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="qqSandbox"' + (f.qqSandbox ? ' checked' : '') + '><span>使用 QQ 沙箱环境调试（正式群上线前请关闭）</span></label>'
+        credFields = '<div class="ba-settings-form-grid">'
+          + fieldText('App ID *', 'appId', f.appId, { placeholder: 'QQ 开放平台 AppID' })
+          + renderSecretField('App Secret *', 'appSecret', f.appSecret, preview, '')
+          + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="qqSandbox"' + (f.qqSandbox ? ' checked' : '') + '><span>使用 QQ 沙箱环境调试</span></label>'
           + '</div>';
         break;
       case 'snowluma':
-        credFields = '<div class="ba-settings-inline-banner">还没有部署 SnowLuma？'
+        credFields = '<div class="ba-settings-inline-banner">'
           + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="snowluma-wizard">部署向导</button>'
-          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="switch-section" data-section="snowluma">管理已部署实例</button></div>'
+          + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="switch-section" data-section="snowluma">管理实例</button></div>'
           + '<div class="ba-settings-form-grid">'
           + '<label class="ba-settings-field"><span class="ba-settings-label">连接模式 *</span><select class="blora-input" data-field="connectionMode">'
           + optionsHtml([
-              { value: 'websocket', label: 'websocket · 正向 WebSocket（连接 SnowLuma wsServers）' },
-              { value: 'websocket-reverse', label: 'websocket-reverse · 反向 WebSocket（SnowLuma 主动连 Blora）' },
-              { value: 'http-sse', label: 'http-sse · HTTP 动作 + SSE 事件流' },
-              { value: 'http-webhook', label: 'http-webhook · HTTP 动作 + 事件上报' },
+              { value: 'websocket', label: 'websocket · 正向 WebSocket' },
+              { value: 'websocket-reverse', label: 'websocket-reverse · 反向 WebSocket' },
+              { value: 'http-sse', label: 'http-sse · HTTP + SSE' },
+              { value: 'http-webhook', label: 'http-webhook · HTTP + 事件上报' },
             ], f.connectionMode || 'websocket') + '</select></label>'
-          + renderSecretField('OneBot accessToken *', 'token', f.token, preview, '在 SnowLuma WebUI「OneBot 配置」中对应节点的 accessToken；编辑时留空保留原值')
+          + renderSecretField('OneBot accessToken *', 'token', f.token, preview, '')
+          + '</div>'
+          + '<details class="ba-settings-advanced"><summary>高级选项</summary>'
+          + '<div class="ba-settings-form-grid" style="margin-top:10px">'
           + fieldText('WebSocket 服务地址', 'websocketUrl', f.websocketUrl, { placeholder: 'ws://127.0.0.1:3001/' })
           + fieldText('HTTP 服务地址', 'baseUrl', f.baseUrl, { placeholder: 'http://127.0.0.1:3000' })
-          + fieldText('回调基础地址 webhookBaseUrl（反向/上报模式）', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址；跨机填 http://<Blora可达IP>:端口' })
-          + fieldText('独立回调监听 webhookListen（可选）', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765' })
-          + '</div>'
-          + '<p class="ba-settings-hint">回调路径为 /webhooks/snowluma/&lt;渠道ID&gt;/&lt;令牌&gt;；令牌由后端根据 accessToken 派生。反向 WS 需在 SnowLuma wsClients.url 填入对应 ws(s):// 地址（role 选 Universal 或 Api），HTTP 上报填入 http(s):// 地址。</p>';
+          + fieldText('回调基础地址 webhookBaseUrl', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址' })
+          + fieldText('独立回调监听 webhookListen', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765' })
+          + '</div></details>';
         break;
       case 'bluebubbles':
         credFields = '<div class="ba-settings-form-grid">'
-          + fieldText('BlueBubbles 服务地址', 'serverUrl', f.serverUrl, { placeholder: 'http://127.0.0.1:1234 或 Mac 局域网地址' })
-          + renderSecretField('BlueBubbles 密码', 'password', f.password, preview, '')
-          + fieldText('回调基础地址 webhookBaseUrl（跨机必填）', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址；跨机填 http://<本机可达IP>:端口' })
-          + fieldText('独立回调监听 webhookListen（可选）', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765（仅开放 webhook 路由）' })
-          + fieldText('群聊提及关键词（逗号分隔）', 'mentionPatternsText', f.mentionPatternsText, { placeholder: '默认匹配 blora，如 blora, 小布' })
+          + fieldText('服务地址', 'serverUrl', f.serverUrl, { placeholder: 'http://127.0.0.1:1234' })
+          + renderSecretField('密码', 'password', f.password, preview, '')
           + '</div>'
-          + '<p class="ba-settings-hint">需在一台已登录 Apple 信息的 Mac 上运行 BlueBubbles Server。跨机且 Blora 仅监听 127.0.0.1 时，建议同时配置 webhookListen 与 webhookBaseUrl。</p>';
+          + '<details class="ba-settings-advanced"><summary>高级选项</summary>'
+          + '<div class="ba-settings-form-grid" style="margin-top:10px">'
+          + fieldText('回调基础地址 webhookBaseUrl', 'webhookBaseUrl', f.webhookBaseUrl, { placeholder: '默认同 daemon 地址' })
+          + fieldText('独立回调监听 webhookListen', 'webhookListen', f.webhookListen, { placeholder: '如 0.0.0.0:8765' })
+          + fieldText('群聊提及关键词', 'mentionPatternsText', f.mentionPatternsText, { placeholder: '默认 blora' })
+          + '</div></details>';
         break;
       default:
         credFields = '';
@@ -743,52 +733,55 @@
       qqPermissionsSection = '<section class="ba-settings-card ba-settings-form-section" data-qq-permissions>'
         + '<div class="ba-connect-card__head"><strong>QQ 平台权限</strong></div>'
         + renderPermissionList(perms)
-        + '<p class="ba-settings-hint">权限由 QQ 开放平台网关和群设置决定；未开通时会降级到基础群聊/单聊。在 q.qq.com 申请或调整群设置后，重启渠道即可重新探测。</p>'
         + '</section>';
     }
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">' + (state.formIsEdit ? '编辑渠道' : '添加' + escapeHtml(meta.label)) + '</h3>'
-      + '<p class="ba-settings-muted">' + escapeHtml(meta.label) + (state.formIsEdit ? ' · 保存后自动热重启该渠道' : ' · 带 * 的常用项配置好即可，高级项可保持默认') + '</p></div>'
+      + '<h3 class="ba-settings-heading">' + (state.formIsEdit ? '编辑渠道' : '添加' + escapeHtml(meta.label)) + '</h3>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回</button></div>'
       + renderNotice(state)
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-card__head"><strong>基础信息</strong></div>'
       + '<div class="ba-settings-form-grid">'
-      + fieldText('渠道 ID *', 'id', f.id, { readonly: state.formIsEdit, hint: state.formIsEdit ? '渠道 ID 创建后不可修改' : '字母/数字/-/_，例如 feishu-main', placeholder: 'feishu-main' })
-      + fieldText('显示名称', 'name', f.name, { placeholder: '可选，方便在列表里辨认' })
-      + fieldText('绑定工作区路径', 'workspace', f.workspace, { placeholder: '留空使用 daemon 默认工作区' })
-      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="enabled"' + (f.enabled ? ' checked' : '') + '><span>启用该渠道（保存后自动启动连接）</span></label>'
-      + '</div></section>'
+      + fieldText('渠道 ID *', 'id', f.id, { readonly: state.formIsEdit, placeholder: 'feishu-main' })
+      + fieldText('显示名称', 'name', f.name, { placeholder: '可选' })
+      + '</div>'
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="enabled"' + (f.enabled ? ' checked' : '') + '><span>启用该渠道（保存后自动启动）</span></label>'
+      + '</section>'
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-card__head"><strong>接入凭证</strong></div>'
       + credFields
       + '</section>'
       + qqPermissionsSection
       + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong>权限与访问策略</strong></div>'
+      + '<div class="ba-connect-card__head"><strong>访问控制</strong></div>'
       + '<div class="ba-settings-form-grid">'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">权限模式（工具审批策略）</span><select class="blora-input" data-field="permissionMode">'
-      + optionsHtml(PERMISSION_MODES, f.permissionMode) + '</select>'
-      + '<span class="ba-settings-hint">除显式 yolo 外均不会全自动放行高危工具；在 IM 内回复 /approve 即可放行。</span></label>'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">私聊访问策略</span><select class="blora-input" data-field="dmPolicy">'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">工具审批</span><select class="blora-input" data-field="permissionMode">'
+      + optionsHtml(PERMISSION_MODES, f.permissionMode) + '</select></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">私聊策略</span><select class="blora-input" data-field="dmPolicy">'
       + optionsHtml(DM_POLICIES, f.dmPolicy) + '</select></label>'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">群聊访问策略</span><select class="blora-input" data-field="groupPolicy">'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">群聊策略</span><select class="blora-input" data-field="groupPolicy">'
       + optionsHtml(GROUP_POLICIES, f.groupPolicy) + '</select>'
       + '<span class="ba-settings-hint">' + escapeHtml(groupPolicyHint(f.platform)) + '</span></label>'
-      + fieldText('白名单用户 ID（逗号或空格分隔）', 'allowedUsersText', f.allowedUsersText, { hint: '非空时未列入的用户静默忽略；留空配合 pairing 策略可向陌生人发配对码。' })
-      + '<label class="ba-settings-field ba-settings-check' + (state.highlightAllowAll ? ' ba-settings-attention' : '') + '"><input type="checkbox" data-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（open 策略必需，慎用）</span></label>'
-      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="requireMention"' + (f.requireMention ? ' checked' : '') + '><span>群聊需要 @ 机器人或关键词才响应</span></label>'
       + '</div>'
-      + '<details class="ba-settings-advanced"><summary>高级选项（群白名单、多行拆分等）</summary>'
+      + '<details class="ba-settings-advanced"' + (state.highlightAllowAll ? ' open' : '') + '><summary>高级选项（白名单、工作区等）</summary>'
       + '<div class="ba-settings-form-grid" style="margin-top:10px">'
+      + fieldText('绑定工作区路径', 'workspace', f.workspace, { placeholder: '留空使用默认工作区' })
+      + fieldText('白名单用户 ID（逗号或空格分隔）', 'allowedUsersText', f.allowedUsersText, { placeholder: '留空不限制' })
+      + '<label class="ba-settings-field ba-settings-check' + (state.highlightAllowAll ? ' ba-settings-attention' : '') + '"><input type="checkbox" data-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（开放策略必需，慎用）</span></label>'
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="requireMention"' + (f.requireMention ? ' checked' : '') + '><span>群聊需要 @ 机器人或关键词才响应</span></label>'
       + fieldText('允许的群 ID（逗号分隔，留空不限群）', 'groupAllowedIdsText', f.groupAllowedIdsText, {
-        hint: f.platform === 'bluebubbles' ? 'iMessage 群 GUID 形如 iMessage;+;chat...，请完整填写（含 ;+;），切勿拆成手机号。' : (f.platform === 'qq' ? 'QQ 群白名单填写 group_openid（不加白名单时留空即可）。' : ''),
+        hint: f.platform === 'bluebubbles' ? 'iMessage 群 GUID 完整填写（含 ;+;）。' : (f.platform === 'qq' ? 'QQ 群白名单填写 group_openid。' : ''),
       })
       + (f.platform === 'weixin' ? '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-field="splitMultiline"' + (f.splitMultiline ? ' checked' : '') + '><span>多行文本按行拆成多条气泡</span></label>' : '')
       + '</div></details>'
       + '</section>'
       + '<div class="ba-settings-sticky-bar">'
+      + (state.formIsEdit
+        ? '<button type="button" class="blora-button ba-settings-danger-btn" data-variant="ghost" data-action="delete-channel" data-id="' + escapeHtml(f.id) + '">删除渠道</button>'
+          + '<button type="button" class="blora-button" data-variant="ghost" data-action="restart-channel" data-id="' + escapeHtml(f.id) + '">重启渠道</button>'
+        : '')
+      + '<span class="ba-settings-sticky-bar__spacer"></span>'
       + '<button type="button" class="blora-button" data-variant="outline" data-action="back-list">取消</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-action="save-form"' + (state.busy ? ' disabled' : '') + '>'
       + (state.busy ? starHtml() + ' ' + escapeHtml(state.busy) : (state.formIsEdit ? '保存并应用' : '创建并启用')) + '</button>'
@@ -811,9 +804,7 @@
     const deadline = qr.deadlineMs || (now + 300000);
     const remainSec = Math.max(0, Math.round((deadline - now) / 1000));
     const percent = Math.max(0, Math.min(100, Math.round(((deadline - now) / 300000) * 100)));
-    const hint = isWx
-      ? '请使用个人微信“扫一扫”扫描下方二维码，并在手机上确认登录 iLink Bot。二维码过期会自动刷新（最多 3 次）。'
-      : '请使用飞书（或 Lark）“扫一扫”扫描下方二维码并确认授权。完成后会自动获得 App ID / Secret、识别飞书或 Lark 域名并启动长连接。';
+    const hint = isWx ? '用微信扫一扫，并在手机上确认。' : '用飞书或 Lark 扫一扫并确认授权。';
     return '<div class="ba-settings-toolbar">'
       + '<div><h3 class="ba-settings-heading">' + escapeHtml(title) + '</h3><p class="ba-settings-muted">' + escapeHtml(hint) + '</p></div>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="back-list">返回列表</button>'
@@ -841,7 +832,6 @@
           + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="copy-qr-url">复制扫码链接</button>'
           + (failed ? '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="retry-qr">重新生成二维码</button>' : '')
           + '</div>'
-          + '<p class="ba-settings-hint">二维码由本机 daemon 生成。</p>'
         : (!done && !failed ? '<p>' + starHtml() + ' 正在准备二维码…</p>' : ''))
       + '</div></div>';
   }
@@ -857,7 +847,7 @@
     const gPending = ((state.groups && state.groups.pending) || []).length;
     return '<div class="ba-settings-subtabs" role="tablist">'
       + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'list' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="list">渠道列表</button>'
-      + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'pairing' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="pairing">配对审批'
+      + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'pairing' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="pairing">私聊授权'
       + (userPending ? ' <span class="ba-settings-pill">' + userPending + '</span>' : '')
       + '</button>'
       + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'groups' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="groups">群聊授权'
@@ -903,24 +893,22 @@
     };
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">群聊授权（按群审批 + 成员范围）</h3>'
-      + '<p class="ba-settings-muted">私聊已授权用户在群里 @ 机器人即可自动提交本群授权申请；也可在这里手动添加群 ID。批准后选择「仅私聊已授权成员」或「所有人可用」。</p></div>'
-      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">刷新</button></div>'
+      + '<h3 class="ba-settings-heading">群聊授权</h3>'
+      + '<button type="button" class="blora-button ba-settings-icon-btn" data-variant="ghost" data-size="icon" data-action="refresh" title="刷新" aria-label="刷新"><span data-fluent-icon="arrow-clockwise-20-regular" data-fluent-size="18" aria-hidden="true"></span></button></div>'
       + renderNotice(state)
       + renderSubTabs('groups', state)
-      + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong>手动添加 / 批准指定群</strong></div>'
-      + '<p class="ba-settings-hint">注意：QQ 的群 ID 是官方回调返回的 <code>group_openid</code>（在群内发送 <code>/group</code> 可查到本群 ID），不是数字 QQ 群号。填错将无法匹配消息来源。</p>'
+      + '<details class="ba-settings-advanced"><summary>手动添加群</summary>'
+      + '<p class="ba-settings-hint">群内发送 <code>/group</code> 获取群 ID；QQ 填写 <code>group_openid</code>，不是 QQ 群号。</p>'
       + '<div class="ba-settings-code-bar">'
       + '<select class="blora-input" data-group-add-channel>' + channelOptions + '</select>'
       + '<input class="blora-input" data-group-add-id placeholder="输入群 ID（group_openid 等）" autocomplete="off" spellcheck="false">'
       + '<select class="blora-input" data-group-add-scope><option value="authorized" selected>仅私聊已授权成员</option><option value="all">所有人可用</option></select>'
       + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="group-add-manual">添加并批准</button>'
-      + '</div></section>'
+      + '</div></details>'
       + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>待批准群申请 (' + pending.length + ')</strong></div>'
-      + (pending.length ? pending.map(i => rowHtml(i, true)).join('') : '<p class="ba-settings-muted">当前没有待批准的群申请。私聊已授权用户在群里 @ 机器人即可自动产生申请。</p>') + '</section>'
+      + (pending.length ? pending.map(i => rowHtml(i, true)).join('') : '<p class="ba-settings-muted">当前没有待批准的群申请</p>') + '</section>'
       + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>已授权群 (' + approved.length + ')</strong></div>'
-      + (approved.length ? approved.map(i => rowHtml(i, false)).join('') : '<p class="ba-settings-muted">还没有已授权的群。</p>') + '</section>';
+      + (approved.length ? approved.map(i => rowHtml(i, false)).join('') : '<p class="ba-settings-muted">暂无已授权群</p>') + '</section>';
   }
 
   function renderPairingHtml(state) {
@@ -944,7 +932,7 @@
           + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="pairing-approve" data-channel-id="' + escapeHtml(p.channelId) + '" data-user-id="' + escapeHtml(p.userId) + '">批准该用户</button>'
           + '</div>';
       }).join('')
-      : '<p class="ba-settings-muted">当前没有待批准的配对请求。</p>';
+      : '<p class="ba-settings-muted">暂无待批准请求</p>';
 
     const approvedRows = approvedList.length
       ? approvedList.map(p => {
@@ -955,7 +943,7 @@
           + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="pairing-revoke" data-channel-id="' + escapeHtml(p.channelId) + '" data-user-id="' + escapeHtml(p.userId) + '">撤销授权</button>'
           + '</div>';
       }).join('')
-      : '<p class="ba-settings-muted">还没有已批准的用户。</p>';
+      : '<p class="ba-settings-muted">暂无已授权用户</p>';
 
     const channelOptions = (state.items || []).map(item => {
       const id = item.config && item.config.id;
@@ -963,14 +951,14 @@
     }).join('');
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">配对与授权</h3><p class="ba-settings-muted">新用户私聊机器人时会收到 8 位配对码。在这里批准待批用户，或凭配对码批准。</p></div>'
-      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">刷新</button>'
+      + '<h3 class="ba-settings-heading">私聊授权</h3>'
+      + '<button type="button" class="blora-button ba-settings-icon-btn" data-variant="ghost" data-size="icon" data-action="refresh" title="刷新" aria-label="刷新"><span data-fluent-icon="arrow-clockwise-20-regular" data-fluent-size="18" aria-hidden="true"></span></button>'
       + '</div>'
       + renderNotice(state)
       + subTabs
       + (filter ? '<div class="ba-settings-inline-banner">仅显示渠道「' + escapeHtml(filter) + '」的配对记录 <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="clear-pairing-filter">显示全部</button></div>' : '')
       + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong>凭配对码批准</strong></div>'
+      + '<div class="ba-connect-card__head"><strong>输入配对码</strong></div>'
       + '<div class="ba-settings-code-bar">'
       + '<select class="blora-input" data-pairing-code-channel>' + channelOptions + '</select>'
       + '<input class="blora-input" data-pairing-code-input placeholder="输入 8 位配对码（如 K7M2P9QX）" maxlength="16" autocomplete="off" spellcheck="false">'
@@ -990,7 +978,6 @@
     const rt = (st && st.runtime) || {};
     const im = (st && st.install_method) || { label: '未知', kind: 'development', can_auto_apply: false };
     const isBusy = Boolean(u.busy);
-    const modeLabel = cfg.mode === 'staged' ? '自动更新并在空闲生效' : (cfg.mode === 'notify' ? '仅检查并提示' : '关闭自动更新');
     const channelLabel = cfg.channel === 'beta' ? '测试版（beta）' : '稳定版（stable）';
     let headline = '';
     let tone = 'info';
@@ -998,7 +985,7 @@
       headline = '更新状态异常：' + u.error;
       tone = 'danger';
     } else if (rt.staged_version) {
-      headline = '新版本 ' + rt.staged_version + ' 已下载校验完成，将在无活动任务或下次启动时生效';
+      headline = '新版本 ' + rt.staged_version + ' 已下载校验完成，空闲时生效';
       tone = 'success';
     } else if (rt.available_version) {
       headline = '发现新版本 ' + rt.available_version + '（当前 ' + ((st && st.current_version) || '') + '）';
@@ -1009,69 +996,69 @@
     } else {
       headline = isBusy ? '正在读取版本与更新状态…' : '尚未读取更新状态';
     }
-    const formatTime = ts => {
+    const format = ts => {
       if (!ts) return '尚未检查';
       try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (_) { return String(ts); }
     };
-    const modeOptions = [
-      { value: 'staged', label: '自动检查、后台下载并在空闲时生效' },
-      { value: 'notify', label: '仅检查并提示新版本' },
-      { value: 'off', label: '关闭自动更新（仍可手动检查）' },
-    ].map(o => '<option value="' + o.value + '"' + (cfg.mode === o.value ? ' selected' : '') + '>' + o.label + '</option>').join('');
-    const channelOptions = [
-      { value: 'stable', label: '稳定版（stable · 正式 Release）' },
-      { value: 'beta', label: '测试版（beta · 包含预发布版本）' },
-    ].map(o => '<option value="' + o.value + '"' + (cfg.channel === o.value ? ' selected' : '') + '>' + o.label + '</option>').join('');
-
-    const safeUrl = /^https:\/\/github\.com\//.test(rt.release_url || '') ? rt.release_url : '';
     const confirmHint = action => u.confirmAction === action ? '再次点击确认执行' : '';
+    const safeUrl = /^https:\/\/github\.com\//.test(rt.release_url || '') ? rt.release_url : '';
+
+    const modeCards = [
+      { value: 'staged', title: '自动更新', desc: '后台下载，空闲时切换' },
+      { value: 'notify', title: '仅提示', desc: '发现新版本时提醒' },
+      { value: 'off', title: '关闭自动更新', desc: '只手动检查' },
+    ].map(o =>
+      '<button type="button" class="ba-settings-choice" data-active="' + (cfg.mode === o.value ? 'true' : 'false') + '" data-update-field="mode" data-value="' + o.value + '"' + (isBusy ? ' disabled' : '') + ' data-action="update-option" data-field="mode">'
+      + '<strong>' + o.title + '</strong><span>' + o.desc + '</span></button>'
+    ).join('');
 
     return '<div class="ba-settings-section" data-updates-section>'
-      + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">自动更新</h3>'
-      + '<p class="ba-settings-muted">从 GitHub Releases 检查新版本，下载并校验后切换；失败自动回滚。</p></div>'
-      + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="update-refresh"' + (isBusy ? ' disabled' : '') + '>刷新状态</button></div>'
+      + '<div class="ba-settings-toolbar"><h3 class="ba-settings-heading">自动更新</h3>'
+      + '<button type="button" class="blora-button ba-settings-icon-btn" data-variant="ghost" data-size="icon" data-action="update-refresh" title="刷新状态" aria-label="刷新状态"' + (isBusy ? ' disabled' : '') + '><span data-fluent-icon="arrow-clockwise-20-regular" data-fluent-size="18" aria-hidden="true"></span></button></div>'
       + (u.notice ? '<div class="ba-settings-notice" data-tone="success" role="status">' + escapeHtml(u.notice) + '</div>' : '')
       + (u.error ? '<div class="ba-settings-notice" data-tone="danger" role="alert">' + escapeHtml(u.error) + '</div>' : '')
-      + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong data-update-headline data-tone="' + tone + '">' + (isBusy ? starHtml() + ' ' : '') + escapeHtml(headline) + '</strong></div>'
-      + '<div class="ba-connect-detail__grid">'
-      + '<span>当前版本</span><span>' + escapeHtml((st && st.current_version) || '—') + '</span>'
-      + '<span>安装方式</span><span>' + escapeHtml(im.label || im.kind || '—') + '</span>'
-      + '<span>当前策略</span><span>' + escapeHtml(modeLabel) + ' · ' + escapeHtml(channelLabel) + '</span>'
-      + '<span>最近检查</span><span>' + escapeHtml(formatTime(rt.last_checked_at)) + '</span>'
-      + (rt.available_version ? '<span>最新可用版本</span><span>' + escapeHtml(rt.available_version) + (safeUrl ? ' · <a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">查看 GitHub Release</a>' : '') + '</span>' : '')
-      + (rt.previous_version ? '<span>上一版本</span><span>' + escapeHtml(rt.previous_version) + '</span>' : '')
-      + (rt.last_error ? '<span>最近错误</span><span>' + escapeHtml(rt.last_error) + '</span>' : '')
+      + '<section class="ba-settings-card ba-settings-update-hero" data-update-headline data-tone="' + tone + '">'
+      + '<div class="ba-settings-update-hero__main">'
+      + '<span class="ba-settings-update-version">' + escapeHtml((st && st.current_version) || '—') + '</span>'
+      + '<strong>' + (isBusy ? starHtml() + ' ' : '') + escapeHtml(headline) + '</strong>'
       + '</div>'
-      + (st && st.supports_apply === false ? '<p class="ba-settings-hint">当前安装方式不支持原地自动切换，请使用对应安装包或包管理器升级。上方“检查更新”仍可用于获取版本提醒。</p>' : '')
+      + '<div class="ba-settings-muted">' + escapeHtml(im.label || im.kind || '—') + ' · 上次检查 ' + escapeHtml(format(rt.last_checked_at))
+      + (safeUrl ? ' · <a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">Release</a>' : '') + '</div>'
+      + (st && st.supports_apply === false ? '<p class="ba-settings-hint">当前安装方式不支持原地自动切换，请使用对应安装包或包管理器升级。</p>' : '')
       + '</section>'
       + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">更新策略</span>'
-      + '<select class="blora-input" data-update-field="mode"' + (isBusy ? ' disabled' : '') + '>' + modeOptions + '</select></label>'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">发布频道</span>'
-      + '<select class="blora-input" data-update-field="channel"' + (isBusy ? ' disabled' : '') + '>' + channelOptions + '</select></label>'
-      + '<p class="ba-settings-hint">默认 stable 频道只匹配正式发布的 Release（不含 prerelease）。设置保存在 ~/.blora/update.json。</p>'
+      + '<div class="ba-connect-card__head"><strong>更新方式</strong></div>'
+      + '<div class="ba-settings-choices">' + modeCards + '</div>'
+      + '<div class="ba-settings-actions" style="justify-content:space-between;flex-wrap:wrap;gap:12px">'
+      + '<select class="ba-settings-visually-hidden" data-update-field="channel" aria-hidden="true" tabindex="-1"><option value="stable"' + (cfg.channel !== 'beta' ? ' selected' : '') + '>稳定版</option><option value="beta"' + (cfg.channel === 'beta' ? ' selected' : '') + '>测试版</option></select>'
+      + '<div class="ba-settings-segmented" role="radiogroup" aria-label="发布频道">'
+      + '<button type="button" class="ba-settings-segment" data-active="' + (cfg.channel !== 'beta' ? 'true' : 'false') + '" data-update-field="channel" data-action="update-option" data-field="channel" data-value="stable"' + (isBusy ? ' disabled' : '') + '>稳定版</button>'
+      + '<button type="button" class="ba-settings-segment" data-active="' + (cfg.channel === 'beta' ? 'true' : 'false') + '" data-update-field="channel" data-action="update-option" data-field="channel" data-value="beta"' + (isBusy ? ' disabled' : '') + '>测试版</button>'
+      + '</div>'
+      + '<span class="ba-settings-muted">检查间隔 <strong>' + escapeHtml(String(cfg.check_interval_hours || 6)) + ' 小时</strong></span>'
+      + '</div>'
       + '</section>'
-      + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<div class="ba-connect-card__head"><strong>手动操作</strong></div>'
-      + '<div class="ba-settings-actions" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">'
-      + '<button type="button" class="blora-button" data-variant="primary" data-action="update-check"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'check' ? starHtml() + ' ' : '') + '检查更新</button>'
+      + '<div class="ba-settings-actions">'
+      + '<button type="button" class="blora-button" data-variant="outline" data-action="update-check"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'check' ? starHtml() + ' ' : '') + '检查更新</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-action="update-apply"' + (isBusy || (st && st.supports_apply === false) ? ' disabled' : '') + '>' + (u.busy === 'apply' ? starHtml() + ' ' : '') + (confirmHint('apply') || '立即更新并重启') + '</button>'
-      + '<button type="button" class="blora-button" data-variant="ghost" data-action="update-rollback"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'rollback' ? starHtml() + ' ' : '') + (confirmHint('rollback') || '回滚上一版本') + '</button>'
-      + '</div>'
-      + '</section></div>';
+      + '<button type="button" class="blora-button ba-settings-danger-btn" data-variant="ghost" data-action="update-rollback"' + (isBusy ? ' disabled' : '') + '>' + (u.busy === 'rollback' ? starHtml() + ' ' : '') + (confirmHint('rollback') || '回滚上一版本') + '</button>'
+      + '</div></div>';
   }
 
   function renderAboutHtml(state) {
-    const online = (state.items || []).filter(i => i.state === 'online').length;
-    return '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">关于 Blora 设置</h3>'
-      + '<p class="ba-settings-muted">设置保存在本机 Blora 配置中；消息渠道由后台服务托管。</p></div></div>'
+    const items = state.items || [];
+    const online = items.filter(i => i.state === 'online').length;
+    return '<div class="ba-settings-toolbar"><h3 class="ba-settings-heading">关于</h3></div>'
+      + '<div class="ba-settings-stat-row">'
+      + '<div class="ba-settings-stat"><strong>' + items.length + '</strong><span>已配置渠道</span></div>'
+      + '<div class="ba-settings-stat"><strong>' + online + '</strong><span>在线</span></div>'
+      + '<div class="ba-settings-stat"><strong>0600</strong><span>密钥文件权限</span></div>'
+      + '</div>'
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-detail__grid">'
-      + '<span>已配置渠道</span><span>' + (state.items || []).length + ' 个（在线 ' + online + ' 个）</span>'
-      + '<span>配置文件目录</span><span>~/.blora/channels/（Unix 强制 0600 权限，密钥脱敏返回）</span>'
-      + '<span>默认审批策略</span><span>auto（高危操作需 IM 内 /approve 或飞书卡片审批）；可在渠道编辑里改为 ask</span>'
-      + '<span>完整文档</span><span>仓库内 <code>docs/operations/channels.md</code></span>'
+      + '<span>配置目录</span><span><code>~/.blora/channels/</code></span>'
+      + '<span>默认审批</span><span>在聊天内回复 <code>/approve</code> 或 <code>/deny</code></span>'
+      + '<span>完整文档</span><span><code>docs/operations/channels.md</code></span>'
       + '</div></section>';
   }
 
@@ -1131,21 +1118,20 @@
     const saving = Boolean(ns.saving);
     const busyStar = saving ? starHtml() + ' ' : '';
     return '<div class="ba-settings-section" data-new-session-section>'
-      + '<div class="ba-settings-section__header"><h3>新对话默认</h3>'
-      + '<p class="ba-settings-hint">设置新建对话时默认使用的模型、运行模式和权限模式。选择「跟随默认」则不覆盖系统默认。</p></div>'
+      + '<div class="ba-settings-toolbar"><h3 class="ba-settings-heading">新对话默认</h3></div>'
       + renderNotice(state)
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<label class="ba-settings-field"><span class="ba-settings-label">默认模型</span>'
       + '<select class="blora-input" data-new-session-field="model"' + (saving ? ' disabled' : '') + '>'
-      + optionsHtml(newSessionModelOptions(ns), ns.model || '') + '</select>'
-      + '<span class="ba-settings-hint">模型列表来自已配置的提供商；保存后下次新建对话生效。</span></label>'
+      + optionsHtml(newSessionModelOptions(ns), ns.model || '') + '</select></label>'
+      + '<div class="ba-settings-form-grid">'
       + '<label class="ba-settings-field"><span class="ba-settings-label">运行模式</span>'
       + '<select class="blora-input" data-new-session-field="mode"' + (saving ? ' disabled' : '') + '>'
       + optionsHtml(NEW_SESSION_MODE_OPTIONS, ns.mode || '') + '</select></label>'
       + '<label class="ba-settings-field"><span class="ba-settings-label">权限模式</span>'
       + '<select class="blora-input" data-new-session-field="permission"' + (saving ? ' disabled' : '') + '>'
-      + optionsHtml(NEW_SESSION_PERMISSION_OPTIONS, ns.permission || '') + '</select>'
-      + '<span class="ba-settings-hint">权限模式决定新对话执行工具时的审批策略。</span></label>'
+      + optionsHtml(NEW_SESSION_PERMISSION_OPTIONS, ns.permission || '') + '</select></label>'
+      + '</div>'
       + '<div class="ba-settings-actions">'
       + '<button type="button" class="blora-button" data-variant="primary" data-action="save-new-session"' + (saving ? ' disabled' : '') + '>'
       + busyStar + (saving ? '正在保存' : '保存') + '</button>'
@@ -1311,7 +1297,7 @@
           refreshGroups(),
         ]);
         state.items = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
-        if (showToastNotice) state.notice = { text: '已刷新渠道状态与配对列表', tone: 'success' };
+        if (showToastNotice) state.notice = { text: '已刷新', tone: 'success' };
       } catch (err) {
         state.notice = { text: err.message || '读取渠道失败', tone: 'danger' };
       } finally {
@@ -1603,6 +1589,27 @@
         case 'update-refresh':
           await refreshUpdates(false);
           break;
+        case 'update-option': {
+          const field = ds.field || '';
+          const value = ds.value || '';
+          if (!field || !value || state.updates.busy) break;
+          state.updates.busy = 'config';
+          render();
+          const body = {};
+          if (field === 'mode') body.mode = value;
+          if (field === 'channel') body.channel = value;
+          try {
+            state.updates.status = await request('/api/update/config', { method: 'PUT', body });
+            state.updates.notice = '自动更新配置已保存';
+            state.updates.error = null;
+          } catch (err) {
+            state.updates.error = err.message || '保存配置失败';
+          } finally {
+            state.updates.busy = '';
+            if (state.section === 'updates') render();
+          }
+          break;
+        }
         case 'update-check':
           await handleUpdateAction('check');
           break;
@@ -1759,7 +1766,7 @@
           const start = ds.start === '1';
           try {
             await request('/api/channels/' + encodeURIComponent(ds.id) + (start ? '/start' : '/stop'), { method: 'POST' });
-            state.notice = { text: start ? '已请求启动渠道' : '已停止渠道', tone: 'success' };
+            state.notice = { text: start ? '已启动渠道' : '已停止渠道', tone: 'success' };
           } catch (err) {
             state.notice = { text: err.message || '操作失败', tone: 'danger' };
           }
@@ -2484,9 +2491,8 @@
       page.setAttribute('aria-label', '设置');
       page.innerHTML = '<div class="ba-settings-shell" data-settings-root>'
         + '<div class="ba-settings-topbar">'
-        + '<button type="button" class="blora-button ba-settings-back" data-variant="ghost" data-size="sm" data-action="close">← 返回对话</button>'
+        + '<button type="button" class="blora-button ba-settings-back" data-variant="ghost" data-size="sm" data-action="close"><span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span><span>返回对话</span></button>'
         + '<span class="ba-settings-topbar__title">设置</span>'
-        + '<span class="ba-settings-topbar__hint">Esc 返回</span>'
         + '</div>'
         + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
         + '</div>';

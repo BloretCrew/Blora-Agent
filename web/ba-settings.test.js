@@ -497,6 +497,22 @@ test('renderListHtml exposes stable card/state hooks for in-place status updates
   assert.ok(html.includes('data-channel-card="fs-1"'));
   assert.ok(html.includes('data-state-cell="fs-1"'));
   assert.ok(html.includes('data-error-cell="fs-1" hidden'));
+  // 图形化单行渠道卡片：每行只有编辑图标与开关，不再堆叠多个按钮
+  assert.ok(html.includes('role="switch"'));
+  assert.ok(!html.includes('data-action="restart-channel"'));
+  assert.ok(!html.includes('data-action="filter-pairing"'));
+});
+
+test('secret visibility toggle does not shadow form field inputs', () => {
+  const html = mod.renderFormHtml({
+    form: mod.emptyForm('feishu', 'fs-1'),
+    formIsEdit: false,
+    formPreviews: null,
+    busy: '',
+    notice: null,
+  });
+  assert.ok(html.includes('data-secret-field="appSecret"'));
+  assert.ok(!html.includes('data-action="toggle-secret" data-field="appSecret"'));
 });
 
 test('QQ permission summary, panel, form section and planStatusPatch render all four states', () => {
@@ -651,7 +667,7 @@ test('open() renders settings as a page with sidebar pagination and back chrome'
     env.emitSidebarClick('switch-section', { section: 'about' });
     await flush(20);
     assert.equal(env.sidebarState.section, 'about');
-    assert.ok(env.bodyNode.innerHTML.includes('关于 Blora 设置'));
+    assert.ok(env.bodyNode.innerHTML.includes('关于'));
     fresh.close();
     await flush(20);
     assert.equal(global.window.BloraSettings.isOpen(), false);

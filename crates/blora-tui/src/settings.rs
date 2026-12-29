@@ -1234,7 +1234,7 @@ pub(super) fn dispatch_pointer_with(
 pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 3,
-        1 => 10,
+        1 => 7,
         2 => 3,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
@@ -1827,33 +1827,21 @@ pub(super) fn apply_settings_row(
             *message_roles = enabled;
         }
         (1, 3) => {
-            let next = !user_message_tint();
-            USER_MESSAGE_TINT.store(next, Ordering::Relaxed);
-        }
-        (1, 4) => {
-            let next = !markdown_block_spacing();
-            MARKDOWN_BLOCK_SPACING.store(next, Ordering::Relaxed);
-        }
-        (1, 5) => {
             let next = !focus_mode();
             FOCUS_MODE.store(next, Ordering::Relaxed);
         }
-        (1, 6) => {
+        (1, 4) => {
             let next = !hide_empty_sessions();
             HIDE_EMPTY_SESSIONS.store(next, Ordering::Relaxed);
         }
-        (1, 7) => {
-            let next = !info_panel_bars();
-            INFO_PANEL_BARS.store(next, Ordering::Relaxed);
-        }
-        (1, 8) => {
+        (1, 5) => {
             let enabled = !*reduce_motion;
             preferences
                 .set_reduce_motion(enabled)
                 .map_err(blora_types::BloraError::Other)?;
             *reduce_motion = enabled;
         }
-        (1, 9) => {
+        (1, 6) => {
             let next = (IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) + 1) % 4;
             IMAGE_PROTOCOL_MODE.store(next, Ordering::Relaxed);
         }
@@ -2035,18 +2023,9 @@ mod appearance_settings_tests {
         let runtime =
             blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         let initial_focus = focus_mode();
-        let initial_tint = user_message_tint();
-        let initial_spacing = markdown_block_spacing();
         let initial_hide = hide_empty_sessions();
-        let initial_bars = info_panel_bars();
 
-        for (row, expected) in [
-            (3, !initial_tint),
-            (4, !initial_spacing),
-            (5, !initial_focus),
-            (6, !initial_hide),
-            (7, !initial_bars),
-        ] {
+        for (row, expected) in [(3, !initial_focus), (4, !initial_hide)] {
             apply_settings_row(
                 &runtime,
                 &mut false,
@@ -2061,11 +2040,8 @@ mod appearance_settings_tests {
             )
             .unwrap();
             let actual = match row {
-                3 => user_message_tint(),
-                4 => markdown_block_spacing(),
-                5 => focus_mode(),
-                6 => hide_empty_sessions(),
-                7 => info_panel_bars(),
+                3 => focus_mode(),
+                4 => hide_empty_sessions(),
                 _ => unreachable!(),
             };
             assert_eq!(actual, expected, "row {row}");
@@ -2073,10 +2049,7 @@ mod appearance_settings_tests {
 
         // Restore defaults so parallel tests see the standard state.
         FOCUS_MODE.store(initial_focus, Ordering::Relaxed);
-        USER_MESSAGE_TINT.store(initial_tint, Ordering::Relaxed);
-        MARKDOWN_BLOCK_SPACING.store(initial_spacing, Ordering::Relaxed);
         HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
-        INFO_PANEL_BARS.store(initial_bars, Ordering::Relaxed);
     }
 
     #[test]
