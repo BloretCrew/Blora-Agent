@@ -159,7 +159,7 @@ mod hit_map;
 pub use hit_map::HitMap;
 use hit_map::contains;
 mod hit;
-pub use hit::{ImageAttachment, ImageTarget};
+pub use hit::{ImageAttachment, ImageKind, ImageTarget};
 mod image_preview;
 pub use add_provider_dialog::{AddProviderDialog, AddProviderStep, CrewAuthMode};
 pub use image_preview::ImageZoomDialog;

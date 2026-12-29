@@ -14,6 +14,8 @@ static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 pub(crate) static IMAGE_PROTOCOL_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
+pub(crate) static INLINE_VIDEO_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 pub(crate) const SETTINGS_PAGE_COUNT: usize = 11;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
@@ -331,6 +333,40 @@ pub(crate) fn image_protocol() -> crate::terminal_image::ImageProtocol {
         "off" => crate::terminal_image::ImageProtocol::Off,
         _ => crate::terminal_image::resolve_protocol(),
     }
+}
+
+pub(crate) fn inline_video_mode() -> crate::video::InlineVideoMode {
+    match INLINE_VIDEO_MODE.load(Ordering::Relaxed) {
+        1 => crate::video::InlineVideoMode::Poster,
+        2 => crate::video::InlineVideoMode::Play,
+        3 => crate::video::InlineVideoMode::Off,
+        _ => match std::env::var("BLORA_INLINE_VIDEO")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "play" => crate::video::InlineVideoMode::Play,
+            "off" => crate::video::InlineVideoMode::Off,
+            _ => crate::video::InlineVideoMode::Poster,
+        },
+    }
+}
+
+pub(crate) fn inline_video_label() -> &'static str {
+    match inline_video_mode() {
+        crate::video::InlineVideoMode::Poster => "封面",
+        crate::video::InlineVideoMode::Play => "内嵌播放",
+        crate::video::InlineVideoMode::Off => "关闭",
+    }
+}
+
+pub(crate) fn cycle_inline_video_mode() {
+    let next = match inline_video_mode() {
+        crate::video::InlineVideoMode::Poster => 2,
+        crate::video::InlineVideoMode::Play => 3,
+        crate::video::InlineVideoMode::Off => 1,
+    };
+    INLINE_VIDEO_MODE.store(next, Ordering::Relaxed);
 }
 
 pub(crate) fn user_message_tint() -> bool {
@@ -1234,7 +1270,7 @@ pub(super) fn dispatch_pointer_with(
 pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 3,
-        1 => 7,
+        1 => 8,
         2 => 3,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
@@ -1845,6 +1881,7 @@ pub(super) fn apply_settings_row(
             let next = (IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) + 1) % 4;
             IMAGE_PROTOCOL_MODE.store(next, Ordering::Relaxed);
         }
+        (1, 7) => cycle_inline_video_mode(),
         (0, 0) => {
             *permission_mode = if increase {
                 permission_mode.cycle()
@@ -2050,6 +2087,37 @@ mod appearance_settings_tests {
         // Restore defaults so parallel tests see the standard state.
         FOCUS_MODE.store(initial_focus, Ordering::Relaxed);
         HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn appearance_video_mode_row_cycles_and_restores() {
+        let _lock = crate::video::test_tool_lock();
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let initial = INLINE_VIDEO_MODE.load(Ordering::Relaxed);
+        INLINE_VIDEO_MODE.store(1, Ordering::Relaxed);
+        assert_eq!(inline_video_label(), "封面");
+        let mut permission = PermissionMode::Ask;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        for expected in ["内嵌播放", "关闭", "封面"] {
+            apply_settings_row(
+                &runtime,
+                &mut false,
+                &mut true,
+                1,
+                7,
+                true,
+                &mut permission,
+                &mut hide_tools,
+                &mut model,
+                &mut provider,
+            )
+            .unwrap();
+            assert_eq!(inline_video_label(), expected);
+        }
+        INLINE_VIDEO_MODE.store(initial, Ordering::Relaxed);
     }
 
     #[test]

@@ -88,9 +88,9 @@ fn render_attachment_tokens(
     let base_x = prompt.x.saturating_add(2);
     let max_x = prompt.x.saturating_add(prompt.width);
     for attachment in model.image_attachments {
-        let needle = format!("[图片 #{}]", attachment.index);
+        let needle = &attachment.token;
         let mut search = 0usize;
-        while let Some(relative) = input[search..].find(&needle) {
+        while let Some(relative) = input[search..].find(needle.as_str()) {
             let offset = search + relative;
             search = offset + needle.len();
             if offset < slice_start {

@@ -113,6 +113,8 @@ pub(crate) struct ImagePlacement {
     pub(crate) end_line: usize,
     /// Leading indentation columns before the image cells.
     pub(crate) offset: usize,
+    /// Clickable width override (video covers include their caption row).
+    pub(crate) hit_width: Option<usize>,
     pub(crate) image: Arc<crate::terminal_image::RenderedImage>,
     /// Local file and display label for hover bubbles and zoom previews.
     pub(crate) target: ImageTarget,
@@ -262,6 +264,7 @@ pub(crate) struct TranscriptCache {
     base_image_lines: Vec<ImagePlacement>,
     image_lines: Vec<ImagePlacement>,
     protocol: Option<crate::terminal_image::ImageProtocol>,
+    inline_video: Option<crate::video::InlineVideoMode>,
     transmitted_images: HashMap<u32, (usize, usize)>,
     ui_spinner_lines: Vec<usize>,
     assistant_blocks: Vec<AssistantBlock>,
@@ -300,7 +303,7 @@ impl TranscriptCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ensure_with_workspace(
+    pub(crate) fn ensure_with_workspace(
         &mut self,
         projection: &SessionProjection,
         workspace: &Path,
@@ -313,9 +316,21 @@ impl TranscriptCache {
         theme: &Theme,
     ) {
         let protocol = crate::settings::image_protocol();
+        let inline_video = crate::settings::inline_video_mode();
+        let mut media_changed = false;
         if self.protocol != Some(protocol) {
             self.transmitted_images.clear();
             self.protocol = Some(protocol);
+            media_changed = true;
+        }
+        if self.inline_video != Some(inline_video) {
+            self.transmitted_images.clear();
+            self.inline_video = Some(inline_video);
+            media_changed = true;
+        }
+        if media_changed {
+            self.key = None;
+            self.base_key = None;
         }
         let sequence = projection.last_sequence;
         let live = projection.live_assistant().unwrap_or("");
@@ -691,7 +706,8 @@ impl TranscriptCache {
             let x = inner
                 .x
                 .saturating_add(u16::try_from(placement.offset).unwrap_or(u16::MAX));
-            let width = u16::try_from(placement.image.cols)
+            let target_cols = placement.hit_width.unwrap_or(placement.image.cols);
+            let width = u16::try_from(target_cols)
                 .unwrap_or(inner.width)
                 .min(inner.width.saturating_sub(x.saturating_sub(inner.x)));
             if width == 0 {
@@ -744,6 +760,109 @@ impl TranscriptCache {
             sequences.push(sequence.to_owned());
         }
         sequences
+    }
+
+    /// Visible image/video placements in the current scroll window.
+    pub(crate) fn visible_image_targets(
+        &self,
+        height: usize,
+        scroll: usize,
+    ) -> Vec<(ImageTarget, Arc<crate::terminal_image::RenderedImage>)> {
+        if self.lines.is_empty() || height == 0 {
+            return Vec::new();
+        }
+        let start = window_start(self.lines.len(), height, scroll);
+        let end = (start + height).min(self.lines.len());
+        let mut out = Vec::new();
+        for placement in &self.image_lines {
+            if placement.end_line <= start || placement.start_line >= end {
+                continue;
+            }
+            out.push((placement.target.clone(), Arc::clone(&placement.image)));
+        }
+        out
+    }
+
+    pub(crate) fn image_placement_for_path(&self, path: &Path) -> Option<ImagePlacement> {
+        self.image_lines
+            .iter()
+            .find(|placement| placement.target.path == path)
+            .cloned()
+    }
+
+    /// Replace one placement's rendered frame. For half-block terminals the
+    /// cached transcript lines are rewritten in place; Kitty keeps placeholders
+    /// and only streams pixels.
+    pub(crate) fn replace_image_frame(
+        &mut self,
+        path: &Path,
+        image: Arc<crate::terminal_image::RenderedImage>,
+        replace_lines: bool,
+    ) {
+        if replace_lines {
+            let Some(placement) = self
+                .image_lines
+                .iter()
+                .find(|placement| placement.target.path == path)
+                .cloned()
+            else {
+                return;
+            };
+            let new_lines = image.lines();
+            let expected = placement.end_line.saturating_sub(placement.start_line);
+            if new_lines.len() != expected {
+                return;
+            }
+            let prefix = " ".repeat(placement.offset);
+            let prefix_style = self
+                .lines
+                .get(placement.start_line)
+                .and_then(|line| line.spans.first())
+                .map(|span| span.style)
+                .unwrap_or_default();
+            let apply = |lines: &mut Vec<Line<'static>>| {
+                if placement.end_line > lines.len() {
+                    return;
+                }
+                for (offset, line) in new_lines.iter().enumerate() {
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(Span::styled(prefix.clone(), prefix_style));
+                    spans.extend(line.spans.clone());
+                    lines[placement.start_line + offset] = Line::from(spans);
+                }
+            };
+            apply(&mut self.lines);
+            apply(&mut self.base_lines);
+        }
+        for placement in &mut self.image_lines {
+            if placement.target.path == path {
+                placement.image = Arc::clone(&image);
+            }
+        }
+        for placement in &mut self.base_image_lines {
+            if placement.target.path == path {
+                placement.image = Arc::clone(&image);
+            }
+        }
+    }
+
+    /// Kitty image ids currently referenced by the transcript.
+    pub(crate) fn kitty_image_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for placement in &self.image_lines {
+            if placement.image.mode == crate::terminal_image::ImageProtocol::Kitty
+                && placement.image.image_id != 0
+                && !ids.contains(&placement.image.image_id)
+            {
+                ids.push(placement.image.image_id);
+            }
+        }
+        for id in self.transmitted_images.keys() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 }
 
@@ -1807,7 +1926,12 @@ fn imagine_lines(
                 let body = blora_types::im_sender::strip_envelope(&stripped);
                 prompt = body.lines().next().unwrap_or("").trim().to_owned();
             }
-            TranscriptItem::Tool { status, output, .. } => {
+            TranscriptItem::Tool {
+                status,
+                output,
+                attachments,
+                ..
+            } => {
                 let output = output.as_deref().unwrap_or("");
                 let mut images = Vec::new();
                 for line in output.lines() {
@@ -1815,7 +1939,11 @@ fn imagine_lines(
                         images.push((path.to_owned(), line.trim().to_owned()));
                     }
                 }
-                if !images.is_empty() {
+                let videos = attachments
+                    .iter()
+                    .filter(|attachment| crate::video::is_video_attachment(attachment))
+                    .collect::<Vec<_>>();
+                if !images.is_empty() || !videos.is_empty() {
                     any = true;
                     for (path, line) in images {
                         out.push(Line::default());
@@ -1840,6 +1968,38 @@ fn imagine_lines(
                         );
                         for wrapped in wrap_text(&line, width.saturating_sub(2).max(8)) {
                             out.push(Line::from(Span::styled(wrapped, theme.mute())));
+                        }
+                    }
+                    for attachment in videos {
+                        let path = attachment.path.clone();
+                        let label = attachment.name.as_deref().unwrap_or(&path);
+                        out.push(Line::default());
+                        let caption = if prompt.is_empty() {
+                            label.to_owned()
+                        } else {
+                            prompt.clone()
+                        };
+                        for wrapped in wrap_text(&caption, width.saturating_sub(2).max(8)) {
+                            out.push(Line::from(Span::styled(wrapped, theme.fg(theme.text))));
+                        }
+                        push_local_video(
+                            &mut out,
+                            image_lines,
+                            &workspace.join(&path),
+                            label,
+                            width,
+                            protocol,
+                            theme,
+                            2,
+                            false,
+                        );
+                        if !output.trim().is_empty() {
+                            for wrapped in wrap_text(output.trim(), width.saturating_sub(2).max(8))
+                                .into_iter()
+                                .take(4)
+                            {
+                                out.push(Line::from(Span::styled(wrapped, theme.mute())));
+                            }
                         }
                     }
                 } else if (status == "failed" || status == "error")
@@ -2391,7 +2551,7 @@ fn transcript_lines_with_options(
                         theme,
                     );
                 }
-                push_attachment_images(
+                push_attachment_media(
                     &mut out,
                     &mut image_lines,
                     attachments,
@@ -2911,6 +3071,7 @@ fn user_input_origin_label(origin: blora_session::UserInputOrigin, text: &str) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_text_with_images(
     out: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImagePlacement>,
@@ -2968,19 +3129,31 @@ fn push_text_with_images(
                 }
             }
             MarkdownSegment::Image { alt, path } => {
-                let full = resolve_workspace_image_path(workspace, &path);
-                if !push_local_image(
-                    out,
-                    image_lines,
-                    &full,
-                    alt,
-                    width,
-                    protocol,
-                    theme,
-                    2,
-                    true,
-                ) {
-                    // push_local_image already pushed a text fallback
+                let full = resolve_workspace_image_path(workspace, path);
+                if crate::video::is_video_path(&full) {
+                    push_local_video(
+                        out,
+                        image_lines,
+                        &full,
+                        alt,
+                        width,
+                        protocol,
+                        theme,
+                        2,
+                        true,
+                    );
+                } else {
+                    let _ = push_local_image(
+                        out,
+                        image_lines,
+                        &full,
+                        alt,
+                        width,
+                        protocol,
+                        theme,
+                        2,
+                        true,
+                    );
                 }
             }
         }
@@ -3015,46 +3188,48 @@ enum MarkdownSegment<'a> {
 
 fn split_markdown_images(text: &str) -> Vec<MarkdownSegment<'_>> {
     let mut segments = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("![") {
-        if start > 0 {
-            segments.push(MarkdownSegment::Text(&rest[..start]));
-        }
-        let after = &rest[start + 2..];
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(relative) = text[search_from..].find('[') {
+        let bracket = search_from + relative;
+        let is_image = bracket > 0 && text.as_bytes()[bracket - 1] == b'!';
+        let marker_start = if is_image { bracket - 1 } else { bracket };
+        let after = &text[bracket + 1..];
         let Some(close_bracket) = after.find(']') else {
-            segments.push(MarkdownSegment::Text(&rest[start..]));
-            return segments;
+            break;
         };
         let Some(after_bracket) = after[close_bracket + 1..].strip_prefix('(') else {
-            segments.push(MarkdownSegment::Text(&rest[start..start + 3]));
-            rest = &rest[start + 3..];
+            search_from = bracket + 1;
             continue;
         };
         let Some(close_paren) = after_bracket.find(')') else {
-            segments.push(MarkdownSegment::Text(&rest[start..]));
-            return segments;
+            search_from = bracket + 1;
+            continue;
         };
         let alt = &after[..close_bracket];
         let path = after_bracket[..close_paren]
             .trim()
             .trim_matches('<')
             .trim_matches('>');
-        if path.is_empty()
+        let remote_or_empty = path.is_empty()
             || path.starts_with("http://")
             || path.starts_with("https://")
-            || path.starts_with("data:")
-        {
-            segments.push(MarkdownSegment::Text(
-                &rest[start..start + 2 + close_bracket + 1],
-            ));
-            rest = &rest[start + 2 + close_bracket + 1..];
+            || path.starts_with("data:");
+        let video_link =
+            !is_image && !remote_or_empty && crate::video::is_video_path(Path::new(path));
+        if remote_or_empty || (!is_image && !video_link) {
+            search_from = bracket + 1;
             continue;
         }
+        if marker_start > cursor {
+            segments.push(MarkdownSegment::Text(&text[cursor..marker_start]));
+        }
         segments.push(MarkdownSegment::Image { alt, path });
-        rest = &after_bracket[close_paren + 1..];
+        cursor = bracket + close_bracket + close_paren + 3;
+        search_from = cursor;
     }
-    if !rest.is_empty() {
-        segments.push(MarkdownSegment::Text(rest));
+    if cursor < text.len() {
+        segments.push(MarkdownSegment::Text(&text[cursor..]));
     }
     segments
 }
@@ -3123,11 +3298,9 @@ fn push_local_image(
             start_line,
             end_line: out.len(),
             offset: indent,
+            hit_width: None,
             image,
-            target: ImageTarget {
-                path: path.to_path_buf(),
-                label: image_target_label(label, path),
-            },
+            target: ImageTarget::image(path.to_path_buf(), image_target_label(label, path)),
         });
         return true;
     }
@@ -3138,22 +3311,88 @@ fn push_local_image(
     false
 }
 
-fn supports_osc8_links() -> bool {
-    let term = std::env::var("TERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if term.starts_with("screen") || std::env::var_os("TMUX").is_some() {
+fn video_caption(name: &str, info: Option<&crate::video::VideoInfo>) -> String {
+    match info {
+        Some(info) => {
+            let label = crate::video::video_info_label(info);
+            if label.is_empty() {
+                format!("▶ {name}")
+            } else {
+                format!("▶ {name} · {label}")
+            }
+        }
+        None => format!("▶ {name}"),
+    }
+}
+
+fn video_fallback_text(name: &str, info: Option<&crate::video::VideoInfo>) -> String {
+    match info {
+        Some(info) => {
+            let label = crate::video::video_info_label(info);
+            if label.is_empty() {
+                format!("[视频: {name}]")
+            } else {
+                format!("[视频: {name} · {label}]")
+            }
+        }
+        None => format!("[视频: {name}]"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_local_video(
+    out: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<ImagePlacement>,
+    path: &Path,
+    label: &str,
+    width: usize,
+    protocol: crate::terminal_image::ImageProtocol,
+    theme: &Theme,
+    indent: usize,
+    show_fallback: bool,
+) -> bool {
+    let info = crate::video::probe_cached(path);
+    let name = image_target_label(label, path);
+    let max_cols = width.saturating_sub(indent).min(64);
+    let poster = if protocol == crate::terminal_image::ImageProtocol::Off
+        || crate::settings::inline_video_mode() == crate::video::InlineVideoMode::Off
+    {
+        None
+    } else {
+        crate::video::render_poster(path, max_cols, 16, protocol)
+    };
+    if let Some(image) = poster {
+        let start_line = out.len();
+        let prefix = " ".repeat(indent);
+        for line in image.lines() {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled(prefix.clone(), theme.mute()));
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
+        }
+        let caption = video_caption(&name, info.as_ref());
+        let caption_width = caption.width().min(width.saturating_sub(indent).max(1));
+        out.push(Line::from(vec![
+            Span::styled(prefix, theme.mute()),
+            Span::styled(caption, theme.fg(theme.text_dim)),
+        ]));
+        let hit_width = image.cols.max(caption_width);
+        image_lines.push(ImagePlacement {
+            start_line,
+            end_line: out.len(),
+            offset: indent,
+            hit_width: Some(hit_width),
+            image,
+            target: ImageTarget::video(path.to_path_buf(), name),
+        });
+        return true;
+    }
+    if !show_fallback {
         return false;
     }
-    let program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(
-        program.as_str(),
-        "iterm.app" | "vscode" | "ghostty" | "kitty" | "wezterm"
-    ) || std::env::var_os("WT_SESSION").is_some()
-        || term.contains("kitty")
-        || term.contains("ghostty")
+    let fallback = video_fallback_text(&name, info.as_ref());
+    push_fallback_text_lines(out, &fallback, path, width, indent, theme);
+    false
 }
 
 fn push_fallback_image_text(
@@ -3165,20 +3404,18 @@ fn push_fallback_image_text(
     theme: &Theme,
 ) {
     let fallback = image_fallback_text(label, path);
-    for (index, wrapped) in wrap_text(&fallback, width.saturating_sub(indent).max(8))
-        .into_iter()
-        .enumerate()
-    {
-        if index == 0 && supports_osc8_links() {
-            if let Some(url) = file_url(path) {
-                let text = format!("\x1b]8;;{url}\x1b\\{wrapped}\x1b]8;;\x1b\\");
-                out.push(Line::from(vec![
-                    Span::styled(" ".repeat(indent), theme.mute()),
-                    Span::styled(text, theme.mute()),
-                ]));
-                continue;
-            }
-        }
+    push_fallback_text_lines(out, &fallback, path, width, indent, theme);
+}
+
+fn push_fallback_text_lines(
+    out: &mut Vec<Line<'static>>,
+    fallback: &str,
+    _path: &Path,
+    width: usize,
+    indent: usize,
+    theme: &Theme,
+) {
+    for wrapped in wrap_text(fallback, width.saturating_sub(indent).max(8)) {
         out.push(Line::from(vec![
             Span::styled(" ".repeat(indent), theme.mute()),
             Span::styled(wrapped, theme.mute()),
@@ -3186,21 +3423,7 @@ fn push_fallback_image_text(
     }
 }
 
-fn file_url(path: &Path) -> Option<String> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let canonical = absolute.canonicalize().unwrap_or(absolute);
-    let text = canonical
-        .to_string_lossy()
-        .replace('%', "%25")
-        .replace(' ', "%20");
-    Some(format!("file://{text}"))
-}
-
-fn push_attachment_images(
+fn push_attachment_media(
     out: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImagePlacement>,
     attachments: &[AttachmentRef],
@@ -3210,27 +3433,34 @@ fn push_attachment_images(
     theme: &Theme,
     indent: usize,
 ) {
-    let images = attachments
-        .iter()
-        .filter(|attachment| attachment.is_image())
-        .collect::<Vec<_>>();
-    if images.is_empty() {
-        return;
-    }
-    for attachment in images {
+    for attachment in attachments {
         let full = resolve_workspace_image_path(workspace, &attachment.path);
         let label = attachment.name.as_deref().unwrap_or(&attachment.path);
-        push_local_image(
-            out,
-            image_lines,
-            &full,
-            label,
-            width,
-            protocol,
-            theme,
-            indent,
-            true,
-        );
+        if crate::video::is_video_attachment(attachment) {
+            push_local_video(
+                out,
+                image_lines,
+                &full,
+                label,
+                width,
+                protocol,
+                theme,
+                indent,
+                true,
+            );
+        } else if attachment.is_image() {
+            push_local_image(
+                out,
+                image_lines,
+                &full,
+                label,
+                width,
+                protocol,
+                theme,
+                indent,
+                true,
+            );
+        }
     }
 }
 
@@ -3262,6 +3492,7 @@ fn push_tool_images(
                         | "browser"
                         | "computer"
                         | "generate_image"
+                        | "generate_video"
                 )
             {
                 continue;
@@ -3269,12 +3500,14 @@ fn push_tool_images(
             attachments.extend(
                 item_attachments
                     .iter()
-                    .filter(|attachment| attachment.is_image())
+                    .filter(|attachment| {
+                        attachment.is_image() || crate::video::is_video_attachment(attachment)
+                    })
                     .cloned(),
             );
         }
     }
-    push_attachment_images(
+    push_attachment_media(
         out,
         image_lines,
         &attachments,
@@ -4120,6 +4353,7 @@ mod tests {
 
     #[test]
     fn transcript_cache_tracks_image_placements_and_pending_transmits() {
+        let _lock = crate::video::test_tool_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = Vec::new();
         image::DynamicImage::new_rgba8(64, 32)
@@ -4248,5 +4482,213 @@ mod tests {
             }
             prev_width = width;
         }
+    }
+
+    fn fake_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[test]
+    fn video_attachments_and_markdown_render_posters_and_fallbacks() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("clip.mp4"), b"fake video").unwrap();
+        let probe = fake_script(
+            dir.path(),
+            "ffprobe",
+            r#"printf '%s' '{"streams":[{"width":1280,"height":720,"duration":"12.5","r_frame_rate":"30/1"}]}'"#,
+        );
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(160, 90)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let poster = dir.path().join("poster.png");
+        std::fs::write(&poster, &png).unwrap();
+        let ffmpeg = fake_script(dir.path(), "ffmpeg", &format!("cat '{}'", poster.display()));
+        crate::video::set_test_tools(
+            Some(ffmpeg.to_string_lossy().into_owned()),
+            Some(probe.to_string_lossy().into_owned()),
+        );
+
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::User {
+            text: "看看视频".to_owned(),
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_video".to_owned(),
+                kind: "file".to_owned(),
+                mime: "video/mp4".to_owned(),
+                name: Some("clip.mp4".to_owned()),
+                path: "clip.mp4".to_owned(),
+                sha256: "hash".to_owned(),
+                bytes: 10,
+                width: None,
+                height: None,
+            }],
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "回放：[演示](clip.mp4)".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "generate_video".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some(r#"{"prompt":"demo"}"#.to_owned()),
+            output: Some("video saved to clip.mp4".to_owned()),
+            call_id: Some("call-video".to_owned()),
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_generated".to_owned(),
+                kind: "file".to_owned(),
+                mime: "video/mp4".to_owned(),
+                name: Some("video.mp4".to_owned()),
+                path: "clip.mp4".to_owned(),
+                sha256: "hash2".to_owned(),
+                bytes: 10,
+                width: None,
+                height: None,
+            }],
+        });
+
+        let rendered = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Unicode,
+        );
+        assert_eq!(rendered.image_lines.len(), 3);
+        for placement in &rendered.image_lines {
+            assert_eq!(placement.target.kind, crate::view::ImageKind::Video);
+            assert!(placement.hit_width.is_some());
+            assert!(placement.end_line - placement.start_line >= 2);
+        }
+        let text = plain_transcript_lines(&rendered.lines).join("\n");
+        assert!(text.contains("▶ clip.mp4 · 0:12 · 1280x720"), "{text}");
+        assert!(text.contains("▶ 演示 · 0:12 · 1280x720"), "{text}");
+        assert!(text.contains("▶ video.mp4 · 0:12 · 1280x720"), "{text}");
+
+        let off = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Off,
+        );
+        assert!(off.image_lines.is_empty());
+        let off_text = plain_transcript_lines(&off.lines).join("\n");
+        assert!(
+            off_text.contains("[视频: clip.mp4 · 0:12 · 1280x720]"),
+            "{off_text}"
+        );
+
+        crate::settings::INLINE_VIDEO_MODE.store(3, std::sync::atomic::Ordering::Relaxed);
+        let disabled = transcript_lines_with_options(
+            &projection,
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+            dir.path(),
+            crate::terminal_image::ImageProtocol::Unicode,
+        );
+        crate::settings::INLINE_VIDEO_MODE.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(disabled.image_lines.is_empty());
+        let disabled_text = plain_transcript_lines(&disabled.lines).join("\n");
+        assert!(
+            disabled_text.contains("[视频: clip.mp4 · 0:12 · 1280x720]"),
+            "{disabled_text}"
+        );
+
+        crate::video::clear_test_tools();
+    }
+
+    #[test]
+    fn gif_frame_replacement_updates_cached_unicode_lines() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(
+                std::io::Cursor::new(&mut bytes),
+                10,
+            );
+            let frame1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            let frame2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            encoder.encode_frames([frame1, frame2]).unwrap();
+        }
+        let path = dir.path().join("anim.gif");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "![动图](anim.gif)".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        crate::settings::IMAGE_PROTOCOL_MODE.store(2, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = TranscriptCache::default();
+        cache.ensure_with_workspace(
+            &projection,
+            dir.path(),
+            "ses-gif",
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &Theme::plain(),
+        );
+        crate::settings::IMAGE_PROTOCOL_MODE.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cache.image_lines.len(), 1);
+        let poster = cache.image_placement_for_path(&path).unwrap().image;
+        let visible = cache.visible_image_targets(24, 0);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].0.kind, crate::view::ImageKind::Image);
+
+        let mut playback = crate::video::GifPlayback::load(
+            &path,
+            poster.cols,
+            poster.rows,
+            poster.image_id,
+            crate::terminal_image::ImageProtocol::Unicode,
+        )
+        .unwrap();
+        assert_eq!(playback.frame_count(), 2);
+        let frame = playback
+            .poll(std::time::Instant::now() + std::time::Duration::from_millis(150))
+            .unwrap();
+        assert_ne!(frame.cells, poster.cells);
+        let expected_cells = frame.cells.clone();
+        cache.replace_image_frame(&path, frame, true);
+        let updated = cache.image_placement_for_path(&path).unwrap().image;
+        assert_eq!(updated.image_id, poster.image_id);
+        assert_eq!(updated.cells, expected_cells);
+        assert_eq!(cache.visible_image_targets(24, 0)[0].1.cells, updated.cells);
     }
 }

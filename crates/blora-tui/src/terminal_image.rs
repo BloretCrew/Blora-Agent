@@ -138,7 +138,7 @@ pub(crate) struct RenderedImage {
     pub(crate) color: Color,
     pub(crate) transmit: String,
     placeholder_rows: Vec<String>,
-    cells: Vec<Vec<HalfBlockCell>>,
+    pub(crate) cells: Vec<Vec<HalfBlockCell>>,
 }
 
 impl RenderedImage {
@@ -342,7 +342,17 @@ fn render_uncached_with_fit(
     };
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
+    let image_id = image_id_for(path, width, height, cols, rows);
+    render_dynamic_image(image, cols, rows, protocol, image_id)
+}
 
+fn render_dynamic_image(
+    image: image::DynamicImage,
+    cols: usize,
+    rows: usize,
+    protocol: ImageProtocol,
+    image_id: u32,
+) -> Option<RenderedImage> {
     if protocol == ImageProtocol::Unicode {
         let target_w = cols as u32;
         let target_h = rows as u32 * 2;
@@ -353,9 +363,9 @@ fn render_uncached_with_fit(
         for y in 0..rows {
             let mut row = Vec::with_capacity(cols);
             for x in 0..cols {
-                let top = Rgba::from_pixel(&resized.get_pixel(x as u32, (y * 2) as u32));
+                let top = Rgba::from_pixel(resized.get_pixel(x as u32, (y * 2) as u32));
                 let bottom_y = ((y * 2 + 1) as u32).min(target_h.saturating_sub(1));
-                let bottom = Rgba::from_pixel(&resized.get_pixel(x as u32, bottom_y));
+                let bottom = Rgba::from_pixel(resized.get_pixel(x as u32, bottom_y));
                 row.push(HalfBlockCell { top, bottom });
             }
             cells.push(row);
@@ -383,7 +393,6 @@ fn render_uncached_with_fit(
     resized
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .ok()?;
-    let image_id = image_id_for(path, width, height, cols, rows);
     let transmit = encode_kitty_virtual(&png, image_id, cols, rows);
     let placeholder_rows = kitty_placeholder_rows(cols, rows);
     Some(RenderedImage {
@@ -402,7 +411,12 @@ fn render_uncached_with_fit(
     })
 }
 
-fn grid_for(width: u32, height: u32, max_cols: usize, max_rows: usize) -> (usize, usize) {
+pub(crate) fn grid_for(
+    width: u32,
+    height: u32,
+    max_cols: usize,
+    max_rows: usize,
+) -> (usize, usize) {
     let natural_cols = (width as usize).div_ceil(CELL_W as usize);
     let mut cols = natural_cols.clamp(1, max_cols);
     let mut rows = ((cols as f64) * f64::from(height) / f64::from(width) * 0.5).round() as usize;
@@ -430,7 +444,7 @@ fn grid_for_fill(width: u32, height: u32, max_cols: usize, max_rows: usize) -> (
     )
 }
 
-fn image_id_for(path: &Path, width: u32, height: u32, cols: usize, rows: usize) -> u32 {
+pub(crate) fn image_id_for(path: &Path, width: u32, height: u32, cols: usize, rows: usize) -> u32 {
     let metadata = std::fs::metadata(path).ok();
     let modified_ns = metadata
         .as_ref()
@@ -450,7 +464,7 @@ fn image_id_for(path: &Path, width: u32, height: u32, cols: usize, rows: usize) 
     KITTY_IMAGE_ID_BASE + (hash % u64::from(KITTY_IMAGE_ID_SPAN)) as u32
 }
 
-fn encode_kitty_virtual(png: &[u8], image_id: u32, cols: usize, rows: usize) -> String {
+pub(crate) fn encode_kitty_virtual(png: &[u8], image_id: u32, cols: usize, rows: usize) -> String {
     let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
     let chunks = payload
         .as_bytes()
@@ -636,6 +650,74 @@ mod tests {
         let (_dir, path) = write_png("large.png", 7000, 6000);
         assert!(render_uncached_with_fit(&path, 32, 16, ImageProtocol::Unicode, false).is_none());
     }
+}
+
+/// Decode PNG bytes into an image with an exact cell grid (used for video posters).
+pub(crate) fn render_png_bytes_exact(
+    png: &[u8],
+    cols: usize,
+    rows: usize,
+    protocol: ImageProtocol,
+    image_id: u32,
+) -> Option<RenderedImage> {
+    if protocol == ImageProtocol::Off || cols == 0 || rows == 0 {
+        return None;
+    }
+    let image = image::load_from_memory_with_format(png, ImageFormat::Png).ok()?;
+    render_dynamic_image(image, cols, rows, protocol, image_id)
+}
+
+/// Render one RGBA frame (GIF playback) on an exact cell grid.
+pub(crate) fn render_rgba_frame(
+    rgba: &image::RgbaImage,
+    cols: usize,
+    rows: usize,
+    protocol: ImageProtocol,
+    image_id: u32,
+) -> Option<RenderedImage> {
+    if protocol == ImageProtocol::Off || cols == 0 || rows == 0 {
+        return None;
+    }
+    render_dynamic_image(
+        image::DynamicImage::ImageRgba8(rgba.clone()),
+        cols,
+        rows,
+        protocol,
+        image_id,
+    )
+}
+
+/// Encode one RGBA video frame as a Kitty virtual-image transmit reusing `image_id`.
+pub(crate) fn encode_rgba_kitty(
+    rgba: &image::RgbaImage,
+    image_id: u32,
+    cols: usize,
+    rows: usize,
+) -> Option<String> {
+    let target_w = (cols as u32)
+        .saturating_mul(CELL_W)
+        .saturating_mul(KITTY_PIXELS_PER_CELL_PIXEL);
+    let target_h = (rows as u32)
+        .saturating_mul(CELL_H)
+        .saturating_mul(KITTY_PIXELS_PER_CELL_PIXEL);
+    if target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let resized = image::DynamicImage::ImageRgba8(rgba.clone()).resize_exact(
+        target_w,
+        target_h,
+        FilterType::Triangle,
+    );
+    let mut png = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
+    Some(encode_kitty_virtual(&png, image_id, cols, rows))
+}
+
+/// Kitty delete-image sequence for cleanup.
+pub(crate) fn kitty_delete_image(image_id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={image_id},q=2;\x1b\\")
 }
 
 fn push_fg(out: &mut String, color: Color) {

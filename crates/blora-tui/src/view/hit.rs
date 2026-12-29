@@ -5,17 +5,47 @@
 
 use std::path::PathBuf;
 
-/// A local image that can be previewed on hover and enlarged on click.
+/// Media kind carried by an [`ImageTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    Image,
+    Video,
+}
+
+/// A local image or video that can be previewed on hover and opened on click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageTarget {
     pub path: PathBuf,
     pub label: String,
+    pub kind: ImageKind,
+}
+
+impl ImageTarget {
+    #[must_use]
+    pub fn image(path: PathBuf, label: String) -> Self {
+        Self {
+            path,
+            label,
+            kind: ImageKind::Image,
+        }
+    }
+
+    #[must_use]
+    pub fn video(path: PathBuf, label: String) -> Self {
+        Self {
+            path,
+            label,
+            kind: ImageKind::Video,
+        }
+    }
 }
 
 /// A composer `[图片 #N]` attachment token bound to its image file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageAttachment {
     pub index: usize,
+    /// Composer token text: `[图片 #N]` or `[视频 #N]`.
+    pub token: String,
     pub target: ImageTarget,
 }
 

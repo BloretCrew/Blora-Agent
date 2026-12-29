@@ -43,7 +43,12 @@ pub(crate) fn render_hover_bubble(
     }
     let max_cols = terminal_image::preview_cols();
     let max_rows = terminal_image::preview_rows();
-    let rendered = terminal_image::render_preview_image(&target.path, max_cols, max_rows);
+    let is_video = target.kind == ImageKind::Video;
+    let rendered = if is_video {
+        crate::video::render_preview_poster(&target.path, max_cols, max_rows)
+    } else {
+        terminal_image::render_preview_image(&target.path, max_cols, max_rows)
+    };
     let (image_cols, image_rows, image_lines) = match rendered.as_ref() {
         Some(image) => (image.cols, image.rows, image.lines()),
         None => (0, 0, Vec::new()),
@@ -95,7 +100,17 @@ pub(crate) fn render_hover_bubble(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let title = format!("{} · 点击放大", target.label);
+    let title = if is_video {
+        let info = crate::video::probe_cached(&target.path)
+            .map(|info| crate::video::video_info_label(&info))
+            .filter(|label| !label.is_empty());
+        match info {
+            Some(info) => format!("{} · {} · 点击播放", target.label, info),
+            None => format!("{} · 点击播放", target.label),
+        }
+    } else {
+        format!("{} · 点击放大", target.label)
+    };
     let header = Line::from(Span::styled(
         ellipsize(&title, usize::from(inner.width)),
         theme.fg(theme.text).add_modifier(Modifier::BOLD),
@@ -110,7 +125,14 @@ pub(crate) fn render_hover_bubble(
         }
     } else {
         lines.push(Line::from(Span::styled(
-            ellipsize("无法读取图片预览", usize::from(inner.width)),
+            ellipsize(
+                if is_video {
+                    "无法读取视频封面（Enter 内嵌播放或点击外部播放）"
+                } else {
+                    "无法读取图片预览"
+                },
+                usize::from(inner.width),
+            ),
             theme.dim(),
         )));
     }

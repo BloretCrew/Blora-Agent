@@ -508,6 +508,14 @@ fn appearance_page(model: &FrameModel<'_>) -> PageContent {
                     swatches: Vec::new(),
                 },
             )),
+            Item::Row(RowModel::new(
+                7,
+                "终端视频",
+                settings::inline_video_label(),
+                Control::Cycle {
+                    swatches: Vec::new(),
+                },
+            )),
         ],
     )
 }
@@ -2032,7 +2040,7 @@ mod tests {
     fn settings_appearance_page_is_trimmed_and_graphical() {
         let dialog = SettingsDialog::new(1);
         let (text, hits) = render_page(&dialog, 100, 30, true);
-        assert_eq!(hits.settings_rows.len(), 7, "{text}");
+        assert_eq!(hits.settings_rows.len(), 8, "{text}");
         for needle in [
             "主题",
             "配色模式",
@@ -2041,6 +2049,7 @@ mod tests {
             "隐藏空会话",
             "减少编辑器动画",
             "终端图片协议",
+            "终端视频",
         ] {
             assert!(text.contains(needle), "missing {needle}: {text}");
         }

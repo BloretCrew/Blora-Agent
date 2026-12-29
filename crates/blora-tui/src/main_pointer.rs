@@ -281,6 +281,14 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         return PointerOutcome::Consumed;
     }
     if let Some(view::Hit::Image(target)) = context.hit.as_ref() {
+        if target.kind == view::ImageKind::Video {
+            match crate::video::open_external(&target.path) {
+                Ok(()) => *context.status = format!("正在打开视频：{}", target.label),
+                Err(error) => *context.status = error,
+            }
+            context.transcript_selection.cancel();
+            return PointerOutcome::Consumed;
+        }
         *context.image_zoom = Some(view::ImageZoomDialog::new(target.clone()));
         context
             .dialog_stack

@@ -84,6 +84,7 @@ mod terminal_image;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
+mod video;
 use theme_dialog::{apply_theme_pref, cancel_theme_dialog, open_theme_dialog};
 pub mod usage_backend;
 mod usage_stats;
@@ -95,6 +96,7 @@ use dialogs::{DialogId, DialogStack};
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -310,6 +312,13 @@ fn run_main(
     content_animation.start_intro(Instant::now());
     let mut cancel = CancelToken::new();
     let mut cached: Option<(SessionId, blora_session::SessionProjection)> = None;
+    let mut video_playback: Option<video::VideoPlayback> = None;
+    let mut gif_playback: std::collections::HashMap<PathBuf, video::GifPlayback> =
+        std::collections::HashMap::new();
+    let mut gif_failed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut last_media_protocol: Option<terminal_image::ImageProtocol> = None;
+    let mut last_media_mode: Option<video::InlineVideoMode> = None;
+    let mut last_media_session: Option<String> = None;
     let result = thread::scope(|scope| -> Result<()> {
         provider_jobs.prefetch_model_names(scope);
         let _right_cancel = right_panel.cancel_guard();
@@ -955,6 +964,136 @@ fn run_main(
                 });
             let logged_in = presentation.logged_in;
             let current_harness = presentation.harness;
+            let media_protocol = settings::image_protocol();
+            let media_mode = settings::inline_video_mode();
+            let media_modal_open = dialog_stack.top().is_some();
+            let media_inner_height = (hits.transcript.height as usize).max(1);
+            let media_scroll = presentation.animated_scroll;
+            let current_media_session = session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default();
+            if last_media_session.as_deref() != Some(current_media_session.as_str()) {
+                if last_media_session.is_some() {
+                    drop(video_playback.take());
+                    gif_playback.clear();
+                    gif_failed.clear();
+                }
+                last_media_session = Some(current_media_session);
+            }
+            if let Some(projection) = projection {
+                let width = hits.transcript.width.saturating_sub(2).max(8) as usize;
+                let media_session_id = projection
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.as_str())
+                    .unwrap_or_default();
+                transcript_cache.ensure_with_workspace(
+                    projection,
+                    &active_workspace,
+                    media_session_id,
+                    search.as_deref(),
+                    hide_tools,
+                    message_roles,
+                    width,
+                    &account_username,
+                    &theme::Theme::current(),
+                );
+            }
+            let visible_media =
+                transcript_cache.visible_image_targets(media_inner_height, media_scroll);
+            let mut media_sequences: Vec<String> = Vec::new();
+
+            if let Some(playback) = video_playback.as_ref() {
+                let visible = visible_media.iter().any(|(target, _)| {
+                    target.kind == view::ImageKind::Video && target.path == playback.path
+                });
+                let supported = media_protocol == terminal_image::ImageProtocol::Kitty
+                    && media_mode == video::InlineVideoMode::Play
+                    && !reduce_motion
+                    && !media_modal_open;
+                if !visible || !supported {
+                    if let Some(playback) = video_playback.take() {
+                        media_sequences.push(playback.poster_transmit.clone());
+                    }
+                }
+            }
+            if let Some(playback) = video_playback.as_mut() {
+                let mut latest = None;
+                while let Some(frame) = playback.drain_latest_frame() {
+                    latest = Some(frame);
+                }
+                if let Some(frame) = latest
+                    && let Some(sequence) = playback.encode_frame(&frame)
+                {
+                    media_sequences.push(sequence);
+                }
+                if playback.is_finished() {
+                    if let Some(playback) = video_playback.take() {
+                        media_sequences.push(playback.poster_transmit.clone());
+                    }
+                }
+            }
+
+            if last_media_protocol != Some(media_protocol) || last_media_mode != Some(media_mode) {
+                gif_playback.clear();
+                gif_failed.clear();
+                last_media_protocol = Some(media_protocol);
+                last_media_mode = Some(media_mode);
+            }
+            if media_modal_open
+                || reduce_motion
+                || media_protocol == terminal_image::ImageProtocol::Off
+                || media_mode == video::InlineVideoMode::Off
+            {
+                gif_playback.clear();
+                gif_failed.clear();
+            } else {
+                let visible_gifs: Vec<(PathBuf, Arc<terminal_image::RenderedImage>)> =
+                    visible_media
+                        .iter()
+                        .filter(|(target, _)| video::is_gif_path(&target.path))
+                        .map(|(target, image)| (target.path.clone(), Arc::clone(image)))
+                        .collect();
+                gif_playback
+                    .retain(|path, _| visible_gifs.iter().any(|(visible, _)| visible == path));
+                gif_failed.retain(|path| visible_gifs.iter().any(|(visible, _)| visible == path));
+                for (path, poster) in visible_gifs {
+                    if !gif_playback.contains_key(&path) && !gif_failed.contains(&path) {
+                        if let Some(playback) = video::GifPlayback::load(
+                            &path,
+                            poster.cols,
+                            poster.rows,
+                            poster.image_id,
+                            media_protocol,
+                        ) {
+                            gif_playback.insert(path.clone(), playback);
+                        } else {
+                            gif_failed.insert(path.clone());
+                        }
+                    }
+                    if let Some(playback) = gif_playback.get_mut(&path)
+                        && let Some(frame) = playback.poll(animation_now)
+                    {
+                        match media_protocol {
+                            terminal_image::ImageProtocol::Kitty => {
+                                if let Some(sequence) = frame.transmit_sequence() {
+                                    media_sequences.push(sequence.to_owned());
+                                }
+                            }
+                            terminal_image::ImageProtocol::Unicode => {
+                                transcript_cache.replace_image_frame(&path, frame, true);
+                                needs_redraw = true;
+                            }
+                            terminal_image::ImageProtocol::Off => {}
+                        }
+                    }
+                }
+            }
+            let media_playing = video_playback
+                .as_ref()
+                .is_some_and(video::VideoPlayback::is_playing)
+                || !gif_playback.is_empty();
             let _ = window_title.update_terminal(
                 &mut io::stdout(),
                 presentation.running,
@@ -1003,16 +1142,14 @@ fn run_main(
                 needs_redraw = true;
             }
             if needs_redraw {
-                let inner_height = (hits.transcript.height as usize).max(1);
-                let transmits = transcript_cache
-                    .prepare_visible_transmits(inner_height, presentation.animated_scroll);
-                if !transmits.is_empty() {
-                    let mut out = std::io::stdout();
-                    for sequence in &transmits {
-                        let _ = out.write_all(sequence.as_bytes());
-                    }
-                    let _ = out.flush();
-                }
+                media_sequences.extend(
+                    transcript_cache.prepare_visible_transmits(media_inner_height, media_scroll),
+                );
+            }
+            if !media_sequences.is_empty() {
+                write_terminal_sequences(&media_sequences);
+            }
+            if needs_redraw {
                 terminal
                     .draw(|frame| {
                         if frame.area().width < 20 || frame.area().height < 10 {
@@ -1146,6 +1283,11 @@ fn run_main(
                     .as_ref()
                     .is_some_and(|picker| picker.searching),
             });
+            let wait = if media_playing {
+                wait.min(Duration::from_millis(50))
+            } else {
+                wait
+            };
             let wake = match event_pump.recv_timeout(wait) {
                 Ok(wake) => wake,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1488,6 +1630,86 @@ fn run_main(
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if top_dialog.is_none() {
+                            let hovered_video = hits
+                                .hovered_image
+                                .as_ref()
+                                .filter(|target| target.kind == view::ImageKind::Video)
+                                .cloned();
+                            if key.code == KeyCode::Esc
+                                && let Some(playback) = video_playback.take()
+                            {
+                                write_terminal_sequences(std::slice::from_ref(
+                                    &playback.poster_transmit,
+                                ));
+                                status = "已停止视频播放".to_owned();
+                                needs_redraw = true;
+                                continue;
+                            }
+                            if input.is_empty()
+                                && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                            {
+                                if let Some(playback) = video_playback.as_mut() {
+                                    let same = hovered_video
+                                        .as_ref()
+                                        .is_none_or(|target| target.path == playback.path);
+                                    if same {
+                                        playback.toggle_pause();
+                                        status = if playback.paused {
+                                            "已暂停视频".to_owned()
+                                        } else {
+                                            "继续播放视频".to_owned()
+                                        };
+                                        needs_redraw = true;
+                                        continue;
+                                    }
+                                }
+                                if let Some(target) = hovered_video {
+                                    let embedded = settings::inline_video_mode()
+                                        == video::InlineVideoMode::Play
+                                        && settings::image_protocol()
+                                            == terminal_image::ImageProtocol::Kitty
+                                        && !reduce_motion;
+                                    if embedded {
+                                        if let Some(placement) =
+                                            transcript_cache.image_placement_for_path(&target.path)
+                                        {
+                                            if let Some(playback) = video::VideoPlayback::start(
+                                                &target.path,
+                                                placement.image.image_id,
+                                                placement.image.cols,
+                                                placement.image.rows,
+                                                placement.image.transmit.clone(),
+                                            ) {
+                                                if let Some(previous) =
+                                                    video_playback.replace(playback)
+                                                {
+                                                    write_terminal_sequences(std::slice::from_ref(
+                                                        &previous.poster_transmit,
+                                                    ));
+                                                }
+                                                status = "正在内嵌播放视频（Enter 暂停，Esc 停止）"
+                                                    .to_owned();
+                                            } else {
+                                                status =
+                                                    "无法启动视频解码（需要 ffmpeg）".to_owned();
+                                            }
+                                        } else {
+                                            status = "视频不在当前可见区域".to_owned();
+                                        }
+                                    } else {
+                                        match video::open_external(&target.path) {
+                                            Ok(()) => {
+                                                status = format!("正在打开视频：{}", target.label)
+                                            }
+                                            Err(error) => status = error,
+                                        }
+                                    }
+                                    needs_redraw = true;
+                                    continue;
+                                }
+                            }
+                        }
                         let panel_owns_backtab = right_panel.backtab_owned_by_panel();
                         if let Some(action) = main_keyboard::global_shortcut(
                             top_dialog,
@@ -2017,10 +2239,27 @@ fn run_main(
         }
     });
 
+    drop(video_playback.take());
+    let mut cleanup = Vec::new();
+    for image_id in transcript_cache.kitty_image_ids() {
+        cleanup.push(terminal_image::kitty_delete_image(image_id));
+    }
+    write_terminal_sequences(&cleanup);
     if let Some(runtime) = runtime {
         right_panel.persist_editor_workspace(runtime);
     }
     result
+}
+
+fn write_terminal_sequences(sequences: &[String]) {
+    if sequences.is_empty() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    for sequence in sequences {
+        let _ = out.write_all(sequence.as_bytes());
+    }
+    let _ = out.flush();
 }
 
 fn legacy_permission(enabled: bool) -> PermissionMode {

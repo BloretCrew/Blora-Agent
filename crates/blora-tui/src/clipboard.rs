@@ -59,20 +59,35 @@ impl DraftAttachments {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("image.png");
+        if crate::video::is_video_path(&canonical) {
+            let mime = crate::video::video_mime_for_path(&canonical).unwrap_or("video/mp4");
+            let store = AttachmentStore::new(workspace);
+            let reference = store
+                .save_bytes(session_id.unwrap_or(""), "video", mime, Some(name), &bytes)
+                .map_err(|error| error.to_string())?;
+            let full_path = store
+                .resolve(&reference.path)
+                .map_err(|error| error.to_string())?;
+            let index = self.next_index + 1;
+            self.next_index = index;
+            self.entries
+                .push((index, reference.clone(), full_path.clone()));
+            return Ok((index, reference, full_path));
+        }
         self.add_image(workspace, session_id, &bytes, Some(name))
     }
 
-    /// Remove entries whose `[图片 #N]` token no longer appears in `input`.
+    /// Remove entries whose attachment token no longer appears in `input`.
     pub(crate) fn prune(&mut self, input: &str) {
         self.entries
-            .retain(|(index, _, _)| input.contains(&format!("[图片 #{index}]")));
+            .retain(|(index, reference, _)| input.contains(&attachment_token(*index, reference)));
     }
 
     /// Collect attachments still referenced in `text`, in order of appearance.
     pub(crate) fn attachments_for_text(&self, text: &str) -> Vec<AttachmentRef> {
         let mut ordered: Vec<(usize, &AttachmentRef)> = Vec::new();
         for (index, reference, _) in &self.entries {
-            let needle = format!("[图片 #{index}]");
+            let needle = attachment_token(*index, reference);
             if let Some(pos) = text.find(&needle) {
                 ordered.push((pos, reference));
             }
@@ -90,20 +105,32 @@ impl DraftAttachments {
     }
 
     pub(crate) fn preview_text(&self, index: usize) -> Option<String> {
-        let (_, _, path) = self.entries.iter().find(|(id, _, _)| *id == index)?;
+        let (_, reference, path) = self.entries.iter().find(|(id, _, _)| *id == index)?;
         let max_cols = crate::terminal_image::preview_cols();
         let max_rows = crate::terminal_image::preview_rows();
-        if let Some(rendered) =
+        let is_video = reference.kind == "video" || crate::video::is_video_path(path);
+        let rendered = if is_video {
+            crate::video::render_preview_poster(path, max_cols, max_rows)
+        } else {
             crate::terminal_image::render_preview_image(path, max_cols, max_rows)
-        {
-            let mut out = String::from("剪贴板图片预览：\n");
+        };
+        if let Some(rendered) = rendered {
+            let mut out = String::from(if is_video {
+                "视频预览：\n"
+            } else {
+                "剪贴板图片预览：\n"
+            });
             for line in rendered.lines_as_ansi() {
                 out.push_str(&line);
                 out.push('\n');
             }
             return Some(out);
         }
-        Some(format!("剪贴板图片：{}", path.display()))
+        Some(if is_video {
+            format!("视频：{}", path.display())
+        } else {
+            format!("剪贴板图片：{}", path.display())
+        })
     }
 
     pub(crate) fn entry_path(&self, index: usize) -> Option<PathBuf> {
@@ -126,15 +153,31 @@ impl DraftAttachments {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string())
                     });
+                let is_video = reference.kind == "video" || crate::video::is_video_path(path);
+                let token = if is_video {
+                    format!("[视频 #{index}]")
+                } else {
+                    format!("[图片 #{index}]")
+                };
                 crate::view::ImageAttachment {
                     index: *index,
-                    target: crate::view::ImageTarget {
-                        path: path.clone(),
-                        label,
+                    token,
+                    target: if is_video {
+                        crate::view::ImageTarget::video(path.clone(), label)
+                    } else {
+                        crate::view::ImageTarget::image(path.clone(), label)
                     },
                 }
             })
             .collect()
+    }
+}
+
+fn attachment_token(index: usize, reference: &AttachmentRef) -> String {
+    if reference.kind == "video" || crate::video::is_video_path(Path::new(&reference.path)) {
+        format!("[视频 #{index}]")
+    } else {
+        format!("[图片 #{index}]")
     }
 }
 
@@ -198,18 +241,18 @@ pub(crate) fn insert_pasted_text_with_attachments(
     if !paths.is_empty() {
         let mut attached = 0usize;
         for path in &paths {
-            if let Ok((index, _, _)) = draft.add_file(workspace, session_id, path) {
+            if let Ok((index, reference, _)) = draft.add_file(workspace, session_id, path) {
                 if !input.is_empty() && !input.ends_with(char::is_whitespace) {
                     input.push(' ');
                 }
-                input.push_str(&format!("[图片 #{index}]"));
+                input.push_str(&attachment_token(index, &reference));
                 attached += 1;
             }
         }
         if attached > 0 {
             let first = draft.entry_path(draft.entries.last().map_or(1, |(id, _, _)| *id));
-            *preview =
-                first.map(|path| format!("已附加 {attached} 张图片，第一张：\n{}", path.display()));
+            *preview = first
+                .map(|path| format!("已附加 {attached} 个媒体文件，第一项：\n{}", path.display()));
             draft.prune(input);
             return;
         }
@@ -282,7 +325,7 @@ pub(crate) fn parse_image_paths(text: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for candidate in candidates {
         let path = Path::new(candidate);
-        if image_mime_for(path).is_some() && path.is_file() {
+        if (image_mime_for(path).is_some() || crate::video::is_video_path(path)) && path.is_file() {
             paths.push(path.to_path_buf());
         } else {
             paths.clear();
