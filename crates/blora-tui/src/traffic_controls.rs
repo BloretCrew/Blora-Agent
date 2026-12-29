@@ -573,6 +573,7 @@ pub(super) fn handle_traffic_light(
     passport_dialog: &mut Option<view::PassportDialog>,
     passport_browser_opened: &mut bool,
     passport_url: Option<&str>,
+    image_zoom: &mut Option<view::ImageZoomDialog>,
     cancel: &mut CancelToken,
     status: &mut String,
 ) -> bool {
@@ -650,6 +651,11 @@ pub(super) fn handle_traffic_light(
             }
             _ => {}
         },
+        Some(DialogId::ImageZoom) => {
+            if matches!(hit, Some(view::Hit::TrafficClose)) {
+                *image_zoom = None;
+            }
+        }
         None if matches!(hit, Some(view::Hit::TrafficClose)) => cancel.cancel(),
         _ => {}
     }
@@ -702,6 +708,7 @@ mod tests {
                 &mut passport,
                 &mut browser,
                 None,
+                &mut None,
                 &mut cancel,
                 &mut status,
             )

@@ -68,6 +68,72 @@ fn chrome_item(
     Some(rect)
 }
 
+fn render_attachment_tokens(
+    frame: &mut Frame<'_>,
+    prompt: Rect,
+    model: &FrameModel<'_>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if model.image_attachments.is_empty() || prompt.width == 0 || prompt.height == 0 {
+        return;
+    }
+    let input = model.input;
+    let available = usize::from(prompt.width.saturating_sub(3));
+    let (slice, _) = visible_input_slice(input, available);
+    if slice.is_empty() {
+        return;
+    }
+    let slice_start = input.len().saturating_sub(slice.len());
+    let base_x = prompt.x.saturating_add(2);
+    let max_x = prompt.x.saturating_add(prompt.width);
+    for attachment in model.image_attachments {
+        let needle = format!("[图片 #{}]", attachment.index);
+        let mut search = 0usize;
+        while let Some(relative) = input[search..].find(&needle) {
+            let offset = search + relative;
+            search = offset + needle.len();
+            if offset < slice_start {
+                continue;
+            }
+            let visible_col = input[slice_start..offset].width();
+            let row_offset = visible_col / available.max(1);
+            let col_offset = visible_col % available.max(1);
+            if row_offset >= usize::from(prompt.height) {
+                continue;
+            }
+            let x = base_x.saturating_add(u16::try_from(col_offset).unwrap_or(0));
+            if x >= max_x {
+                continue;
+            }
+            let width = u16::try_from(needle.width())
+                .unwrap_or(0)
+                .min(max_x.saturating_sub(x));
+            if width == 0 {
+                continue;
+            }
+            let rect = Rect::new(x, prompt.y.saturating_add(row_offset as u16), width, 1);
+            let hovered = model
+                .pointer
+                .is_some_and(|(col, row)| contains(rect, col, row));
+            let style = if hovered {
+                theme
+                    .fg(theme.on_accent)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.fg(theme.rose).add_modifier(Modifier::BOLD)
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(needle.clone(), style))
+                    .style(theme.base().bg(theme.bg_raised)),
+                rect,
+            );
+            hits.image_rows.push((rect, attachment.target.clone()));
+        }
+    }
+}
+
 pub fn render_composer(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -115,6 +181,7 @@ pub fn render_composer(
         return;
     }
     let cursor_col = crate::conversation::render_composer(frame, prompt, model, theme);
+    render_attachment_tokens(frame, prompt, model, theme, hits);
 
     let harness = model.projection.map(|p| p.harness).unwrap_or_default();
     let external_model = model.projection.and_then(|p| p.external_model.as_deref());

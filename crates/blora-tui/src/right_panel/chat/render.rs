@@ -246,6 +246,8 @@ pub(in crate::right_panel) fn render(
         pending: model.pending,
         input: &chat.draft,
         paste_preview: model.paste_preview,
+        image_attachments: &[],
+        image_zoom: None,
         status: model.status,
         notice: model.notice,
         passport_dialog: model.passport_dialog,

@@ -164,6 +164,7 @@ pub(super) struct KeyboardModalPresence<'a> {
     pub permission_dialog: &'a mut Option<view::PermissionDialog>,
     pub passport_dialog: &'a mut Option<view::PassportDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
+    pub image_zoom: &'a mut Option<view::ImageZoomDialog>,
     pub dialog_stack: &'a mut DialogStack,
 }
 
@@ -313,6 +314,12 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             .map(|dialog| &mut dialog.minimized),
     };
     if minimized.handle_key(top_dialog, key.code) {
+        return KeyboardOutcome::Consumed;
+    }
+    if top_dialog == Some(DialogId::ImageZoom) {
+        if key.code == KeyCode::Esc {
+            *context.modal_presence.image_zoom = None;
+        }
         return KeyboardOutcome::Consumed;
     }
     if top_dialog == Some(DialogId::Settings)

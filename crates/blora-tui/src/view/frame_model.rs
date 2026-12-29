@@ -5,9 +5,9 @@
 
 use super::{
     AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog, GitStatusInfo,
-    HarnessDialog, McpDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog,
-    ProjectPicker, ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog,
-    ToolDetailDialog, ToolDialog,
+    HarnessDialog, ImageAttachment, ImageZoomDialog, McpDialog, MobileDrawer, ModeMenu,
+    PassportDialog, PermissionDialog, ProjectPicker, ProviderDialog, SessionPicker, SettingsDialog,
+    SidebarState, ThemeDialog, ToolDetailDialog, ToolDialog,
 };
 use crate::dialogs::DialogId;
 use crate::selection::Selection;
@@ -34,6 +34,10 @@ pub struct FrameModel<'a> {
     pub status: &'a str,
     pub notice: Option<&'a str>,
     pub paste_preview: Option<&'a str>,
+    /// Composer image attachments (`[图片 #N]`) for hover/click previews.
+    pub image_attachments: &'a [ImageAttachment],
+    /// Centered enlarged image preview when open.
+    pub image_zoom: Option<&'a ImageZoomDialog>,
     pub passport_dialog: Option<&'a PassportDialog>,
     pub provider_dialog: Option<&'a ProviderDialog>,
     pub add_provider_dialog: Option<&'a AddProviderDialog>,

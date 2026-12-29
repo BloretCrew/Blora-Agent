@@ -190,8 +190,19 @@ pub(super) fn draw_with_intro(
     } else {
         super::IntroRegions::default()
     };
-    (
-        modal_stack::render(frame, terminal_area, model, &theme, hits),
-        intro,
-    )
+    let mut composed = modal_stack::render(frame, terminal_area, model, &theme, hits);
+    if !composed.modal {
+        let hovered = model.pointer.and_then(|(col, row)| {
+            composed
+                .image_rows
+                .iter()
+                .find(|(rect, _)| contains(*rect, col, row))
+                .map(|(_, target)| target.clone())
+        });
+        if let Some(target) = hovered {
+            super::render_hover_bubble(frame, model, &theme, &target);
+            composed.hovered_image = Some(target);
+        }
+    }
+    (composed, intro)
 }

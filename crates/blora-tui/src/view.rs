@@ -159,7 +159,11 @@ mod hit_map;
 pub use hit_map::HitMap;
 use hit_map::contains;
 mod hit;
+pub use hit::{ImageAttachment, ImageTarget};
+mod image_preview;
 pub use add_provider_dialog::{AddProviderDialog, AddProviderStep, CrewAuthMode};
+pub use image_preview::ImageZoomDialog;
+pub(crate) use image_preview::{render_hover_bubble, render_zoom_dialog};
 
 pub fn draw(
     frame: &mut Frame<'_>,
@@ -366,6 +370,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -515,6 +521,8 @@ mod tests {
                 status: "ready",
                 notice: None,
                 paste_preview: None,
+                image_attachments: &[],
+                image_zoom: None,
                 passport_dialog: None,
                 provider_dialog: None,
                 add_provider_dialog: None,
@@ -602,6 +610,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -735,6 +745,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -1484,6 +1496,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -1756,6 +1770,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -4001,6 +4017,8 @@ mod tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,
@@ -4197,6 +4215,185 @@ mod tests {
         let mut hits = HitMap::default();
         hits.project_picker_rows.push((Rect::new(4, 5, 20, 1), 0));
         assert_eq!(hits.hit(5, 5), Some(Hit::ProjectPickerRow(0)));
+    }
+    fn image_test_model<'a>(sidebar: &'a SidebarState) -> FrameModel<'a> {
+        FrameModel {
+            suppress_cursor: false,
+            dialog_stack: &[],
+            workspace: Path::new("/tmp"),
+            sessions: &[],
+            index: 0,
+            sidebar,
+            right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
+            projection: None,
+            pending: &[],
+            input: "",
+            status: "ready",
+            notice: None,
+            paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
+            passport_dialog: None,
+            provider_dialog: None,
+            add_provider_dialog: None,
+            theme_dialog: None,
+            connect_dialog: None,
+            context_dialog: None,
+            settings_dialog: None,
+            harness_dialog: None,
+            mcp_dialog: None,
+            permission_dialog: None,
+            tool_dialog: None,
+            tool_detail_dialog: None,
+            slash_hits: &[],
+            slash_selected: 0,
+            mentions: None,
+            search: None,
+            hide_tools: false,
+            message_roles: true,
+            scroll: 0,
+            permission_mode: PermissionMode::Ask,
+            model: "scripted",
+            provider: "scripted",
+            mode_menu: None,
+            project_picker: None,
+            folder_picker: None,
+            question_dialog: None,
+            session_picker: None,
+            git_dialog: None,
+            git_status: None,
+            user_label: "you",
+            running: false,
+            tick: 0,
+            pointer: None,
+            reduce_motion: false,
+            text_selection: None,
+        }
+    }
+
+    #[test]
+    fn transcript_image_shows_hover_bubble_and_exposes_click_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(64, 32)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let relative = ".blora/attachments/s1/cat.png";
+        let full = dir.path().join(relative);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &bytes).unwrap();
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::User {
+            text: "看看这张图".to_owned(),
+            attachments: vec![blora_content::AttachmentRef {
+                id: "att_cat".to_owned(),
+                kind: "image".to_owned(),
+                mime: "image/png".to_owned(),
+                name: Some("cat.png".to_owned()),
+                path: relative.to_owned(),
+                sha256: "hash".to_owned(),
+                bytes: bytes.len() as u64,
+                width: Some(64),
+                height: Some(32),
+            }],
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        let sidebar = SidebarState::default();
+        let mut model = image_test_model(&sidebar);
+        model.workspace = dir.path();
+        model.projection = Some(&projection);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let (rect, target) = hits
+            .image_rows
+            .first()
+            .cloned()
+            .expect("transcript image hit region");
+        assert_eq!(target.label, "cat.png");
+        assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::Image(target.clone())));
+        model.pointer = Some((rect.x, rect.y));
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("cat.png · 点击放大"), "{text}");
+        assert!(hits.hovered_image.is_some());
+    }
+
+    #[test]
+    fn composer_image_token_hover_bubble_and_zoom_dialog_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(48, 48)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut draft = crate::clipboard::DraftAttachments::new();
+        let (index, _, _) = draft
+            .add_image(dir.path(), Some("s1"), &bytes, Some("photo.png"))
+            .unwrap();
+        let input = format!("看看 [图片 #{index}]");
+        let attachments = draft.image_attachments();
+        let sidebar = SidebarState::default();
+        let mut model = image_test_model(&sidebar);
+        model.workspace = dir.path();
+        model.input = &input;
+        model.image_attachments = &attachments;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let (rect, target) = hits
+            .image_rows
+            .first()
+            .cloned()
+            .expect("composer attachment hit region");
+        assert_eq!(target.label, "photo.png");
+        assert!(frame_text(&terminal).contains("[图片 #1]"));
+        assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::Image(target.clone())));
+        model.pointer = Some((rect.x, rect.y));
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("photo.png · 点击放大"), "{text}");
+
+        let zoom = ImageZoomDialog::new(target);
+        let stack = [DialogId::ImageZoom];
+        model.image_zoom = Some(&zoom);
+        model.dialog_stack = &stack;
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(hits.modal);
+        assert!(hits.modal_area.is_some());
+        assert!(text.contains("图片预览 · photo.png"), "{text}");
+        assert!(text.contains("Esc / 点击任意处关闭"), "{text}");
     }
 }
 
@@ -4483,6 +4680,8 @@ mod dialog_layer_tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: Some(&provider),
             add_provider_dialog: None,
@@ -4705,6 +4904,8 @@ mod dialog_layer_tests {
             status: "ready",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,

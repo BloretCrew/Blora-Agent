@@ -3,6 +3,22 @@
 
 //! Semantic hit and hint action types emitted by view rendering.
 
+use std::path::PathBuf;
+
+/// A local image that can be previewed on hover and enlarged on click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageTarget {
+    pub path: PathBuf,
+    pub label: String,
+}
+
+/// A composer `[图片 #N]` attachment token bound to its image file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub index: usize,
+    pub target: ImageTarget,
+}
+
 /// A clickable region from the last painted frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -93,6 +109,8 @@ pub enum Hit {
     QuestionRow(usize),
     /// Option row inside the daemon exit-confirmation dialog (`0` stop, `1` continue, `2` stay).
     ExitConfirmRow(usize),
+    /// An image thumbnail or composer attachment token.
+    Image(ImageTarget),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

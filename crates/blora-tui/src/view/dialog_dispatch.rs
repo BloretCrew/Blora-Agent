@@ -92,6 +92,16 @@ pub(super) fn render_dialog(
             render_question_dialog(frame, area, dialog, model.pointer, theme)
         });
     }
+    if id == DialogId::ImageZoom {
+        let mut hits = HitMap {
+            modal: true,
+            ..HitMap::default()
+        };
+        if let Some(dialog) = model.image_zoom {
+            super::render_zoom_dialog(frame, area, model.pointer, dialog, theme, &mut hits);
+        }
+        return Some(hits);
+    }
     None
 }
 

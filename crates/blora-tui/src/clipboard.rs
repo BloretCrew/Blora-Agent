@@ -112,6 +112,30 @@ impl DraftAttachments {
             .find(|(id, _, _)| *id == index)
             .map(|(_, _, path)| path.clone())
     }
+
+    pub(crate) fn image_attachments(&self) -> Vec<crate::view::ImageAttachment> {
+        self.entries
+            .iter()
+            .map(|(index, reference, path)| {
+                let label = reference
+                    .name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    });
+                crate::view::ImageAttachment {
+                    index: *index,
+                    target: crate::view::ImageTarget {
+                        path: path.clone(),
+                        label,
+                    },
+                }
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn paste_clipboard_with_attachments(

@@ -572,6 +572,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
                 Some(DialogId::Question),
                 Some(Hit::QuestionOption(_, _) | Hit::QuestionRow(_) | Hit::QuestionTab(_))
             )
+            | (Some(DialogId::ImageZoom), None)
     )
 }
 
@@ -1567,6 +1568,7 @@ mod tests {
                 &mut passport,
                 &mut browser,
                 None,
+                &mut None,
                 &mut cancel,
                 &mut status,
             );

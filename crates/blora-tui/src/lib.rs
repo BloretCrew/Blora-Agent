@@ -236,6 +236,7 @@ fn run_main(
     let mut input_history = conversation::InputHistory::default();
     let mut paste_preview: Option<String> = None;
     let mut draft_attachments = clipboard::DraftAttachments::new();
+    let mut image_zoom: Option<view::ImageZoomDialog> = None;
     let startup_warning = if let Some(warning) = permission_load_warning {
         Some(warning)
     } else if permission_mode == PermissionMode::Yolo {
@@ -565,6 +566,7 @@ fn run_main(
                 settings: settings_dialog.is_some(),
                 onboarding: onboarding.is_some(),
                 question: false,
+                image_zoom: image_zoom.is_some(),
             };
             let mut live_dialogs = dialogs::sync_live_dialogs(dialog_presence, &mut dialog_stack);
             let current_session_id = sessions.get(index).map(|item| &item.id);
@@ -1049,6 +1051,8 @@ fn run_main(
                                 pending: &pending,
                                 input: &input,
                                 paste_preview: paste_preview.as_deref(),
+                                image_attachments: &draft_attachments.image_attachments(),
+                                image_zoom: image_zoom.as_ref(),
                                 status: &status,
                                 notice: notice.as_deref(),
                                 passport_dialog: passport_dialog.as_ref(),
@@ -1597,6 +1601,7 @@ fn run_main(
                                 permission_dialog: &mut permission_dialog,
                                 passport_dialog: &mut passport_dialog,
                                 onboarding: &mut onboarding,
+                                image_zoom: &mut image_zoom,
                                 dialog_stack: &mut dialog_stack,
                             },
                             values: main_keyboard::KeyboardValues {
@@ -1820,6 +1825,7 @@ fn run_main(
                                     passport_dialog: &mut passport_dialog,
                                     passport_browser_opened: &mut passport_browser_opened,
                                     passport_url: passport_url.as_deref(),
+                                    image_zoom: &mut image_zoom,
                                     tool_dialog: &mut tool_dialog,
                                     tool_detail_dialog: &mut tool_detail_dialog,
                                     git_dialog: &mut git_dialog,

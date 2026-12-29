@@ -21,8 +21,8 @@ use ratatui::text::{Line, Span};
 
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 16;
-const MAX_COLS: usize = 64;
-const MAX_ROWS: usize = 16;
+const MAX_COLS: usize = 160;
+const MAX_ROWS: usize = 64;
 const MAX_DECODE_PIXELS: u64 = 40_000_000;
 const MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const KITTY_PIXELS_PER_CELL_PIXEL: u32 = 2;
@@ -203,6 +203,7 @@ struct CacheKey {
     max_cols: usize,
     max_rows: usize,
     protocol: ImageProtocol,
+    fill: bool,
 }
 
 struct ImageCache {
@@ -252,6 +253,16 @@ pub(crate) fn render_image(
     if protocol == ImageProtocol::Off {
         return None;
     }
+    render_cached(path, max_cols, max_rows, protocol, false)
+}
+
+fn render_cached(
+    path: &Path,
+    max_cols: usize,
+    max_rows: usize,
+    protocol: ImageProtocol,
+    fill: bool,
+) -> Option<Arc<RenderedImage>> {
     let max_cols = max_cols.clamp(1, MAX_COLS);
     let max_rows = max_rows.clamp(1, MAX_ROWS);
     let metadata = std::fs::metadata(path).ok()?;
@@ -270,6 +281,7 @@ pub(crate) fn render_image(
         max_cols,
         max_rows,
         protocol,
+        fill,
     };
     if let Some(hit) = cache()
         .lock()
@@ -278,7 +290,7 @@ pub(crate) fn render_image(
     {
         return Some(hit);
     }
-    let image = render_uncached(path, max_cols, max_rows, protocol)?;
+    let image = render_uncached_with_fit(path, max_cols, max_rows, protocol, fill)?;
     let image = Arc::new(image);
     cache()
         .lock()
@@ -287,11 +299,12 @@ pub(crate) fn render_image(
     Some(image)
 }
 
-fn render_uncached(
+fn render_uncached_with_fit(
     path: &Path,
     max_cols: usize,
     max_rows: usize,
     protocol: ImageProtocol,
+    fill: bool,
 ) -> Option<RenderedImage> {
     let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = Limits::default();
@@ -322,7 +335,11 @@ fn render_uncached(
     } else {
         (raw_width, raw_height)
     };
-    let (cols, rows) = grid_for(width, height, max_cols, max_rows);
+    let (cols, rows) = if fill {
+        grid_for_fill(width, height, max_cols, max_rows)
+    } else {
+        grid_for(width, height, max_cols, max_rows)
+    };
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
 
@@ -396,6 +413,21 @@ fn grid_for(width: u32, height: u32, max_cols: usize, max_rows: usize) -> (usize
         cols = cols.clamp(1, max_cols);
     }
     (cols, rows)
+}
+
+fn grid_for_fill(width: u32, height: u32, max_cols: usize, max_rows: usize) -> (usize, usize) {
+    let mut cols = max_cols.max(1);
+    let mut rows = ((cols as f64) * f64::from(height) / f64::from(width) * 0.5).round() as usize;
+    rows = rows.max(1);
+    if rows > max_rows {
+        rows = max_rows.max(1);
+        cols = ((rows as f64) * f64::from(width) / f64::from(height) * 2.0).round() as usize;
+        cols = cols.max(1);
+    }
+    (
+        cols.clamp(1, max_cols.max(1)),
+        rows.clamp(1, max_rows.max(1)),
+    )
 }
 
 fn image_id_for(path: &Path, width: u32, height: u32, cols: usize, rows: usize) -> u32 {
@@ -581,17 +613,18 @@ mod tests {
     #[test]
     fn rendered_images_have_expected_dimensions_and_stable_ids() {
         let (_dir, path) = write_png("sample.png", 80, 40);
-        let kitty = render_uncached(&path, 32, 16, ImageProtocol::Kitty).unwrap();
+        let kitty = render_uncached_with_fit(&path, 32, 16, ImageProtocol::Kitty, false).unwrap();
         assert_eq!(kitty.mode, ImageProtocol::Kitty);
         assert_eq!(kitty.cols, 10);
         assert_eq!(kitty.rows, 3);
         assert!(kitty.transmit.starts_with("\x1b_Ga=T,U=1,"));
         assert_eq!(kitty.placeholder_rows.len(), 3);
         assert_eq!(kitty.placeholder_rows[0].chars().count(), 11);
-        let again = render_uncached(&path, 32, 16, ImageProtocol::Kitty).unwrap();
+        let again = render_uncached_with_fit(&path, 32, 16, ImageProtocol::Kitty, false).unwrap();
         assert_eq!(kitty.image_id, again.image_id);
 
-        let unicode = render_uncached(&path, 32, 16, ImageProtocol::Unicode).unwrap();
+        let unicode =
+            render_uncached_with_fit(&path, 32, 16, ImageProtocol::Unicode, false).unwrap();
         assert_eq!(unicode.mode, ImageProtocol::Unicode);
         assert_eq!(unicode.cells.len(), 3);
         assert_eq!(unicode.cells[0].len(), 10);
@@ -601,7 +634,7 @@ mod tests {
     #[test]
     fn oversized_images_are_rejected_before_decode() {
         let (_dir, path) = write_png("large.png", 7000, 6000);
-        assert!(render_uncached(&path, 32, 16, ImageProtocol::Unicode).is_none());
+        assert!(render_uncached_with_fit(&path, 32, 16, ImageProtocol::Unicode, false).is_none());
     }
 }
 
@@ -624,9 +657,17 @@ pub(crate) fn render_preview_image(
     max_cols: usize,
     max_rows: usize,
 ) -> Option<Arc<RenderedImage>> {
-    let max_cols = max_cols.clamp(1, MAX_COLS);
-    let max_rows = max_rows.clamp(1, MAX_ROWS);
-    render_uncached(path, max_cols, max_rows, ImageProtocol::Unicode).map(Arc::new)
+    render_cached(path, max_cols, max_rows, ImageProtocol::Unicode, false)
+}
+
+/// Render an enlarged preview that fills the bounded box while preserving the
+/// source aspect ratio. Always uses truecolor half-blocks for overlay drawing.
+pub(crate) fn render_zoomed_image(
+    path: &Path,
+    max_cols: usize,
+    max_rows: usize,
+) -> Option<Arc<RenderedImage>> {
+    render_cached(path, max_cols, max_rows, ImageProtocol::Unicode, true)
 }
 
 pub(crate) fn preview_cols() -> usize {

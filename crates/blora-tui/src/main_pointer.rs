@@ -133,6 +133,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub passport_dialog: &'a mut Option<view::PassportDialog>,
     pub passport_browser_opened: &'a mut bool,
     pub passport_url: Option<&'a str>,
+    pub image_zoom: &'a mut Option<view::ImageZoomDialog>,
     pub tool_dialog: &'a mut Option<view::ToolDialog>,
     pub tool_detail_dialog: &'a mut Option<view::ToolDetailDialog>,
     pub git_dialog: &'a mut Option<view::GitDialog>,
@@ -275,6 +276,18 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
     ) {
         return PointerOutcome::Consumed;
     }
+    if top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
+        *context.image_zoom = None;
+        return PointerOutcome::Consumed;
+    }
+    if let Some(view::Hit::Image(target)) = context.hit.as_ref() {
+        *context.image_zoom = Some(view::ImageZoomDialog::new(target.clone()));
+        context
+            .dialog_stack
+            .activate(crate::dialogs::DialogId::ImageZoom);
+        context.transcript_selection.cancel();
+        return PointerOutcome::Consumed;
+    }
     if traffic_controls::handle_traffic_light(
         top_dialog,
         context.hit.as_ref(),
@@ -295,6 +308,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         context.passport_dialog,
         context.passport_browser_opened,
         context.passport_url,
+        context.image_zoom,
         context.cancel,
         context.status,
     ) {

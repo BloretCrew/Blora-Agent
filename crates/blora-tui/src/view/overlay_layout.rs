@@ -156,6 +156,8 @@ mod tests {
                 "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen",
             ),
             paste_preview: Some("paste"),
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,

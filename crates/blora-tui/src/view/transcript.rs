@@ -26,6 +26,14 @@ pub(crate) fn render_transcript(
     let inner = inset(area);
     hits.tool_summary_rows =
         crate::conversation::render_transcript(frame, inner, model, theme, cache);
+    if model.projection.is_some() && !cache.lines.is_empty() {
+        let reveal_active = cache.reveal_active(std::time::Instant::now());
+        if !reveal_active || model.text_selection.is_some() {
+            let total = cache.lines.len() + usize::from(model.running && !cache.lines.is_empty());
+            hits.image_rows
+                .extend(cache.visible_image_regions(inner, total, model.scroll));
+        }
+    }
 }
 
 /// Whether reasoning blocks are expanded. Toggled by `/reasoning`.
@@ -103,7 +111,11 @@ pub(super) struct RenderedTranscript {
 pub(crate) struct ImagePlacement {
     pub(crate) start_line: usize,
     pub(crate) end_line: usize,
+    /// Leading indentation columns before the image cells.
+    pub(crate) offset: usize,
     pub(crate) image: Arc<crate::terminal_image::RenderedImage>,
+    /// Local file and display label for hover bubbles and zoom previews.
+    pub(crate) target: ImageTarget,
 }
 
 fn hash_attachments(attachments: &[AttachmentRef], hasher: &mut impl std::hash::Hasher) {
@@ -588,6 +600,7 @@ impl TranscriptCache {
                 return tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll);
             }
         }
+
         let mut visible = if show_cached {
             transcript_window(
                 &self.lines,
@@ -651,6 +664,48 @@ impl TranscriptCache {
     pub(crate) fn reveal_active(&self, now: Instant) -> bool {
         let _ = now;
         self.reveal.reveal_active(now)
+    }
+
+    fn visible_image_regions(
+        &self,
+        inner: Rect,
+        total: usize,
+        scroll: usize,
+    ) -> Vec<(Rect, ImageTarget)> {
+        let height = usize::from(inner.height);
+        if height == 0 || total == 0 {
+            return Vec::new();
+        }
+        let start = window_start(total, height, scroll);
+        let end = (start + height).min(self.lines.len());
+        let mut rows = Vec::new();
+        for placement in &self.image_lines {
+            if placement.end_line <= start || placement.start_line >= end {
+                continue;
+            }
+            let first = placement.start_line.max(start);
+            let last = placement.end_line.min(end);
+            if last <= first {
+                continue;
+            }
+            let x = inner
+                .x
+                .saturating_add(u16::try_from(placement.offset).unwrap_or(u16::MAX));
+            let width = u16::try_from(placement.image.cols)
+                .unwrap_or(inner.width)
+                .min(inner.width.saturating_sub(x.saturating_sub(inner.x)));
+            if width == 0 {
+                continue;
+            }
+            let rect = Rect::new(
+                x,
+                inner.y.saturating_add((first - start) as u16),
+                width,
+                (last - first) as u16,
+            );
+            rows.push((rect, placement.target.clone()));
+        }
+        rows
     }
 
     fn is_image_line(&self, line_index: usize) -> bool {
@@ -3014,6 +3069,18 @@ fn resolve_workspace_image_path(workspace: &Path, candidate: &str) -> std::path:
     }
 }
 
+fn image_target_label(label: &str, path: &Path) -> String {
+    let trimmed = label.trim();
+    if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.width() <= 60 {
+        return trimmed.to_owned();
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 fn image_fallback_text(label: &str, path: &Path) -> String {
     let shown = if label.trim().is_empty() {
         path.file_name()
@@ -3025,6 +3092,7 @@ fn image_fallback_text(label: &str, path: &Path) -> String {
     format!("[图片: {shown} · {}]", path.display())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_local_image(
     out: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImagePlacement>,
@@ -3046,15 +3114,20 @@ fn push_local_image(
         let start_line = out.len();
         let prefix = " ".repeat(indent);
         for line in image.lines() {
-            out.push(Line::from(vec![
-                Span::styled(prefix.clone(), theme.mute()),
-                line.spans[0].clone(),
-            ]));
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled(prefix.clone(), theme.mute()));
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
         }
         image_lines.push(ImagePlacement {
             start_line,
             end_line: out.len(),
+            offset: indent,
             image,
+            target: ImageTarget {
+                path: path.to_path_buf(),
+                label: image_target_label(label, path),
+            },
         });
         return true;
     }

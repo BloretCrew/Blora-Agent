@@ -22,6 +22,7 @@ pub enum DialogId {
     Mcp,
     Onboarding,
     Question,
+    ImageZoom,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +46,7 @@ pub(crate) struct DialogPresence {
     pub settings: bool,
     pub onboarding: bool,
     pub question: bool,
+    pub image_zoom: bool,
 }
 
 impl DialogPresence {
@@ -68,6 +70,7 @@ impl DialogPresence {
             || self.git
             || self.passport
             || self.mcp
+            || self.image_zoom
     }
 
     pub(crate) fn blocks_transcript_selection_with_question(self) -> bool {
@@ -96,6 +99,7 @@ pub(crate) fn live_dialogs(presence: DialogPresence) -> Vec<DialogId> {
         (presence.settings, DialogId::Settings),
         (presence.onboarding, DialogId::Onboarding),
         (presence.question, DialogId::Question),
+        (presence.image_zoom, DialogId::ImageZoom),
     ]
     .into_iter()
     .filter_map(|(active, id)| active.then_some(id))
@@ -343,6 +347,7 @@ mod tests {
                 settings: true,
                 onboarding: true,
                 question: true,
+                image_zoom: false,
             }),
             vec![
                 Project,

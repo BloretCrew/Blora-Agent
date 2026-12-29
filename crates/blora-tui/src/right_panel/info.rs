@@ -844,6 +844,8 @@ mod tests {
             status: "",
             notice: None,
             paste_preview: None,
+            image_attachments: &[],
+            image_zoom: None,
             passport_dialog: None,
             provider_dialog: None,
             add_provider_dialog: None,

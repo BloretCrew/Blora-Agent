@@ -3,6 +3,7 @@
 
 //! Hit testing for rendered TUI controls and overlays.
 
+use super::hit::ImageTarget;
 use super::*;
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +86,10 @@ pub struct HitMap {
     pub connect_actions: Vec<(Rect, ConnectAction)>,
     pub settings_channel_rows: Vec<(Rect, crate::channels_wizard::ChannelsRow)>,
     pub exit_confirm_rows: Vec<(Rect, usize)>,
+    /// Image regions (transcript thumbnails and composer attachment tokens).
+    pub image_rows: Vec<(Rect, ImageTarget)>,
+    /// Message bubbles and image tokens currently under the pointer.
+    pub hovered_image: Option<ImageTarget>,
     /// Scheme rows of the theme picker.
     pub theme_rows: Vec<(Rect, usize)>,
     /// Auto / light / dark section tabs.
@@ -270,6 +275,11 @@ impl HitMap {
         for (rect, idx) in &self.exit_confirm_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::ExitConfirmRow(*idx));
+            }
+        }
+        for (rect, target) in &self.image_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::Image(target.clone()));
             }
         }
         for (rect, action) in &self.add_provider_actions {
