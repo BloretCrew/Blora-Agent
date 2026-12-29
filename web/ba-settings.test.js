@@ -368,7 +368,7 @@ test('settings modal opens in channels section, lists items and never renders pl
     const fresh = loadFreshModule();
     await fresh.open('channels');
     await flush(60);
-    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道'));
+    assert.ok(env.bodyNode.innerHTML.includes('消息渠道'));
     assert.ok(env.bodyNode.innerHTML.includes('工作飞书'));
     assert.ok(env.bodyNode.innerHTML.includes('运行中'));
     assert.ok(env.bodyNode.innerHTML.includes('ba-settings-pill')); // pending count on pairing subtab
@@ -406,7 +406,7 @@ test('edit -> change secret -> save sends PUT preserving untouched values and re
     assert.equal(put.body.appId, 'cli_123');
     assert.equal(put.body.dmPolicy, 'pairing');
     assert.equal(put.body.permissionMode, 'auto');
-    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道')); // back to list
+    assert.ok(env.bodyNode.innerHTML.includes('消息渠道')); // back to list
   } finally {
     env.cleanup();
   }
@@ -644,14 +644,14 @@ test('open() renders settings as a page with sidebar pagination and back chrome'
     assert.equal(modal.element, env.root);
     await flush(60);
     assert.equal(global.window.BloraSettings.isOpen(), true);
-    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道'));
+    assert.ok(env.bodyNode.innerHTML.includes('消息渠道'));
     assert.ok(env.sidebarList.innerHTML.includes('ba-settings-nav'));
     assert.ok(env.sidebarList.innerHTML.includes('data-section="channels"'));
     assert.equal(env.sidebarState.section, 'channels');
     env.emitSidebarClick('switch-section', { section: 'about' });
     await flush(20);
     assert.equal(env.sidebarState.section, 'about');
-    assert.ok(env.bodyNode.innerHTML.includes('关于 IM 渠道'));
+    assert.ok(env.bodyNode.innerHTML.includes('关于 Blora 设置'));
     fresh.close();
     await flush(20);
     assert.equal(global.window.BloraSettings.isOpen(), false);
@@ -710,7 +710,7 @@ test('new-session defaults group renders in nav and body with escaped values and
     },
     notice: null,
   });
-  assert.ok(html.includes('开启新对话时'));
+  assert.ok(html.includes('新对话默认'));
   assert.ok(html.includes('data-new-session-field="model"'));
   assert.ok(html.includes('data-new-session-field="mode"'));
   assert.ok(html.includes('data-new-session-field="permission"'));
@@ -722,7 +722,7 @@ test('new-session defaults group renders in nav and body with escaped values and
   assert.ok(!/[⠋-⣿]/u.test(html));
 
   const bodyHtml = mod.renderBody({ section: 'new-session', newSession: { mode: '', permission: '', model: '', models: [] }, notice: null });
-  assert.ok(bodyHtml.includes('开启新对话时'));
+  assert.ok(bodyHtml.includes('新对话默认'));
 });
 
 test('new-session model options prefer human labels and shorten opaque CrewRouter ids', () => {
@@ -802,7 +802,7 @@ test('new-session settings section loads preferences and models, saves and reset
     const fresh = loadFreshModule();
     await fresh.open('new-session');
     await flush(80);
-    assert.ok(env.bodyNode.innerHTML.includes('开启新对话时'));
+    assert.ok(env.bodyNode.innerHTML.includes('新对话默认'));
     assert.ok(env.bodyNode.innerHTML.includes('GPT-5'));
     assert.ok(env.bodyNode.innerHTML.includes('<option value="agent" selected>'));
 
@@ -821,7 +821,7 @@ test('new-session settings section loads preferences and models, saves and reset
       new_session_provider: 'openai',
       new_session_model: 'gpt-4',
     });
-    assert.ok(env.bodyNode.innerHTML.includes('已保存「开启新对话时」默认设置'));
+    assert.ok(env.bodyNode.innerHTML.includes('已保存「新对话默认」设置'));
 
     env.emitClick('reset-new-session');
     await flush(80);

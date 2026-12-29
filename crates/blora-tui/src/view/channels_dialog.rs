@@ -5,8 +5,8 @@
 
 use crate::channels_wizard::{
     ChannelsQuick, ChannelsRow, ChannelsScreen, ChannelsState, FormRow, PairingSection, QrKind,
-    dm_policy_hint, group_policy_hint, permission_mode_hint, platform_label, qr_halfblock_rows,
-    scope_label, short_group_id,
+    dm_policy_hint, dm_policy_label, group_policy_hint, group_policy_label, permission_mode_hint,
+    permission_mode_label, platform_label, qr_halfblock_rows, scope_label, short_group_id,
 };
 use crate::snowluma_wizard::{STEP_TITLES, SlRow, action_label, rows as sl_rows};
 use crate::theme::Theme;
@@ -841,13 +841,13 @@ fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQui
     match channels.screen {
         ChannelsScreen::List => {
             let mut buttons = vec![
-                ("+ 新增渠道", ChannelsQuick::Add),
-                ("私聊用户", ChannelsQuick::Pairing),
-                ("群权限", ChannelsQuick::Groups),
+                ("+ 添加渠道", ChannelsQuick::Add),
+                ("私聊授权", ChannelsQuick::Pairing),
+                ("群聊授权", ChannelsQuick::Groups),
                 ("刷新", ChannelsQuick::Refresh),
             ];
             if channels.qq_online() {
-                buttons.insert(3, ("Group 群聊", ChannelsQuick::Group));
+                buttons.insert(3, ("群聊监控", ChannelsQuick::Group));
             }
             buttons
         }
@@ -978,9 +978,9 @@ fn render_list(
         return;
     }
     let intro_rect = Rect::new(area.x, area.y, area.width, 1);
-    let count_text = format!("  共 {} 个", channels.items.len());
+    let count_text = format!(" 共 {} 个渠道", channels.items.len());
     let intro_width = usize::from(area.width);
-    let intro = "IM 消息渠道 · 在设置中统一管理";
+    let intro = "消息渠道";
     let gap = intro_width
         .saturating_sub(intro.width())
         .saturating_sub(count_text.width());
@@ -1005,7 +1005,7 @@ fn render_list(
         let text = if channels.loading {
             format!("{} 正在加载渠道…", spinner(tick))
         } else {
-            "尚未配置渠道，按 a（或点下方按钮）添加微信、飞书、企微、iMessage 或 QQ".to_owned()
+            "还没有渠道。按 a 或点下方「+ 添加渠道」接入微信、飞书、企微、iMessage 或 QQ".to_owned()
         };
         frame.render_widget(
             Paragraph::new(ellipsize(&text, usize::from(rows_area.width))).style(theme.mute()),
@@ -1049,10 +1049,16 @@ fn render_list(
             "{name_col}{}",
             " ".repeat(28usize.saturating_sub(name_col.width()))
         );
+        let policy = format!(
+            "{} · {}",
+            dm_policy_label(&item.config.dm_policy),
+            permission_mode_label(&item.config.permission_mode)
+        );
         let tail = format!(
-            "{0} · {1}{2}",
+            "{} · {} · {}{}",
             platform_label(&item.config.platform),
             state_text,
+            policy,
             if !item.platform_permissions.is_empty() {
                 format!(" · 权限 {}", permission_summary(&item.platform_permissions))
             } else if item.config.platform == "qq" {
@@ -1175,14 +1181,18 @@ fn render_detail(
             "权限模式",
             format!(
                 "{}（{}）",
-                cfg.permission_mode,
+                permission_mode_label(&cfg.permission_mode),
                 permission_mode_hint(&cfg.permission_mode)
             ),
             theme.fg(theme.text),
         ),
         (
             "私聊 / 群聊",
-            format!("{} / {}", cfg.dm_policy, cfg.group_policy),
+            format!(
+                "{} / {}",
+                dm_policy_label(&cfg.dm_policy),
+                group_policy_label(&cfg.group_policy)
+            ),
             theme.fg(theme.text),
         ),
         (
@@ -1485,11 +1495,14 @@ fn render_edit(
 ) {
     let title = if channels.is_new {
         format!(
-            "新增{}渠道 · 填写凭证",
+            "添加 {} 渠道",
             platform_label(channels.base_config_platform())
         )
     } else {
-        format!("编辑渠道 {} · 常用配置", channels.base_config_platform())
+        format!(
+            "编辑 {} 渠道",
+            platform_label(channels.base_config_platform())
+        )
     };
     let [title_rect, _, rows_area, hint_rect] = Layout::vertical([
         Constraint::Length(1),
@@ -1535,7 +1548,7 @@ fn render_edit(
                 } else {
                     "▸ "
                 };
-                let label = format!("{icon}高级设置（白名单与兼容选项，一般不用改）");
+                let label = format!("{icon}高级设置（白名单等，一般不用改）");
                 Line::from(vec![
                     marker,
                     Span::styled(label, theme.fg(theme.text).add_modifier(Modifier::BOLD)),
@@ -1566,19 +1579,29 @@ fn render_edit(
                     field.key.as_str(),
                     "permission_mode" | "dm_policy" | "domain"
                 ) {
-                    let desc = match field.key.as_str() {
-                        "permission_mode" => permission_mode_hint(&field.value),
-                        "dm_policy" => dm_policy_hint(&field.value),
-                        _ => {
-                            if field.value == "lark" {
-                                "海外 Lark"
-                            } else {
-                                "国内飞书"
-                            }
+                    let (name, desc) = match field.key.as_str() {
+                        "permission_mode" => (
+                            permission_mode_label(&field.value),
+                            permission_mode_hint(&field.value),
+                        ),
+                        "dm_policy" => {
+                            (dm_policy_label(&field.value), dm_policy_hint(&field.value))
                         }
+                        _ => (
+                            if field.value == "lark" {
+                                "Lark 国际版"
+                            } else {
+                                "飞书中国版"
+                            },
+                            "",
+                        ),
                     };
                     (
-                        format!("{}  {}", field.value, desc),
+                        if desc.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{name} · {desc}")
+                        },
                         theme.fg(theme.sage),
                         if selected {
                             "  ‹ ›".to_owned()
@@ -2053,7 +2076,7 @@ fn render_groups(
         frame.render_widget(
             Paragraph::new(ellipsize(
                 &format!(
-                    "「{}」= 群里任何人 @ 都能用；「{}」= 需先在「私聊用户」里授权。",
+                    "「{}」= 群里任何人 @ 都能用；「{}」= 需先在「私聊授权」里批准。",
                     scope_label("all"),
                     scope_label("authorized")
                 ),
@@ -2338,9 +2361,9 @@ pub(crate) fn render_group_settings(
         } else {
             String::new()
         };
-        format!("Group 群聊 · QQ 在线{busy}")
+        format!("群聊监控 · QQ 在线{busy}")
     } else {
-        "Group 群聊 · QQ 未在线".to_owned()
+        "群聊监控 · QQ 未在线".to_owned()
     };
     frame.render_widget(
         Paragraph::new(ellipsize(&title, usize::from(area.width)))
@@ -2378,7 +2401,7 @@ pub(crate) fn render_group_settings(
             frame.render_widget(
                 Paragraph::new(ellipsize(
                     &format!(
-                        "暂无已批准群聊（待批准 {} 个）；请先在「群权限」中批准群。",
+                        "暂无已批准群聊（待批准 {} 个）；请先在「群聊授权」中批准群。",
                         channels.groups.pending.len()
                     ),
                     usize::from(area.width),

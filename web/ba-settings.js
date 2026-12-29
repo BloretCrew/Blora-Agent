@@ -72,7 +72,7 @@
   ];
 
   const GROUP_POLICIES = [
-    { value: 'disabled', label: '不响应群聊（默认）' },
+    { value: 'disabled', label: '不响应群聊' },
     { value: 'mention', label: '群成员 @ 机器人即可对话' },
     { value: 'allowlist', label: '仅白名单成员在群内可用' },
     { value: 'pairing', label: '群成员需配对审批' },
@@ -441,25 +441,40 @@
     const newSessionActive = state.section === 'new-session';
     const aboutActive = state.section === 'about';
     const updatesActive = state.section === 'updates';
+    const navItem = (active, section, icon, label, extra) =>
+      '<button type="button" class="ba-settings-nav__item" data-active="' + (active ? 'true' : 'false') + '" data-action="switch-section" data-section="' + section + '">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">' + icon + '</span><span>' + label + '</span>'
+      + (extra || '')
+      + '</button>';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>消息渠道</span>'
-      + '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>'
-      + '</button>'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (snowlumaActive ? 'true' : 'false') + '" data-action="switch-section" data-section="snowluma">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">❄</span><span>SnowLuma</span>'
-      + '</button>'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (newSessionActive ? 'true' : 'false') + '" data-action="switch-section" data-section="new-session">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>新对话默认</span>'
-      + '</button>'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (updatesActive ? 'true' : 'false') + '" data-action="switch-section" data-section="updates">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">↻</span><span>自动更新</span>'
-      + '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>'
-      + '</button>'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (aboutActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于</span>'
-      + '</button>'
+      + '<p class="ba-settings-nav__group">常用</p>'
+      + navItem(newSessionActive, 'new-session', '✦', '新对话默认')
+      + navItem(channelsActive, 'channels', '💬', '消息渠道',
+        '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>')
+      + '<p class="ba-settings-nav__group">系统</p>'
+      + navItem(snowlumaActive, 'snowluma', '❄', 'SnowLuma')
+      + navItem(updatesActive, 'updates', '↻', '自动更新',
+        '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>')
+      + navItem(aboutActive, 'about', 'ℹ️', '关于')
       + '</nav>';
+  }
+
+  function permissionModeLabel(value) {
+    const key = String(value || 'auto');
+    const hit = PERMISSION_MODES.find(item => item.value === key);
+    return hit ? hit.label.split('·')[0].replace(/（推荐）$/, '').replace(/（默认）$/, '').trim() : key;
+  }
+
+  function dmPolicyLabel(value) {
+    const key = String(value || 'pairing');
+    const hit = DM_POLICIES.find(item => item.value === key);
+    return hit ? hit.label.split('·')[0].replace(/（推荐）$/, '').replace(/（默认）$/, '').trim() : key;
+  }
+
+  function groupPolicyLabel(value) {
+    const key = String(value || 'disabled');
+    const hit = GROUP_POLICIES.find(item => item.value === key);
+    return hit ? hit.label.split('·')[0].replace(/（推荐）$/, '').replace(/（默认）$/, '').trim() : key;
   }
 
   function renderBadge(badge) {
@@ -500,9 +515,9 @@
           + '</div>'
           + '<div class="ba-settings-card__summary">'
           + '<div>' + escapeHtml(previewSummary(item)) + '</div>'
-          + '<div class="ba-settings-muted">权限：' + escapeHtml(cfg.permissionMode || 'auto')
-          + ' · 私聊：' + escapeHtml(cfg.dmPolicy || 'pairing')
-          + ' · 群聊：' + escapeHtml(cfg.groupPolicy || 'disabled')
+          + '<div class="ba-settings-muted">权限：' + escapeHtml(permissionModeLabel(cfg.permissionMode))
+          + ' · 私聊：' + escapeHtml(dmPolicyLabel(cfg.dmPolicy))
+          + ' · 群聊：' + escapeHtml(groupPolicyLabel(cfg.groupPolicy))
           + (cfg.enabled === false ? ' · <strong>配置已停用</strong>' : '') + '</div>'
           + '<div class="ba-settings-error-text" data-error-cell="' + escapeHtml(cfg.id) + '"' + (item.lastError ? '' : ' hidden') + '>' + (item.lastError ? escapeHtml(item.lastError) : '') + '</div>'
           + (cfg.platform === 'qq' || ((item.platformPermissions || []).length > 0)
@@ -532,7 +547,7 @@
     }
 
     return '<div class="ba-settings-toolbar">'
-      + '<div><h3 class="ba-settings-heading">IM 消息渠道</h3><p class="ba-settings-muted">把 Agent 模式连接到微信、飞书、企业微信、iMessage 与 QQ；在聊天内回复 /approve 审批工具。</p></div>'
+      + '<div><h3 class="ba-settings-heading">消息渠道</h3><p class="ba-settings-muted">连接微信、飞书、企业微信、iMessage 或 QQ，在聊天里直接使用 Blora；回复 /approve 可以审批工具调用。</p></div>'
       + '<div class="ba-settings-actions">'
       + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">' + (state.loading ? starHtml() + ' ' : '') + '刷新</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="open-add">＋ 添加渠道</button>'
@@ -1012,8 +1027,8 @@
     const confirmHint = action => u.confirmAction === action ? '再次点击确认执行' : '';
 
     return '<div class="ba-settings-section" data-updates-section>'
-      + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">Blora Agent 自动更新</h3>'
-      + '<p class="ba-settings-muted">后台定期从 GitHub Releases 拉取版本信息并校验 SHA-256。下载完成后在空闲或下次启动时安全切换，失败自动回滚。</p></div>'
+      + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">自动更新</h3>'
+      + '<p class="ba-settings-muted">从 GitHub Releases 检查新版本，下载并校验后切换；失败自动回滚。</p></div>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="update-refresh"' + (isBusy ? ' disabled' : '') + '>刷新状态</button></div>'
       + (u.notice ? '<div class="ba-settings-notice" data-tone="success" role="status">' + escapeHtml(u.notice) + '</div>' : '')
       + (u.error ? '<div class="ba-settings-notice" data-tone="danger" role="alert">' + escapeHtml(u.error) + '</div>' : '')
@@ -1049,8 +1064,8 @@
 
   function renderAboutHtml(state) {
     const online = (state.items || []).filter(i => i.state === 'online').length;
-    return '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">关于 IM 渠道</h3>'
-      + '<p class="ba-settings-muted">渠道由 blora-server 内的 Rust 原生框架托管，每个聊天会话都在 Agent 模式下运行。</p></div></div>'
+    return '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">关于 Blora 设置</h3>'
+      + '<p class="ba-settings-muted">设置保存在本机 Blora 配置中；消息渠道由后台服务托管。</p></div></div>'
       + '<section class="ba-settings-card ba-settings-form-section">'
       + '<div class="ba-connect-detail__grid">'
       + '<span>已配置渠道</span><span>' + (state.items || []).length + ' 个（在线 ' + online + ' 个）</span>'
@@ -1116,7 +1131,7 @@
     const saving = Boolean(ns.saving);
     const busyStar = saving ? starHtml() + ' ' : '';
     return '<div class="ba-settings-section" data-new-session-section>'
-      + '<div class="ba-settings-section__header"><h3>开启新对话时</h3>'
+      + '<div class="ba-settings-section__header"><h3>新对话默认</h3>'
       + '<p class="ba-settings-hint">设置新建对话时默认使用的模型、运行模式和权限模式。选择「跟随默认」则不覆盖系统默认。</p></div>'
       + renderNotice(state)
       + '<section class="ba-settings-card ba-settings-form-section">'
@@ -1492,7 +1507,7 @@
         applyNewSessionPrefs(saved);
         ns.loaded = true;
         state.notice = {
-          text: reset ? '已恢复为跟随系统默认' : '已保存「开启新对话时」默认设置，下次新建对话生效',
+          text: reset ? '已恢复为跟随系统默认' : '已保存「新对话默认」设置，下次新建对话生效',
           tone: 'success',
         };
         emitNewSessionDefaults(saved);
@@ -1902,6 +1917,35 @@
           break;
       }
     }
+
+    const onRootKeydown = event => {
+      if (event.key !== 'Escape' || closed) return;
+      const target = event.target;
+      const tag = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (state.section === 'channels' && state.sub !== 'list') {
+        stopQrTimer();
+        state.sub = 'list';
+        state.notice = null;
+        render();
+        event.preventDefault();
+        return;
+      }
+      if (!state.section || state.section === 'channels' || state.section === 'new-session' || state.section === 'updates' || state.section === 'about' || state.section === 'snowluma') {
+        if (state.section !== 'channels' || state.sub === 'list') {
+          modal.close();
+          event.preventDefault();
+        }
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onRootKeydown);
+    }
+    const removeKeydown = () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('keydown', onRootKeydown);
+      }
+    };
 
     root.addEventListener('click', event => {
       const slBtn = event.target && event.target.closest ? event.target.closest('[data-sl-action]') : null;
@@ -2411,6 +2455,7 @@
       closed = true;
       clearInterval(starInterval);
       clearInterval(quietInterval);
+      removeKeydown();
       stopQrTimer();
       if (sidebarNavHost && typeof sidebarNavHost.removeEventListener === 'function') {
         sidebarNavHost.removeEventListener('click', onSidebarNavClick);
@@ -2438,6 +2483,11 @@
       page.hidden = true;
       page.setAttribute('aria-label', '设置');
       page.innerHTML = '<div class="ba-settings-shell" data-settings-root>'
+        + '<div class="ba-settings-topbar">'
+        + '<button type="button" class="blora-button ba-settings-back" data-variant="ghost" data-size="sm" data-action="close">← 返回对话</button>'
+        + '<span class="ba-settings-topbar__title">设置</span>'
+        + '<span class="ba-settings-topbar__hint">Esc 返回</span>'
+        + '</div>'
         + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
         + '</div>';
     }

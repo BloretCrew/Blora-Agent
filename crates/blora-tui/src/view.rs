@@ -1007,15 +1007,14 @@ mod tests {
 
     #[test]
     fn empty_model_displays_placeholder() {
+        // 使用不会出现在本机 CrewRouter 名称缓存里的占位 UUID，避免测试依赖宿主配置。
+        let opaque = "00000000-0000-4000-8000-00000000c0de";
         assert_eq!(display_model_name("", "crewrouter"), "—");
         assert_eq!(display_model_name("fusion", "crewrouter"), "fusion");
+        assert_eq!(display_model_name(opaque, "crewrouter"), "00000000…");
         assert_eq!(
-            display_model_name("66e8df01-b487-4859-89cd-c4710e93cc02", "crewrouter"),
-            "66e8df01…"
-        );
-        assert_eq!(
-            pretty_model_label("66e8df01-b487-4859-89cd-c4710e93cc02", "crewrouter"),
-            "CrewRouter/66e8df01…"
+            pretty_model_label(opaque, "crewrouter"),
+            "CrewRouter/00000000…"
         );
         assert_eq!(
             pretty_model_label("gpt-5", "crewrouter"),

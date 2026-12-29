@@ -205,6 +205,38 @@ fn platform_short_name(platform: &str) -> &'static str {
     }
 }
 
+pub(crate) fn permission_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "auto" => "自动模式",
+        "ask" | "default" => "每次询问",
+        "acceptEdits" => "允许编辑",
+        "plan" => "计划（只读）",
+        "yolo" | "bypassPermissions" => "全自动",
+        _ => "",
+    }
+}
+
+pub(crate) fn dm_policy_label(policy: &str) -> &'static str {
+    match policy {
+        "pairing" => "配对码审批",
+        "allowlist" => "仅白名单",
+        "open" => "开放私聊",
+        "disabled" => "关闭私聊",
+        _ => "",
+    }
+}
+
+pub(crate) fn group_policy_label(policy: &str) -> &'static str {
+    match policy {
+        "disabled" => "关闭群聊",
+        "mention" => "群内 @ 机器人",
+        "allowlist" => "仅白名单成员",
+        "pairing" => "群成员配对审批",
+        "open" => "群内完全开放",
+        _ => "",
+    }
+}
+
 pub(crate) fn permission_mode_hint(mode: &str) -> &'static str {
     match mode {
         "auto" => "默认，高风险操作需审批",
@@ -229,7 +261,7 @@ pub(crate) fn dm_policy_hint(policy: &str) -> &'static str {
 pub(crate) fn group_policy_hint(policy: &str) -> &'static str {
     match policy {
         "disabled" => "关闭群聊（不接收任何群消息）",
-        _ => "开启群聊（具体哪些群可用，请到「群授权」设置）",
+        _ => "开启群聊（具体哪些群可用，请到「群聊授权」设置）",
     }
 }
 
@@ -1248,7 +1280,7 @@ impl ChannelsState {
                 },
             ));
         }
-        menu.push((DetailItem::Edit, "编辑配置"));
+        menu.push((DetailItem::Edit, "编辑渠道"));
         if let Some(item) = self.selected_item() {
             match item.config.platform.as_str() {
                 PLATFORM_WEIXIN => {
@@ -1263,9 +1295,9 @@ impl ChannelsState {
                 menu.push((DetailItem::Permissions, "查看平台权限"));
             }
         }
-        menu.push((DetailItem::Pairing, "配对与授权管理"));
+        menu.push((DetailItem::Pairing, "私聊授权管理"));
         menu.push((DetailItem::Delete, "删除渠道"));
-        menu.push((DetailItem::Back, "返回列表"));
+        menu.push((DetailItem::Back, "返回渠道列表"));
         menu
     }
 
@@ -2907,7 +2939,7 @@ fn handle_pairing_key(
         KeyCode::Char('x') if plain_char(key, 'x') => do_revoke(dialog, client),
         KeyCode::Char('r') if plain_char(key, 'r') => {
             spawn_pairing_refresh(dialog, client);
-            dialog.status = "正在刷新私聊用户列表…".to_owned();
+            dialog.status = "正在刷新私聊授权列表…".to_owned();
         }
         KeyCode::Esc => return step_back(dialog),
         _ if key
@@ -2998,10 +3030,10 @@ pub(crate) fn handle_channels_key(
                     dialog.screen = ChannelsScreen::Group;
                     dialog.group_edit = None;
                     dialog.jobs.last_group_refresh = None;
-                    dialog.status = "正在加载 Group 群聊数据…".to_owned();
+                    dialog.status = "正在加载群聊监控数据…".to_owned();
                 } else {
                     dialog.status =
-                        "QQ / SnowLuma 渠道未在线，Group 群聊入口需至少一个在线".to_owned();
+                        "QQ / SnowLuma 渠道未在线，群聊监控入口需至少一个在线".to_owned();
                 }
             }
             _ if plain_char(key, 'p') => {
@@ -3463,10 +3495,10 @@ fn run_quick_action(
             settings.channels.screen = ChannelsScreen::Group;
             settings.channels.group_edit = None;
             settings.channels.jobs.last_group_refresh = None;
-            settings.channels.status = "正在加载 Group 群聊数据…".to_owned();
+            settings.channels.status = "正在加载群聊监控数据…".to_owned();
         } else {
             settings.channels.status =
-                "QQ / SnowLuma 渠道未在线，Group 群聊入口需至少一个在线".to_owned();
+                "QQ / SnowLuma 渠道未在线，群聊监控入口需至少一个在线".to_owned();
         }
         *status = settings.channels.status.clone();
         return ChannelsInputOutcome::Consumed;
@@ -3554,7 +3586,7 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
     }
     match dialog.screen {
         ChannelsScreen::List => {
-            "↑↓ 选择 · Enter 管理 · a 新增 · p 配对 · g 群授权 · r 刷新 · Esc 关闭"
+            "↑↓ 选择 · Enter 管理 · a 新增 · p 私聊授权 · g 群聊授权 · r 刷新 · Esc 返回"
         }
         ChannelsScreen::Detail => "↑↓ 选择 · Enter 执行 · Esc 返回列表",
         ChannelsScreen::Permissions => "↑↓ 浏览权限 · r 刷新 · Esc 返回详情",
@@ -3803,7 +3835,7 @@ mod tests {
         ];
         let list_text = render_channels(&settings, 0);
         assert_no_braille(&list_text);
-        assert!(list_text.contains("IM消息渠道"));
+        assert!(list_text.contains("消息渠道"));
         assert!(list_text.contains("飞书"));
         assert!(list_text.contains("●"));
         assert!(
@@ -4187,11 +4219,11 @@ mod tests {
         let settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
         let text = render_channels(&settings, 0);
         assert!(text.contains("渠道"));
-        assert!(text.contains("尚未配置渠道"));
-        assert!(text.contains("在设置中统一管理"));
+        assert!(text.contains("还没有渠道"));
+        assert!(text.contains("添加渠道"));
         let group_settings = SettingsDialog::new(crate::settings::GROUP_SETTINGS_PAGE);
         let group_text = render_channels(&group_settings, 0);
-        assert!(group_text.contains("Group群聊"));
+        assert!(group_text.contains("群聊监控"));
         assert!(group_text.contains("QQ未在线") || group_text.contains("QQ在线"));
     }
 
@@ -4662,7 +4694,7 @@ mod tests {
         });
 
         let text = render_channels(&settings, 0);
-        assert!(text.contains("Group群聊·QQ在线"), "{text}");
+        assert!(text.contains("群聊监控·QQ在线"), "{text}");
         assert!(text.contains("G1"));
         assert!(text.contains("主动模式"));
         assert!(text.contains("时间线消息"));
