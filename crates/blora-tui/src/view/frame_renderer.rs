@@ -10,6 +10,15 @@ pub(super) fn draw(
     model: &FrameModel<'_>,
     transcript_cache: &mut TranscriptCache,
 ) -> HitMap {
+    draw_with_intro(frame, model, transcript_cache, false).0
+}
+
+pub(super) fn draw_with_intro(
+    frame: &mut Frame<'_>,
+    model: &FrameModel<'_>,
+    transcript_cache: &mut TranscriptCache,
+    collect_intro: bool,
+) -> (HitMap, super::IntroRegions) {
     let theme = Theme::current();
     let full = frame.area();
     let geometry = frame_layout::geometry_in(full, full, model);
@@ -150,5 +159,39 @@ pub(super) fn draw(
         &theme,
         &mut hits,
     );
-    modal_stack::render(frame, terminal_area, model, &theme, hits)
+    let intro = if collect_intro {
+        let right_panel = if narrow || right_narrow || drawer == MobileDrawer::Right {
+            None
+        } else {
+            model
+                .right_panel
+                .and_then(|panel| panel.regions(workspace).1)
+                .filter(|rect| !rect.is_empty())
+                .map(|rect| rect.intersection(workspace))
+        };
+        let middle = [approval, overlay, presence_rect]
+            .into_iter()
+            .flatten()
+            .reduce(|acc, rect| acc.union(rect));
+        super::IntroRegions {
+            sidebar,
+            header: if rule.height > 0 {
+                header.union(rule)
+            } else {
+                header
+            },
+            transcript,
+            middle,
+            composer,
+            status,
+            hints,
+            right_panel,
+        }
+    } else {
+        super::IntroRegions::default()
+    };
+    (
+        modal_stack::render(frame, terminal_area, model, &theme, hits),
+        intro,
+    )
 }

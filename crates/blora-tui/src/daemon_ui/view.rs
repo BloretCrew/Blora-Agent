@@ -260,6 +260,34 @@ pub(super) fn draw_page_with_content(
         chunks[1],
     );
     if let Some(animation) = animation.as_deref_mut() {
+        let transcript_region = show_transcript
+            .then(|| {
+                ratatui::layout::Rect::new(
+                    chunks[0].x.saturating_add(1),
+                    chunks[0].y.saturating_add(1),
+                    chunks[0].width.saturating_sub(2),
+                    chunks[0].height.saturating_sub(2),
+                )
+            })
+            .filter(|rect| !rect.is_empty());
+        animation.set_intro_regions(crate::view::IntroRegions {
+            sidebar: None,
+            header: ratatui::layout::Rect::default(),
+            transcript: transcript_region.unwrap_or_default(),
+            middle: None,
+            composer: chunks[1],
+            status: ratatui::layout::Rect::default(),
+            hints: ratatui::layout::Rect::default(),
+            right_panel: None,
+        });
+        animation.sync_session_intros(
+            &[crate::view::SessionIntroTarget {
+                id: state.transcript_session,
+                region: transcript_region,
+            }],
+            now,
+            reduce_motion,
+        );
         animation.present(frame, now, reduce_motion);
     }
 }

@@ -235,6 +235,45 @@ impl RightPanel {
     pub(crate) fn take_redraw_request(&self) -> bool {
         self.redraw_requested.replace(false)
     }
+    /// Active side-chat session and the transcript region it paints into, used
+    /// to stagger its content reveal when the chat opens.
+    pub(crate) fn side_chat_intro_target(&self) -> Option<(String, Rect)> {
+        if self.active != Tab::Chat || self.collapsed {
+            return None;
+        }
+        let chat = self.chat.as_ref()?;
+        let area = self.area.get()?;
+        if area.is_empty() {
+            return None;
+        }
+        let inner = if self.mobile_drawer.get() {
+            area
+        } else {
+            Rect::new(
+                area.x + 1,
+                area.y,
+                area.width.saturating_sub(1),
+                area.height,
+            )
+        };
+        let body = if self.focused {
+            layout::body(inner)
+        } else {
+            Rect::new(
+                inner.x,
+                inner.y.saturating_add(1),
+                inner.width,
+                inner.height.saturating_sub(1),
+            )
+        };
+        let content = Rect::new(
+            body.x,
+            body.y.saturating_add(3),
+            body.width,
+            body.height.saturating_sub(6),
+        );
+        (!content.is_empty()).then(|| (chat.id.as_str().to_owned(), content))
+    }
     pub(crate) fn mark_chat_projection_dirty(&mut self) {
         self.chat_projection_dirty = true;
     }

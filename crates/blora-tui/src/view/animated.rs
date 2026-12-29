@@ -5,8 +5,8 @@
 
 use super::{
     DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, composite_fade,
-    copy_region, dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer,
-    retheme_layer, snapshot_region,
+    copy_region, dim_region, ease_backdrop_weight, paint_drop_shadow, render_layer, retheme_layer,
+    snapshot_region,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -108,11 +108,23 @@ fn draw_animated_impl(
 ) -> HitMap {
     let theme = Theme::current();
     let area = frame.area();
+    let mut intro_regions = super::IntroRegions::default();
+    let session_id = model
+        .and_then(|model| model.projection)
+        .and_then(|projection| projection.session.as_ref())
+        .map(|session| session.id.as_str());
+    let has_settings_page = model.is_some_and(|model| model.settings_dialog.is_some());
+    let side_chat = model
+        .and_then(|model| model.right_panel)
+        .and_then(|panel| panel.side_chat_intro_target());
     let mut hits = if let Some(model) = model {
         let mut base = model.clone();
         base.dialog_stack = &[];
         base.suppress_cursor |= !visuals.layers.is_empty();
-        draw(frame, &base, transcript_cache)
+        let (base_hits, regions) =
+            super::frame_renderer::draw_with_intro(frame, &base, transcript_cache, true);
+        intro_regions = regions;
+        base_hits
     } else {
         frame.render_widget(Block::default().style(theme.base()), area);
         frame.render_widget(
@@ -232,6 +244,28 @@ fn draw_animated_impl(
         );
     }
     if let Some(animation) = animation.as_deref_mut() {
+        let mut screen_regions = intro_regions;
+        if session_id.is_some() && !has_settings_page {
+            // The transcript slot reveals row by row via the session intro;
+            // keep it out of the whole-region fade to avoid double fading.
+            screen_regions.transcript = Rect::default();
+        }
+        animation.set_intro_regions(screen_regions);
+        let mut targets = Vec::with_capacity(2);
+        if let Some(session_id) = session_id {
+            targets.push(super::SessionIntroTarget {
+                id: session_id,
+                region: (!has_settings_page && !intro_regions.transcript.is_empty())
+                    .then_some(intro_regions.transcript),
+            });
+        }
+        if let Some((id, region)) = side_chat.as_ref() {
+            targets.push(super::SessionIntroTarget {
+                id,
+                region: Some(*region),
+            });
+        }
+        animation.sync_session_intros(&targets, now, reduce_motion);
         animation.present(frame, now, reduce_motion);
     }
     hits

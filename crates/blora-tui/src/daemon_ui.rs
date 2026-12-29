@@ -47,6 +47,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut ui = Coordinator::load(&client)?;
     ui.set_wake(event_pump.wake_sender());
     let mut animation = crate::view::ContentAnimation::default();
+    animation.start_intro(Instant::now());
     let mut reduce_motion = false;
     let mut next_preferences_refresh = Instant::now() + std::time::Duration::from_secs(1);
     let mut preferences_job: Option<

@@ -4,7 +4,7 @@
 //! Reversible cell-level appearance and disappearance for the TUI.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
@@ -13,6 +13,55 @@ use unicode_width::UnicodeWidthStr;
 
 use super::layers::color_rgb;
 use super::{SPINNER, Theme};
+
+const INTRO_ROW_DELAY: Duration = Duration::from_millis(16);
+const INTRO_LINE_DELAY: Duration = Duration::from_millis(16);
+const INTRO_SESSION_OFFSET: Duration = Duration::from_millis(80);
+
+#[derive(Clone, Copy, Debug)]
+struct ScreenIntro {
+    started: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SessionIntroState {
+    started: Instant,
+    region: Option<Rect>,
+}
+
+/// A session whose transcript rows should reveal in order when it opens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionIntroTarget<'a> {
+    pub id: &'a str,
+    pub region: Option<Rect>,
+}
+
+/// Visible control regions used to stagger the opening intro.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IntroRegions {
+    pub sidebar: Option<Rect>,
+    pub header: Rect,
+    pub transcript: Rect,
+    /// Approval, overlay and presence rows sitting between transcript and composer.
+    pub middle: Option<Rect>,
+    pub composer: Rect,
+    pub status: Rect,
+    pub hints: Rect,
+    pub right_panel: Option<Rect>,
+}
+
+impl IntroRegions {
+    fn is_empty(&self) -> bool {
+        self.sidebar.is_none_or(Rect::is_empty)
+            && self.header.is_empty()
+            && self.transcript.is_empty()
+            && self.middle.is_none_or(Rect::is_empty)
+            && self.composer.is_empty()
+            && self.status.is_empty()
+            && self.hints.is_empty()
+            && self.right_panel.is_none_or(Rect::is_empty)
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CellTransition {
@@ -32,6 +81,9 @@ pub(crate) struct ContentAnimation {
     target_heads: Vec<Option<usize>>,
     old_heads: Vec<Option<usize>>,
     reduced_motion_baseline: bool,
+    screen_intro: Option<ScreenIntro>,
+    screen_regions: IntroRegions,
+    session_intros: HashMap<String, SessionIntroState>,
 }
 
 impl ContentAnimation {
@@ -43,10 +95,55 @@ impl ContentAnimation {
         self.target_heads.clear();
         self.old_heads.clear();
         self.reduced_motion_baseline = false;
+        self.screen_intro = None;
+        self.screen_regions = IntroRegions::default();
+        self.session_intros.clear();
+    }
+
+    /// Start the staggered opening intro for the whole TUI surface.
+    pub(crate) fn start_intro(&mut self, now: Instant) {
+        self.screen_intro = Some(ScreenIntro { started: now });
+    }
+
+    /// Register the visible control regions used by the opening intro.
+    pub(crate) fn set_intro_regions(&mut self, regions: IntroRegions) {
+        self.screen_regions = regions;
+    }
+
+    /// Track the sessions visible in this frame. Switching to a new session
+    /// records its start time so the transcript rows reveal in order.
+    pub(crate) fn sync_session_intros(
+        &mut self,
+        sessions: &[SessionIntroTarget<'_>],
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        if reduce_motion {
+            self.session_intros.clear();
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.session_intros);
+        for target in sessions {
+            if target.id.is_empty() {
+                continue;
+            }
+            if let Some(mut state) = previous.remove(target.id) {
+                state.region = target.region;
+                self.session_intros.insert(target.id.to_owned(), state);
+            } else {
+                self.session_intros.insert(
+                    target.id.to_owned(),
+                    SessionIntroState {
+                        started: now,
+                        region: target.region,
+                    },
+                );
+            }
+        }
     }
 
     /// Blend a freshly rendered frame against the last raw render. A first
-    /// frame establishes a baseline and is displayed immediately.
+    /// frame establishes a baseline; a running intro fades it in.
     pub(crate) fn present(
         &mut self,
         frame: &mut ratatui::Frame<'_>,
@@ -65,6 +162,8 @@ impl ContentAnimation {
         reduce_motion: bool,
     ) {
         if reduce_motion {
+            self.screen_intro = None;
+            self.session_intros.clear();
             if self.area != Some(area)
                 || !self.reduced_motion_baseline
                 || self.raw.len() != buffer.content.len()
@@ -84,8 +183,197 @@ impl ContentAnimation {
             return;
         }
         self.advance(buffer, area, now);
+        self.apply_intro(buffer, area, now);
     }
 
+    fn apply_intro(&mut self, buffer: &mut Buffer, area: Rect, now: Instant) {
+        let _ = area;
+        let mut theme = None;
+        if let Some(intro) = self.screen_intro {
+            let elapsed = now.saturating_duration_since(intro.started);
+            let regions = self.screen_regions;
+            if elapsed >= intro_total(regions) {
+                self.screen_intro = None;
+            } else {
+                let intro_theme = theme.get_or_insert_with(Theme::current);
+                paint_screen_intro(buffer, regions, elapsed, intro_theme);
+            }
+        }
+        for intro in self.session_intros.values() {
+            let elapsed = now.saturating_duration_since(intro.started);
+            if let Some(region) = intro.region.filter(|rect| !rect.is_empty())
+                && elapsed < intro_duration(region.height as usize)
+            {
+                let intro_theme = theme.get_or_insert_with(Theme::current);
+                reveal_rows(buffer, region, elapsed, intro_theme);
+            }
+        }
+    }
+
+    pub(crate) fn active(&self, now: Instant) -> bool {
+        self.screen_intro.is_some_and(|intro| {
+            let regions = self.screen_regions;
+            now.saturating_duration_since(intro.started) < intro_total(regions)
+        }) || self.session_intros.values().any(|intro| {
+            let elapsed = now.saturating_duration_since(intro.started);
+            match intro.region.filter(|rect| !rect.is_empty()) {
+                Some(region) => elapsed < intro_duration(region.height as usize),
+                None => elapsed < crate::dialogs::TRANSITION_DURATION,
+            }
+        }) || self.transitions.values().any(|transition| {
+            now >= transition.started
+                && now.saturating_duration_since(transition.started)
+                    < crate::dialogs::TRANSITION_DURATION
+        })
+    }
+}
+
+/// Full staggered schedule: sidebar -> header -> transcript -> right panel ->
+/// middle rows -> composer -> status -> hints. Each slot starts after the
+/// previous begins, so controls appear in order.
+fn intro_slots(regions: IntroRegions) -> Vec<(Rect, Duration, bool)> {
+    let mut slots = Vec::with_capacity(8);
+    let mut order = 0u32;
+    let mut push = |rect: Rect, stagger_rows: bool| {
+        if !rect.is_empty() {
+            slots.push((rect, INTRO_ROW_DELAY * order, stagger_rows));
+            order += 1;
+        }
+    };
+    if let Some(sidebar) = regions.sidebar {
+        push(sidebar, true);
+    }
+    push(regions.header, false);
+    push(regions.transcript, false);
+    if let Some(panel) = regions.right_panel {
+        push(panel, true);
+    }
+    if let Some(middle) = regions.middle {
+        push(middle, false);
+    }
+    push(regions.composer, false);
+    push(regions.status, false);
+    push(regions.hints, false);
+    slots
+}
+
+fn intro_total(regions: IntroRegions) -> Duration {
+    intro_slots(regions)
+        .into_iter()
+        .map(|(rect, delay, stagger)| {
+            let extra = if stagger {
+                INTRO_LINE_DELAY * u32::from(rect.height.saturating_sub(1))
+            } else {
+                Duration::ZERO
+            };
+            delay + extra + crate::dialogs::TRANSITION_DURATION
+        })
+        .max()
+        .unwrap_or(Duration::ZERO)
+}
+
+fn intro_duration(rows: usize) -> Duration {
+    let rows = rows.max(1) as u32;
+    INTRO_SESSION_OFFSET
+        + INTRO_LINE_DELAY * rows.saturating_sub(1)
+        + crate::dialogs::TRANSITION_DURATION
+}
+
+fn paint_screen_intro(
+    buffer: &mut Buffer,
+    regions: IntroRegions,
+    elapsed: Duration,
+    theme: &Theme,
+) {
+    if regions.is_empty() {
+        return;
+    }
+    for (rect, delay, stagger_rows) in intro_slots(regions) {
+        if stagger_rows {
+            paint_staggered_region(buffer, rect, elapsed.saturating_sub(delay), theme);
+            continue;
+        }
+        let weight = transition_weight(elapsed, delay);
+        if weight <= 0.0 {
+            fade_rect(buffer, rect, 0.0, theme);
+        } else if weight < 1.0 {
+            fade_rect(buffer, rect, weight, theme);
+        }
+    }
+}
+
+fn paint_staggered_region(buffer: &mut Buffer, rect: Rect, elapsed: Duration, theme: &Theme) {
+    let area = rect.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    for row in 0..u16::from(area.height) {
+        let delay = INTRO_LINE_DELAY * u32::from(row);
+        let weight = transition_weight(elapsed, delay);
+        if weight <= 0.0 {
+            fade_rect(
+                buffer,
+                Rect::new(area.x, area.y + row, area.width, 1),
+                0.0,
+                theme,
+            );
+        } else if weight < 1.0 {
+            fade_rect(
+                buffer,
+                Rect::new(area.x, area.y + row, area.width, 1),
+                weight,
+                theme,
+            );
+        }
+    }
+}
+
+fn transition_weight(elapsed: Duration, delay: Duration) -> f64 {
+    if elapsed <= delay {
+        return 0.0;
+    }
+    let t = (elapsed - delay).as_secs_f64() / crate::dialogs::TRANSITION_DURATION.as_secs_f64();
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn fade_rect(buffer: &mut Buffer, rect: Rect, weight: f64, theme: &Theme) {
+    let area = rect.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    let weight = weight.clamp(0.0, 1.0);
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                let bg = resolve_bg(cell.bg, theme);
+                let fg = resolve_fg(cell.fg, theme);
+                cell.fg = lerp_color(bg, fg, weight);
+            }
+        }
+    }
+}
+
+/// Reveal transcript rows one by one from the top of the region.
+fn reveal_rows(buffer: &mut Buffer, rect: Rect, elapsed: Duration, theme: &Theme) {
+    let area = rect.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    let available = elapsed.saturating_sub(INTRO_SESSION_OFFSET);
+    for row in 0..u16::from(area.height) {
+        let y = area.y + row;
+        let row_start = INTRO_LINE_DELAY * u32::from(row);
+        let weight = transition_weight(available, row_start);
+        if weight <= 0.0 {
+            fade_rect(buffer, Rect::new(area.x, y, area.width, 1), 0.0, theme);
+        } else if weight < 1.0 {
+            fade_rect(buffer, Rect::new(area.x, y, area.width, 1), weight, theme);
+        }
+    }
+}
+
+impl ContentAnimation {
     fn advance(&mut self, buffer: &mut Buffer, area: Rect, now: Instant) {
         let cells = buffer.content.len();
         if self.area != Some(area) || self.raw.len() != cells {
@@ -191,14 +479,6 @@ impl ContentAnimation {
                 buffer.content[index].modifier = Modifier::empty();
             }
         }
-    }
-
-    pub(crate) fn active(&self, now: Instant) -> bool {
-        self.transitions.values().any(|transition| {
-            now >= transition.started
-                && now.saturating_duration_since(transition.started)
-                    < crate::dialogs::TRANSITION_DURATION
-        })
     }
 }
 
@@ -506,5 +786,178 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), "中");
         assert_eq!(buffer[(1, 0)].symbol(), " ");
         assert_eq!(buffer[(1, 0)].bg, buffer[(0, 0)].bg);
+    }
+
+    fn theme_for_buffer() -> Theme {
+        Theme::dark()
+    }
+
+    #[test]
+    fn opening_intro_staggers_controls_in_order() {
+        let mut animation = ContentAnimation::default();
+        let theme = theme_for_buffer();
+        let start = Instant::now();
+        let area = Rect::new(0, 0, 24, 8);
+        let mut buffer = Buffer::empty(area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buffer[(x, y)] = cell("x", theme.text, theme.bg);
+            }
+        }
+        animation.advance(&mut buffer, area, start);
+        animation.set_intro_regions(IntroRegions {
+            sidebar: Some(Rect::new(0, 0, 6, 8)),
+            header: Rect::new(6, 0, 18, 1),
+            transcript: Rect::new(6, 1, 18, 5),
+            middle: None,
+            composer: Rect::new(6, 6, 18, 1),
+            status: Rect::new(6, 7, 18, 1),
+            hints: Rect::new(6, 8, 18, 0),
+            right_panel: None,
+        });
+        animation.start_intro(start);
+        let snapshot = |animation: &mut ContentAnimation, now: Instant| {
+            let mut buffer = buffer.clone();
+            animation.present_buffer(&mut buffer, area, now, false);
+            buffer
+        };
+        let first = snapshot(&mut animation, start);
+        let second = snapshot(
+            &mut animation,
+            start + INTRO_ROW_DELAY * 2 + crate::dialogs::TRANSITION_DURATION / 2,
+        );
+        // Sidebar fades first; later controls are still dimmer or invisible.
+        assert_ne!(first[(1, 1)].fg, second[(1, 1)].fg);
+        assert_eq!(first[(8, 7)].fg, theme.bg);
+        assert!(animation.active(start));
+        let done = snapshot(
+            &mut animation,
+            start
+                + intro_total(IntroRegions {
+                    sidebar: Some(Rect::new(0, 0, 6, 8)),
+                    header: Rect::new(6, 0, 18, 1),
+                    transcript: Rect::new(6, 1, 18, 5),
+                    middle: None,
+                    composer: Rect::new(6, 6, 18, 1),
+                    status: Rect::new(6, 7, 18, 1),
+                    hints: Rect::new(6, 8, 18, 0),
+                    right_panel: None,
+                }),
+        );
+        assert_eq!(done[(8, 7)].fg, theme.text);
+    }
+
+    #[test]
+    fn sidebar_intro_staggers_rows() {
+        let mut animation = ContentAnimation::default();
+        let theme = theme_for_buffer();
+        let start = Instant::now();
+        let area = Rect::new(0, 0, 6, 6);
+        let mut buffer = Buffer::empty(area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buffer[(x, y)] = cell("x", theme.text, theme.bg);
+            }
+        }
+        animation.advance(&mut buffer, area, start);
+        animation.set_intro_regions(IntroRegions {
+            sidebar: Some(area),
+            ..IntroRegions::default()
+        });
+        animation.start_intro(start);
+        let mut middle = buffer.clone();
+        animation.present_buffer(
+            &mut middle,
+            area,
+            start + INTRO_LINE_DELAY * 2 + crate::dialogs::TRANSITION_DURATION / 2,
+            false,
+        );
+        // Top rows have begun resolving while lower rows lag at a dimmer weight.
+        assert_ne!(middle[(1, 0)].fg, theme.bg);
+        assert_ne!(middle[(1, 0)].fg, middle[(1, 5)].fg);
+    }
+
+    #[test]
+    fn session_intro_reveals_rows_in_order_and_restarts_on_switch() {
+        let mut animation = ContentAnimation::default();
+        let theme = theme_for_buffer();
+        let start = Instant::now();
+        let area = Rect::new(0, 0, 8, 4);
+        let mut buffer = Buffer::empty(area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buffer[(x, y)] = cell("x", theme.text, theme.bg);
+            }
+        }
+        animation.advance(&mut buffer, area, start);
+        animation.sync_session_intros(
+            &[SessionIntroTarget {
+                id: "ses_a",
+                region: Some(area),
+            }],
+            start,
+            false,
+        );
+        let mut first_frame = buffer.clone();
+        animation.present_buffer(&mut first_frame, area, start, false);
+        assert_eq!(first_frame[(1, 0)].fg, theme.bg);
+        assert_eq!(first_frame[(1, 3)].fg, theme.bg);
+
+        let later = start + INTRO_SESSION_OFFSET + INTRO_LINE_DELAY * 2;
+        let mut second_frame = buffer.clone();
+        animation.present_buffer(&mut second_frame, area, later, false);
+        assert_ne!(second_frame[(1, 0)].fg, theme.bg);
+        assert_eq!(second_frame[(1, 3)].fg, theme.bg);
+
+        let done_at = start + intro_duration(area.height as usize);
+        animation.sync_session_intros(
+            &[
+                SessionIntroTarget {
+                    id: "ses_a",
+                    region: Some(area),
+                },
+                SessionIntroTarget {
+                    id: "ses_b",
+                    region: Some(area),
+                },
+            ],
+            done_at,
+            false,
+        );
+        let mut switched = buffer.clone();
+        animation.present_buffer(&mut switched, area, done_at, false);
+        assert_eq!(switched[(1, 0)].fg, theme.bg);
+        assert!(animation.active(done_at));
+    }
+
+    #[test]
+    fn intro_is_skipped_under_reduce_motion() {
+        let mut animation = ContentAnimation::default();
+        let theme = theme_for_buffer();
+        let start = Instant::now();
+        let area = Rect::new(0, 0, 8, 4);
+        let mut buffer = Buffer::empty(area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buffer[(x, y)] = cell("x", theme.text, theme.bg);
+            }
+        }
+        animation.set_intro_regions(IntroRegions {
+            sidebar: Some(area),
+            ..IntroRegions::default()
+        });
+        animation.start_intro(start);
+        animation.sync_session_intros(
+            &[SessionIntroTarget {
+                id: "ses_a",
+                region: Some(area),
+            }],
+            start,
+            true,
+        );
+        animation.present_buffer(&mut buffer, area, start, true);
+        assert!(!animation.active(start));
+        assert_eq!(buffer[(1, 0)].fg, theme.text);
+        assert_eq!(buffer[(1, 3)].fg, theme.text);
     }
 }

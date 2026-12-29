@@ -166,7 +166,17 @@ pub fn draw(
     model: &FrameModel<'_>,
     transcript_cache: &mut TranscriptCache,
 ) -> HitMap {
-    frame_renderer::draw(frame, model, transcript_cache)
+    frame_renderer::draw_with_intro(frame, model, transcript_cache, false).0
+}
+
+/// Draw the main frame and return the control regions used to stage the
+/// opening intro.
+pub(crate) fn draw_with_intro(
+    frame: &mut Frame<'_>,
+    model: &FrameModel<'_>,
+    transcript_cache: &mut TranscriptCache,
+) -> (HitMap, content_animation::IntroRegions) {
+    frame_renderer::draw_with_intro(frame, model, transcript_cache, true)
 }
 
 pub use hit::{AddProviderAction, ConnectAction, HintAction, Hit};
@@ -176,7 +186,7 @@ pub(super) use modal_layer::render_layer;
 pub use animated::draw_animated;
 /// Render each live window before caching only its uncomposited rectangle.
 pub use animated::{draw_animated_with_content, draw_animated_with_content_and_exit_confirm};
-pub(crate) use content_animation::ContentAnimation;
+pub(crate) use content_animation::{ContentAnimation, IntroRegions, SessionIntroTarget};
 
 #[cfg(test)]
 mod tests {
@@ -4666,6 +4676,207 @@ mod dialog_layer_tests {
         };
         assert_eq!(map.hit(20, 10), None);
         assert!(!map.over_slash(20, 10));
+    }
+
+    fn intro_session_record(id: &str, title: &str) -> blora_session::SessionRecord {
+        let now = chrono::Utc::now();
+        blora_session::SessionRecord {
+            id: blora_types::SessionId::parse(id).unwrap(),
+            title: Some(title.to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            mode: Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn intro_test_model<'a>(sidebar: &'a SidebarState) -> FrameModel<'a> {
+        FrameModel {
+            suppress_cursor: false,
+            dialog_stack: &[],
+            workspace: Path::new("/tmp"),
+            sessions: &[],
+            index: 0,
+            sidebar,
+            right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
+            projection: None,
+            pending: &[],
+            input: "",
+            status: "ready",
+            notice: None,
+            paste_preview: None,
+            passport_dialog: None,
+            provider_dialog: None,
+            add_provider_dialog: None,
+            theme_dialog: None,
+            connect_dialog: None,
+            context_dialog: None,
+            settings_dialog: None,
+            harness_dialog: None,
+            mcp_dialog: None,
+            permission_dialog: None,
+            tool_dialog: None,
+            tool_detail_dialog: None,
+            slash_hits: &[],
+            slash_selected: 0,
+            mentions: None,
+            search: None,
+            hide_tools: false,
+            message_roles: true,
+            scroll: 0,
+            permission_mode: PermissionMode::Ask,
+            model: "scripted",
+            provider: "scripted",
+            mode_menu: None,
+            project_picker: None,
+            folder_picker: None,
+            question_dialog: None,
+            session_picker: None,
+            git_dialog: None,
+            git_status: None,
+            user_label: "you",
+            running: false,
+            tick: 0,
+            pointer: None,
+            reduce_motion: false,
+            text_selection: None,
+        }
+    }
+
+    #[test]
+    fn opening_render_intro_stages_controls_and_session_content() {
+        use crate::dialogs::DialogVisuals;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::time::{Duration, Instant};
+
+        let sidebar = SidebarState::default();
+        let mut projection = SessionProjection::new();
+        projection.session = Some(intro_session_record("ses_intro", "入场动画"));
+        projection.transcript.push(TranscriptItem::User {
+            text: "你好".to_owned(),
+            attachments: Vec::new(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        let mut model = intro_test_model(&sidebar);
+        model.projection = Some(&projection);
+        model.input = "hello";
+        model.status = "就绪";
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut visuals = DialogVisuals::default();
+        let mut animation = ContentAnimation::default();
+        let start = Instant::now();
+        animation.start_intro(start);
+        let mut render = |animation: &mut ContentAnimation, at: Instant| {
+            terminal
+                .draw(|frame| {
+                    draw_animated_with_content(
+                        frame,
+                        Some(&model),
+                        &mut cache,
+                        &mut visuals,
+                        at,
+                        None,
+                        "tester",
+                        true,
+                        animation,
+                        false,
+                    );
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let first = render(&mut animation, start);
+        assert!(
+            animation.active(start),
+            "opening intro stays active after the first frame"
+        );
+        // Later stages are still dimmed compared with the resolved frame.
+        let middle = render(&mut animation, start + Duration::from_millis(160));
+        let settled = render(&mut animation, start + Duration::from_millis(2000));
+        assert!(!animation.active(start + Duration::from_millis(2000)));
+        assert_ne!(first, middle);
+        assert_ne!(middle, settled);
+        assert!(
+            first
+                .content
+                .iter()
+                .zip(settled.content.iter())
+                .any(|(a, b)| a.fg != b.fg),
+            "first frame fades controls in"
+        );
+    }
+
+    #[test]
+    fn switching_sessions_replays_content_intro() {
+        use crate::dialogs::DialogVisuals;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::time::{Duration, Instant};
+
+        let sidebar = SidebarState::default();
+        let projection_a = {
+            let mut p = SessionProjection::new();
+            p.session = Some(intro_session_record("ses_a", "A"));
+            p.transcript.push(TranscriptItem::User {
+                text: "alpha".to_owned(),
+                attachments: Vec::new(),
+                event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
+            });
+            p
+        };
+        let projection_b = {
+            let mut p = SessionProjection::new();
+            p.session = Some(intro_session_record("ses_b", "B"));
+            p.transcript.push(TranscriptItem::User {
+                text: "beta".to_owned(),
+                attachments: Vec::new(),
+                event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
+            });
+            p
+        };
+        let mut model = intro_test_model(&sidebar);
+        model.projection = Some(&projection_a);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut visuals = DialogVisuals::default();
+        let mut animation = ContentAnimation::default();
+        let start = Instant::now();
+        let mut draw_at =
+            |animation: &mut ContentAnimation, model: &FrameModel<'_>, at: Instant| {
+                terminal
+                    .draw(|frame| {
+                        draw_animated_with_content(
+                            frame,
+                            Some(model),
+                            &mut cache,
+                            &mut visuals,
+                            at,
+                            None,
+                            "tester",
+                            true,
+                            animation,
+                            false,
+                        );
+                    })
+                    .unwrap();
+            };
+        draw_at(&mut animation, &model, start);
+        let settled_a = start + Duration::from_millis(2500);
+        draw_at(&mut animation, &model, settled_a);
+        assert!(!animation.active(settled_a));
+        model.projection = Some(&projection_b);
+        draw_at(&mut animation, &model, settled_a);
+        assert!(
+            animation.active(settled_a),
+            "opening another session restarts the content reveal"
+        );
     }
 
     #[test]

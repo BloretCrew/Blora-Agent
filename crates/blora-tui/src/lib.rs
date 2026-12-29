@@ -306,6 +306,7 @@ fn run_main(
     let mut hits = view::HitMap::default();
     let mut transcript_cache = view::TranscriptCache::default();
     let mut content_animation = view::ContentAnimation::default();
+    content_animation.start_intro(Instant::now());
     let mut cancel = CancelToken::new();
     let mut cached: Option<(SessionId, blora_session::SessionProjection)> = None;
     let result = thread::scope(|scope| -> Result<()> {
