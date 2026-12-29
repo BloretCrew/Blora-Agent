@@ -515,9 +515,27 @@ fn format_routing_notice(
     to_model: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> String {
+    let display_provider = |provider: &str| {
+        if provider.eq_ignore_ascii_case("crewrouter") {
+            "CrewRouter".to_owned()
+        } else {
+            provider.to_owned()
+        }
+    };
+    let from_model = from_model.filter(|value| !value.is_empty()).map(|value| {
+        blora_crewrouter::display_model_name(value, from_provider.unwrap_or_default())
+    });
+    let to_model = blora_crewrouter::display_model_name(to_model, to_provider);
+    let from_provider_label = from_provider.map(display_provider);
+    let to_provider_label = display_provider(to_provider);
     format!(
         "{}  {}",
         relative_zh(at, chrono::Utc::now()),
-        format_routing_switch(from_provider, to_provider, from_model, to_model)
+        format_routing_switch(
+            from_provider_label.as_deref(),
+            &to_provider_label,
+            from_model.as_deref(),
+            &to_model
+        )
     )
 }

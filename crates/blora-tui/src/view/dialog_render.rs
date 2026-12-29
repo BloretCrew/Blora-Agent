@@ -162,14 +162,19 @@ pub fn render_provider_dialog(
             .style(theme.rose_bold()),
             message,
         );
+        let model_label = display_model_name(&confirm.model_id, "crewrouter");
+        let queue_label = confirm
+            .queue
+            .iter()
+            .map(|id| display_model_name(id, "crewrouter"))
+            .collect::<Vec<_>>()
+            .join(" → ");
         frame.render_widget(
             Paragraph::new(if confirm.harness.is_some() {
-                format!("模型 {} · 专属绑定不改变默认回退队列。", confirm.model_id)
+                format!("模型 {model_label} · 专属绑定不改变默认回退队列。")
             } else {
                 format!(
-                    "模型 {} · 生效队列：{}\n复用该 Key 的其他客户端也会受到影响。",
-                    confirm.model_id,
-                    confirm.queue.join(" → ")
+                    "模型 {model_label} · 生效队列：{queue_label}\n复用该 Key 的其他客户端也会受到影响。"
                 )
             })
             .style(theme.base()),
@@ -764,13 +769,13 @@ fn render_crewrouter_picker(
                     hits.crew_model_rows.push((row, position));
                     let is_selected = position == selected;
                     let hovered = pointer.is_some_and(|(col, row_y)| contains(row, col, row_y));
-                    let primary = if !model.name.is_empty() {
-                        model.name.as_str()
-                    } else if !model.alias.is_empty() {
-                        model.alias.as_str()
+                    let label = model.display_label();
+                    let primary = if label == model.model_id {
+                        display_model_name(&model.model_id, "crewrouter")
                     } else {
-                        model.model_id.as_str()
+                        label.to_owned()
                     };
+                    let primary = primary.as_str();
                     let mut badges = String::new();
                     if model.is_starred {
                         badges.push_str(" ★");
@@ -781,8 +786,13 @@ fn render_crewrouter_picker(
                     if !model.provider_enabled {
                         badges.push_str(" · 供应商已禁用");
                     }
+                    let short_id = blora_crewrouter::short_model_id(&model.model_id);
                     let mut suffix: Vec<&str> = Vec::new();
-                    for value in [model.alias.as_str(), model.model_id.as_str()] {
+                    for value in [
+                        model.alias.as_str(),
+                        model.upstream_model_id.as_str(),
+                        short_id.as_str(),
+                    ] {
                         if value.is_empty() || value == primary || suffix.contains(&value) {
                             continue;
                         }

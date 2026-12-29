@@ -468,14 +468,14 @@ fn model_page(model: &FrameModel<'_>) -> PageContent {
         _ => "自动".to_owned(),
     };
     let provider = if model.provider.is_empty() {
-        "默认"
+        "默认".to_owned()
     } else {
-        model.provider
+        pretty_route_id(model.provider)
     };
     let model_name = if model.model.is_empty() {
-        "默认"
+        "默认".to_owned()
     } else {
-        model.model
+        display_model_name(model.model, model.provider)
     };
     let provider_control = if provider == "默认" {
         Control::Info
@@ -1042,16 +1042,20 @@ fn header_pill(model: &FrameModel<'_>, dialog: &SettingsDialog) -> Option<(Strin
         ),
         2 => {
             let provider = if model.provider.is_empty() {
-                "默认"
+                "默认".to_owned()
             } else {
-                model.provider
+                pretty_route_id(model.provider)
             };
             let model_name = if model.model.is_empty() {
-                "默认"
+                "默认".to_owned()
             } else {
-                model.model
+                display_model_name(model.model, model.provider)
             };
-            (format!("{provider}/{model_name}"), StatusTone::Mute)
+            if model.model.is_empty() || provider == "默认" {
+                (model_name, StatusTone::Mute)
+            } else {
+                (format!("{provider}/{model_name}"), StatusTone::Mute)
+            }
         }
         settings::SETTINGS_DAEMON_PAGE => {
             let daemon = &dialog.daemon;

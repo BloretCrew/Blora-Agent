@@ -309,6 +309,7 @@ fn run_main(
     let mut cancel = CancelToken::new();
     let mut cached: Option<(SessionId, blora_session::SessionProjection)> = None;
     let result = thread::scope(|scope| -> Result<()> {
+        provider_jobs.prefetch_model_names(scope);
         let _right_cancel = right_panel.cancel_guard();
         let mut session_job = session_picker::PickerJob::new();
         let mut git_jobs = git_dialog::GitJobs::default();

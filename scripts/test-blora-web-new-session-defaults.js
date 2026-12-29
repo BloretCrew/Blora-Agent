@@ -80,6 +80,7 @@ async function testLocalAdapterModelsIncludeCrewRouter() {
   const crew = models.find(item => item.id === 'crewrouter::anthropic/claude-sonnet-4');
   assert.equal(crew.provider_id, 'crewrouter');
   assert.equal(crew.model_id, 'anthropic/claude-sonnet-4');
+  assert.equal(crew.name, 'Claude Sonnet 4');
   assert.ok(requested.some(item => item.startsWith('/api/crewrouter/models?page=1')));
 }
 
@@ -218,6 +219,26 @@ async function testComposerAppliesNewSessionDefaults() {
   page.renderModelSelect();
   assert.equal(page.selectedModel(), 'crewrouter::gpt-5');
   assert.equal(elements.get('baModel').value, 'crewrouter::gpt-5');
+
+  // CrewRouter rows use human names, and unknown opaque ids stay short in labels.
+  page.models = [
+    {
+      id: 'crewrouter::66e8df01-b487-4859-89cd-c4710e93cc02',
+      provider_id: 'crewrouter',
+      model_id: '66e8df01-b487-4859-89cd-c4710e93cc02',
+      provider: 'CrewRouter',
+      name: 'deepseek-v4.1-flash',
+    },
+  ];
+  page.setModel('crewrouter::66e8df01-b487-4859-89cd-c4710e93cc02');
+  assert.equal(
+    elements.get('baModel').value,
+    'crewrouter::66e8df01-b487-4859-89cd-c4710e93cc02'
+  );
+  assert.equal(page.modelDisplayName(page.selectedModel()), 'CrewRouter · deepseek-v4.1-flash');
+  page.models = [];
+  page.setModel('crewrouter::11111111-2222-3333-4444-555555555555');
+  assert.equal(page.modelDisplayName(page.selectedModel()), 'crewrouter · 11111111…');
 }
 
 (async () => {

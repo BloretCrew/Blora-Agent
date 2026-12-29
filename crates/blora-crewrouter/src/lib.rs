@@ -4,9 +4,11 @@
 //! Minimal CrewRouter HTTP client based on the documented API contract.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -137,6 +139,8 @@ pub struct CrewModel {
     #[serde(default)]
     pub alias: String,
     #[serde(default)]
+    pub upstream_model_id: String,
+    #[serde(default)]
     pub provider_id: String,
     #[serde(default)]
     pub provider_name: String,
@@ -164,6 +168,28 @@ pub struct CrewModel {
     pub is_starred: bool,
     #[serde(default)]
     pub provider_enabled: bool,
+}
+
+impl CrewModel {
+    /// Human-readable label used by UI surfaces. Routing and persistence keep
+    /// using `model_id`; this is only for display.
+    #[must_use]
+    pub fn display_label(&self) -> &str {
+        let model_id = self.model_id.trim();
+        if model_id.is_empty() {
+            return "—";
+        }
+        for candidate in [&self.name, &self.alias, &self.upstream_model_id] {
+            let value = candidate.trim();
+            if value.is_empty() || value == model_id {
+                continue;
+            }
+            if !looks_like_opaque_model_id(value) {
+                return value;
+            }
+        }
+        model_id
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelPage {
@@ -577,6 +603,55 @@ impl Client {
         models.retain(|item| seen.insert((item.model_id.clone(), item.team_name.clone())));
         Ok(models)
     }
+    /// Best-effort model name map from the OAuth console API. Used when the
+    /// gateway `/v1/models` catalog only exposes opaque IDs.
+    pub fn model_name_map(&self) -> std::result::Result<BTreeMap<String, String>, CrewError> {
+        let mut names = BTreeMap::new();
+        let mut page = 1;
+        loop {
+            let batch = self.search_models_page("", page, 50)?;
+            for model in &batch.models {
+                let id = model.model_id.trim();
+                let label = model.display_label();
+                if !id.is_empty() && !label.is_empty() && label != id {
+                    names.insert(id.to_owned(), label.to_owned());
+                }
+            }
+            if !batch.has_more || page >= 1000 {
+                break;
+            }
+            page += 1;
+        }
+        if !names.is_empty() {
+            cache_model_names(
+                &names
+                    .iter()
+                    .map(|(model_id, name)| CrewModel {
+                        model_id: model_id.clone(),
+                        name: name.clone(),
+                        alias: String::new(),
+                        upstream_model_id: String::new(),
+                        provider_id: String::new(),
+                        provider_name: String::new(),
+                        team_id: String::new(),
+                        team_name: String::new(),
+                        series: String::new(),
+                        description: String::new(),
+                        input_price: None,
+                        output_price: None,
+                        test_ok: None,
+                        test_latency_ms: None,
+                        test_tokens_per_second: None,
+                        is_hidden: false,
+                        is_starred: false,
+                        provider_enabled: true,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        Ok(names)
+    }
+
     pub fn search_models(
         &self,
         query: &str,
@@ -790,6 +865,149 @@ fn redact_error(connection: &Connection, mut error: CrewError) -> CrewError {
     }
     error
 }
+fn looks_like_opaque_model_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if value.starts_with("model_") && value.len() > 12 {
+        return true;
+    }
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+}
+
+fn model_names_cache() -> &'static Mutex<BTreeMap<String, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn model_names_cache_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("blora")
+        .join("crewrouter-models.json")
+}
+
+fn load_model_names_from_disk(cache: &mut BTreeMap<String, String>) {
+    if let Ok(raw) = fs::read_to_string(model_names_cache_path())
+        && let Ok(names) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+    {
+        cache.extend(names);
+    }
+    if let Ok(raw) = fs::read_to_string(config_path())
+        && let Ok(value) = serde_json::from_str::<Value>(&raw)
+    {
+        let model_id = value
+            .get("model_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let model_name = value
+            .get("model_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let (Some(model_id), Some(model_name)) = (model_id, model_name) {
+            cache.insert(model_id.to_owned(), model_name.to_owned());
+        }
+    }
+}
+
+/// Load persisted CrewRouter model labels and the single model binding written
+/// by cloud-worker provisioning into memory.
+pub fn load_model_name_cache() {
+    let mut cache = model_names_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    load_model_names_from_disk(&mut cache);
+}
+
+/// Remember model labels in memory only (used by tests and short-lived paths).
+pub fn remember_model_names(models: &[CrewModel]) {
+    let mut cache = model_names_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for model in models {
+        let id = model.model_id.trim();
+        let label = model.display_label();
+        if !id.is_empty() && !label.is_empty() && label != id {
+            cache.insert(id.to_owned(), label.to_owned());
+        }
+    }
+}
+
+/// Remember model labels in memory and persist them so other Blora processes
+/// (TUI, daemon, Web backend) can display names without refetching.
+pub fn cache_model_names(models: &[CrewModel]) {
+    remember_model_names(models);
+    let names = {
+        let mut cache = model_names_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        load_model_names_from_disk(&mut cache);
+        cache.clone()
+    };
+    let path = model_names_cache_path();
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && let Ok(raw) = serde_json::to_vec_pretty(&names)
+    {
+        let temp = parent.join(format!(".crewrouter-models-{}.tmp", std::process::id()));
+        if fs::write(&temp, raw).is_ok() {
+            let _ = fs::rename(&temp, &path);
+        }
+    }
+}
+
+/// Resolve a model ID to a human-readable label for display.
+#[must_use]
+pub fn display_model_name(model_id: &str, provider: &str) -> String {
+    let raw = model_id.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if provider.eq_ignore_ascii_case("crewrouter") {
+        let mut cache = model_names_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(name) = cache.get(raw).filter(|name| !name.trim().is_empty()) {
+            return name.clone();
+        }
+        load_model_names_from_disk(&mut cache);
+        if let Some(name) = cache.get(raw).filter(|name| !name.trim().is_empty()) {
+            return name.clone();
+        }
+        return short_model_id(raw);
+    }
+    raw.to_owned()
+}
+
+/// Snapshot of known CrewRouter model labels (persisted cache and the
+/// single model binding written by worker provisioning).
+#[must_use]
+pub fn cached_model_names() -> BTreeMap<String, String> {
+    let mut cache = model_names_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    load_model_names_from_disk(&mut cache);
+    cache.clone()
+}
+
+/// Shortened fallback label for opaque IDs when no name metadata is available.
+#[must_use]
+pub fn short_model_id(model_id: &str) -> String {
+    let raw = model_id.trim();
+    if raw.is_empty() || !looks_like_opaque_model_id(raw) {
+        return raw.to_owned();
+    }
+    raw.chars().take(8).collect::<String>() + "…"
+}
+
 fn model_from_library(item: &Value, provider: &Value, team: &Value) -> Option<CrewModel> {
     let model_id = scalar_string(item.get("model_id").or_else(|| item.get("id"))?)?;
     let str_field = |key: &str| {
@@ -827,6 +1045,7 @@ fn model_from_library(item: &Value, provider: &Value, team: &Value) -> Option<Cr
             .unwrap_or_default()
             .to_owned(),
         alias: str_field("alias"),
+        upstream_model_id: str_field("upstream_model_id"),
         provider_id: scalar_string(
             item.get("provider_id")
                 .or_else(|| provider.get("provider_id"))
@@ -1129,6 +1348,57 @@ mod tests {
         assert_eq!(teams[0].providers[0].visible_model_count, 3);
     }
     #[test]
+    fn model_display_label_prefers_human_names_over_opaque_ids() {
+        let mut model: CrewModel = serde_json::from_value(serde_json::json!({
+            "id":"66e8df01-b487-4859-89cd-c4710e93cc02",
+            "name":"deepseek-v4.1-flash",
+            "alias":"聊天主力",
+            "upstream_model_id":"deepseek-chat"
+        }))
+        .unwrap();
+        assert_eq!(model.upstream_model_id, "deepseek-chat");
+        assert_eq!(model.display_label(), "deepseek-v4.1-flash");
+        model.name = "model_1750000000000_abcdefghi".to_owned();
+        assert_eq!(model.display_label(), "聊天主力");
+        model.alias.clear();
+        assert_eq!(model.display_label(), "deepseek-chat");
+        model.upstream_model_id.clear();
+        assert_eq!(model.display_label(), model.model_id);
+    }
+
+    #[test]
+    fn display_model_name_resolves_cached_crewrouter_label_and_shortens_unknown_ids() {
+        let model = CrewModel {
+            model_id: "fixture-uuid-0000-0000-000000000000".to_owned(),
+            name: "Fixture Model".to_owned(),
+            alias: String::new(),
+            upstream_model_id: String::new(),
+            provider_id: String::new(),
+            provider_name: String::new(),
+            team_id: String::new(),
+            team_name: String::new(),
+            series: String::new(),
+            description: String::new(),
+            input_price: None,
+            output_price: None,
+            test_ok: None,
+            test_latency_ms: None,
+            test_tokens_per_second: None,
+            is_hidden: false,
+            is_starred: false,
+            provider_enabled: true,
+        };
+        remember_model_names(std::slice::from_ref(&model));
+        assert_eq!(
+            display_model_name(&model.model_id, "crewrouter"),
+            "Fixture Model"
+        );
+        let unknown = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(display_model_name(unknown, "crewrouter"), "11111111…");
+        assert_eq!(display_model_name("gpt-4o", "openai"), "gpt-4o");
+    }
+
+    #[test]
     fn parses_library_search_result_and_pagination() {
         let response = serde_json::json!({"models":[{"model_id":"provider/model-a","name":"A","provider_name":"Provider","team_name":"Personal"}],"pagination":{"page":1,"limit":50,"total":51,"has_next":true}});
         let rows = response["models"].as_array().unwrap();
@@ -1137,6 +1407,7 @@ mod tests {
             .filter_map(|row| model_from_library(row, &Value::Null, &Value::Null))
             .collect();
         assert_eq!(models[0].model_id, "provider/model-a");
+        assert_eq!(models[0].upstream_model_id, "");
         assert_eq!(
             response
                 .pointer("/pagination/has_next")

@@ -122,36 +122,19 @@ pub fn render_composer(
         Some(m) => format!("{} · {m}", harness.display_name()),
         None => harness.display_name().to_owned(),
     };
-    let model_name = if harness == blora_types::HarnessKind::Blora {
-        display_model_name(model.model, model.provider)
+    let model_label = if harness == blora_types::HarnessKind::Blora {
+        pretty_model_label(model.model, model.provider)
     } else {
-        &external_label
+        external_label.clone()
     };
     let perm = i18n::permission_name(model.permission_mode);
-    let provider = if harness != blora_types::HarnessKind::Blora {
-        ""
-    } else if model.provider.is_empty() {
-        "—"
-    } else {
-        model.provider
-    };
     let perm_style = match model.permission_mode {
         PermissionMode::Ask => theme.fg(theme.amber),
         PermissionMode::Plan => theme.dim(),
         PermissionMode::Yolo => theme.fg(theme.rust),
         PermissionMode::AutoEdit | PermissionMode::Auto => theme.fg(theme.sage),
     };
-    let model_label = if provider.is_empty()
-        || provider == "—"
-        || provider.eq_ignore_ascii_case(model_name)
-        || model_name
-            .to_ascii_lowercase()
-            .starts_with(&format!("{}/", provider.to_ascii_lowercase()))
-    {
-        model_name.to_owned()
-    } else {
-        format!("{provider}/{model_name}")
-    };
+
     let perm_label = perm;
     let hovered = |rect: Option<Rect>| {
         rect.is_some_and(|r| {

@@ -218,17 +218,24 @@ fn build_with_bars(
             .and_then(|projection| projection.provider.clone())
             .unwrap_or_else(|| unknown.clone())
     };
-    let model_name = if external {
-        projection
-            .and_then(|projection| projection.external_model.clone())
-            .unwrap_or_else(|| unknown.clone())
+    let raw_model = if external {
+        projection.and_then(|projection| projection.external_model.clone())
     } else if !model.model.is_empty() {
-        model.model.to_owned()
+        Some(model.model.to_owned())
     } else {
-        projection
-            .and_then(|projection| projection.model.clone())
-            .unwrap_or_else(|| unknown.clone())
+        projection.and_then(|projection| projection.model.clone())
     };
+    let model_name = raw_model
+        .as_deref()
+        .map(|raw| {
+            if external {
+                raw.to_owned()
+            } else {
+                crate::view::display_model_name(raw, &provider)
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| unknown.clone());
     let context_window =
         blora_context::context_window_for(blora_catalog::context_limit(&model_name)).max(1);
     let usage = UsageMetrics::new(
@@ -574,13 +581,21 @@ impl State {
         } else {
             projection.and_then(|projection| projection.provider.as_deref())
         };
-        let model_name = if external {
+        let raw_model = if external {
             projection.and_then(|projection| projection.external_model.as_deref())
         } else if !model.model.is_empty() {
             Some(model.model)
         } else {
             projection.and_then(|projection| projection.model.as_deref())
         };
+        let display_name = raw_model.map(|raw| {
+            if external {
+                raw.to_owned()
+            } else {
+                crate::view::display_model_name(raw, provider.unwrap_or_default())
+            }
+        });
+        let model_name = display_name.as_deref();
         let projection_sequence = projection.map(|projection| projection.last_sequence);
         let input_tokens = projection.map_or(0, |projection| projection.input_tokens);
         let output_tokens = projection.map_or(0, |projection| projection.output_tokens);

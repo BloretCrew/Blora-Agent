@@ -1088,11 +1088,26 @@
       if (seen.has(value)) return;
       seen.add(value);
       const providerLabel = m.provider || m.provider_id || '';
-      const modelLabel = m.name || m.model_id || value;
+      const isOpaque = value => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || ''))
+        || /^model_\d{10,}/i.test(String(value || ''));
+      const rawId = String(m.model_id || '');
+      const opaque = isOpaque(rawId);
+      const rawName = [m.name, m.alias, m.upstream_model_id]
+        .find(value => value && String(value).trim() && !isOpaque(value)) || '';
+      const modelLabel = rawName || (opaque ? `${rawId.slice(0, 8)}…` : (rawId || value));
       opts.push({ value, label: providerLabel ? (providerLabel + ' / ' + modelLabel) : modelLabel });
     });
     if (ns.model && !seen.has(String(ns.model))) {
-      opts.push({ value: String(ns.model), label: String(ns.model) + '（当前配置）' });
+      const raw = String(ns.model);
+      const sep = raw.indexOf('::');
+      const provider = sep > 0 ? raw.slice(0, sep) : '';
+      const modelId = sep > 0 ? raw.slice(sep + 2) : raw;
+      const opaque = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(modelId)
+        || /^model_\d{10,}/i.test(modelId);
+      const label = opaque
+        ? `${provider ? provider + ' / ' : ''}${modelId.slice(0, 8)}…（当前配置）`
+        : raw + '（当前配置）';
+      opts.push({ value: raw, label });
     }
     return opts;
   }

@@ -94,7 +94,9 @@ pub(super) use sidebar::{
     render_sidebar,
 };
 pub(crate) use sidebar::{fallback_title_from_text, is_hidden_child_session};
-pub(super) use text_helpers::{display_model_name, mode_label, pretty_route_id};
+pub(super) use text_helpers::{
+    display_model_name, mode_label, pretty_model_label, pretty_route_id,
+};
 pub(crate) use text_helpers::{line_count, sanitize_title};
 pub(crate) use text_helpers::{spinner, title_label, window_title};
 pub(super) use theme_dialog::{ThemeDialog, ThemeOption, render_theme_dialog};
@@ -1007,6 +1009,18 @@ mod tests {
     fn empty_model_displays_placeholder() {
         assert_eq!(display_model_name("", "crewrouter"), "—");
         assert_eq!(display_model_name("fusion", "crewrouter"), "fusion");
+        assert_eq!(
+            display_model_name("66e8df01-b487-4859-89cd-c4710e93cc02", "crewrouter"),
+            "66e8df01…"
+        );
+        assert_eq!(
+            pretty_model_label("66e8df01-b487-4859-89cd-c4710e93cc02", "crewrouter"),
+            "CrewRouter/66e8df01…"
+        );
+        assert_eq!(
+            pretty_model_label("gpt-5", "crewrouter"),
+            "CrewRouter/gpt-5"
+        );
     }
 
     #[test]

@@ -263,10 +263,8 @@ pub(crate) fn cancel_new_session_model_pick(settings: &mut view::SettingsDialog)
 fn display_model_text(provider: &str, model: &str) -> String {
     if model.trim().is_empty() {
         String::new()
-    } else if provider.trim().is_empty() {
-        model.trim().to_owned()
     } else {
-        format!("{}/{}", provider.trim(), model.trim())
+        crate::view::pretty_model_label(model, provider)
     }
 }
 
@@ -1712,10 +1710,10 @@ mod input_tests {
         assert_eq!(saved.model, "gpt-5");
         assert_eq!(
             slot.as_ref().unwrap().new_session.model_display(),
-            "crewrouter/gpt-5"
+            "CrewRouter/gpt-5"
         );
         assert!(
-            status.contains("默认模型已设为 crewrouter/gpt-5"),
+            status.contains("默认模型已设为 CrewRouter/gpt-5"),
             "{status}"
         );
         // A model id containing a slash (CrewRouter style) round-trips intact.
@@ -1731,7 +1729,7 @@ mod input_tests {
         assert_eq!(slashed.model, "anthropic/claude-sonnet-4");
         assert_eq!(
             slot.as_ref().unwrap().new_session.model_display(),
-            "crewrouter/anthropic/claude-sonnet-4"
+            "CrewRouter/anthropic/claude-sonnet-4"
         );
         // Picking a model from a saved provider is stored with its provider.
         apply_picked_new_session_model(
@@ -1986,11 +1984,14 @@ pub(super) fn apply_settings(
         },
         "provider" => {
             *provider = value.to_owned();
-            SlashOutcome::Status(format!("provider={provider}"))
+            SlashOutcome::Status(format!("provider={}", view::pretty_route_id(provider)))
         }
         "model" => {
             *model = value.to_owned();
-            SlashOutcome::Status(format!("model={model}"))
+            SlashOutcome::Status(format!(
+                "model={}",
+                view::pretty_model_label(model, provider)
+            ))
         }
         _ => SlashOutcome::Status(format!("未知设置：{key}")),
     }
@@ -2017,11 +2018,15 @@ pub(super) fn settings_text(
         theme::palette().as_str(),
         theme::scheme().as_str(),
         if provider.is_empty() {
-            "(默认)"
+            "(默认)".to_owned()
         } else {
-            provider
+            view::pretty_route_id(provider)
         },
-        if model.is_empty() { "(默认)" } else { model },
+        if model.is_empty() {
+            "(默认)".to_owned()
+        } else {
+            view::pretty_model_label(model, provider)
+        },
     )
 }
 

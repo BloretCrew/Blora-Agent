@@ -1030,7 +1030,11 @@ pub(super) fn commit_provider_dialog(
     Some(if model_override.is_empty() {
         format!("provider={}", option.display)
     } else {
-        format!("provider={}  model={model_override}", option.display)
+        format!(
+            "provider={}  model={}",
+            option.display,
+            crate::view::display_model_name(model_override, &option.id)
+        )
     })
 }
 
@@ -1474,6 +1478,7 @@ mod escape_tests {
                         model_id: "model".to_owned(),
                         name: "Model".to_owned(),
                         alias: String::new(),
+                        upstream_model_id: String::new(),
                         provider_id: "provider".to_owned(),
                         provider_name: "Provider".to_owned(),
                         team_id: "team".to_owned(),

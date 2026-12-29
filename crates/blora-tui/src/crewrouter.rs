@@ -14,14 +14,17 @@ type ModelsResult = (
     usize,
     blora_types::Result<Vec<blora_crewrouter::CrewModel>>,
 );
+type NamesResult = blora_types::Result<std::collections::BTreeMap<String, String>>;
 
 pub(super) struct ModelLoads {
     library: (Sender<LibraryResult>, Receiver<LibraryResult>),
     models: (Sender<ModelsResult>, Receiver<ModelsResult>),
+    names: (Sender<NamesResult>, Receiver<NamesResult>),
     library_generation: u64,
     models_generation: u64,
     loading_library: bool,
     loading_models: bool,
+    loading_names: bool,
     wake: Option<crate::event_pump::WakeSender>,
 }
 
@@ -30,10 +33,12 @@ impl Default for ModelLoads {
         Self {
             library: mpsc::channel(),
             models: mpsc::channel(),
+            names: mpsc::channel(),
             library_generation: 0,
             models_generation: 0,
             loading_library: false,
             loading_models: false,
+            loading_names: false,
             wake: None,
         }
     }
@@ -45,7 +50,30 @@ impl ModelLoads {
     }
 
     pub(super) fn loading(&self) -> bool {
-        self.loading_library || self.loading_models
+        self.loading_library || self.loading_models || self.loading_names
+    }
+
+    pub(super) fn prefetch_names<'scope>(
+        &mut self,
+        connection: blora_crewrouter::Connection,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        if self.loading_names {
+            return;
+        }
+        self.loading_names = true;
+        let sender = self.names.0.clone();
+        let wake = self.wake.clone();
+        scope.spawn(move || {
+            let result = blora_crewrouter::Client::new(connection)
+                .model_name_map()
+                .map_err(|error| blora_types::BloraError::provider(error.to_string()));
+            blora_crewrouter::load_model_name_cache();
+            let _ = sender.send(result);
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+        });
     }
 
     pub(super) fn load_library<'scope>(
@@ -124,6 +152,14 @@ impl ModelLoads {
                 applied += 1;
             }
         }
+        while let Ok(result) = self.names.1.try_recv() {
+            self.loading_names = false;
+            if let Ok(names) = result
+                && !names.is_empty()
+            {
+                applied += 1;
+            }
+        }
         applied
     }
 }
@@ -191,6 +227,7 @@ fn apply_model_library(
 ) {
     match result {
         Ok(library) => {
+            blora_crewrouter::cache_model_names(&library.starred_models);
             dialog.crew_library = Some(library);
             dialog.loading = false;
             dialog.error = None;
@@ -213,6 +250,7 @@ fn apply_provider_models(
 ) {
     match result {
         Ok(models) => {
+            blora_crewrouter::cache_model_names(&models);
             if let Some(provider) = dialog
                 .crew_library
                 .as_mut()
@@ -451,6 +489,7 @@ pub fn connect(base: &str, api_key: &str) -> ConnectResult {
         Ok(value) => value,
         Err(error) => return ConnectResult::Failed(format!("无法读取 CrewRouter 模型库：{error}")),
     };
+    let _ = client.model_name_map();
     match client.list_keys() {
         Ok(keys) => {
             let Some(key) = keys.iter().find(|key| {

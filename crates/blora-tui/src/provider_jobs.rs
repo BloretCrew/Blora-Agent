@@ -131,6 +131,14 @@ impl ProviderJobs {
         self.models.ensure_library(dialog, scope);
     }
 
+    /// Resolve CrewRouter model labels in the background so display surfaces
+    /// can show names without opening the model picker first.
+    pub(super) fn prefetch_model_names<'scope>(&mut self, scope: &'scope Scope<'scope, '_>) {
+        if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
+            self.models.prefetch_names(connection, scope);
+        }
+    }
+
     pub(super) fn load_models<'scope>(
         &mut self,
         dialog: &mut view::ProviderDialog,

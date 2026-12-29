@@ -1213,9 +1213,9 @@ pub(super) fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvanc
         {
             let connection = existing.unwrap();
             let _ = crewrouter::connect(&connection.base_url, "");
-            let models = blora_crewrouter::Client::new(connection.clone())
-                .model_library()
-                .unwrap_or_default();
+            let client = blora_crewrouter::Client::new(connection.clone());
+            let _ = client.model_name_map();
+            let models = client.model_library().unwrap_or_default();
             return AddAdvance::ModelConnected(format!(
                 "CrewRouter 模型接入已保存（{} · {} 个可用模型）；请在模型库选择要使用的模型",
                 connection.base_url,

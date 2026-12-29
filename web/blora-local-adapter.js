@@ -1483,15 +1483,28 @@
       if (!response.ok) return jsonResponse(data, response.status);
       const providers = Array.isArray(data?.providers) ? data.providers : [];
       const models = [];
+      const opaqueModelId = (value) => {
+        const id = String(value || '').trim();
+        return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+          || /^model_\d{10,}/i.test(id);
+      };
       const pushModel = (providerId, providerName, model, hasApiKey = true) => {
         const modelId = String(model?.id || model?.model_id || '');
         if (!providerId || !modelId) return;
+        const rawName = [model?.name, model?.alias, model?.upstream_model_id]
+          .find(value => value && String(value).trim() && String(value).trim() !== modelId && !opaqueModelId(value)) || '';
+        const name = rawName
+          || (providerId === 'crewrouter' && opaqueModelId(modelId)
+            ? `${modelId.slice(0, 8)}…`
+            : modelId);
         models.push({
           id: combinedModelId(providerId, modelId),
-          name: model?.name || modelId,
+          name,
           provider: providerName,
           provider_id: providerId,
           model_id: modelId,
+          upstream_model_id: model?.upstream_model_id || '',
+          alias: model?.alias || '',
           team_name: model?.team_name || '',
           series: model?.series || '',
           series_icon_url: model?.series_icon_url || '',
@@ -1507,35 +1520,30 @@
         for (const model of list) pushModel(providerId, providerName, model, hasApiKey);
       }
       // CrewRouter models live in the CrewRouter connection rather than the
-      // saved-provider catalog, so newly configured routes were missing from
-      // both the composer picker and the new-conversation default selector.
+      // saved-provider catalog. Always merge the native CrewRouter listing so
+      // its human-readable names win over proxy-injected catalog rows.
       try {
-        // CrewRouter connects via its own credential and may not report
-        // `has_api_key` on the catalog entry.
-        if (!providers.some(provider => String(provider.id || '') === 'crewrouter')) {
-          const crewConnection = await nativeJson('/api/crewrouter/connection');
-          if (crewConnection.response.ok && crewConnection.data?.connected === true) {
-            const pushCrewModel = model => pushModel('crewrouter', 'CrewRouter', model, true);
-            let page = 1;
-            let more = true;
-            while (more && page <= 100) {
-              const crew = await nativeJson(`/api/crewrouter/models?page=${page}`);
-              if (!crew.response.ok) break;
-              const rows = Array.isArray(crew.data?.models) ? crew.data.models : [];
-              if (!rows.length) break;
-              for (const model of rows) pushCrewModel(model);
-              more = crew.data?.has_more === true;
-              page += 1;
-            }
+        const crewConnection = await nativeJson('/api/crewrouter/connection');
+        if (crewConnection.response.ok && crewConnection.data?.connected === true) {
+          const pushCrewModel = model => pushModel('crewrouter', 'CrewRouter', model, true);
+          let page = 1;
+          let more = true;
+          while (more && page <= 100) {
+            const crew = await nativeJson(`/api/crewrouter/models?page=${page}`);
+            if (!crew.response.ok) break;
+            const rows = Array.isArray(crew.data?.models) ? crew.data.models : [];
+            if (!rows.length) break;
+            for (const model of rows) pushCrewModel(model);
+            more = crew.data?.has_more === true;
+            page += 1;
           }
         }
       } catch (_) {}
-      const seen = new Set();
-      return jsonResponse(models.filter(model => {
-        if (!model.id || seen.has(model.id)) return false;
-        seen.add(model.id);
-        return true;
-      }));
+      const byId = new Map();
+      for (const model of models) {
+        if (model.id) byId.set(model.id, model);
+      }
+      return jsonResponse([...byId.values()]);
     }
     if (pathname === '/api/connectors/local/daemon') return jsonResponse({ connected: true, state: 'local', name: '本机电脑' });
     if (pathname === '/api/playground/chat' || pathname === '/api/agent/manage/attachments' || pathname === '/api/agent/manage/attachments/url' || pathname === '/api/agent/error-reports') {

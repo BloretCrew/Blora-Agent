@@ -2529,11 +2529,19 @@ fn transcript_lines_with_options(
                 let when = blora_session::relative_zh(*at, chrono::Utc::now());
                 let from_p = from_provider.as_deref().map(pretty_route_id);
                 let to_p = pretty_route_id(to_provider);
+                let from_model_label =
+                    from_model
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .map(|value| {
+                            display_model_name(value, from_provider.as_deref().unwrap_or_default())
+                        });
+                let to_model_label = display_model_name(to_model, to_provider);
                 let body = blora_session::format_routing_switch(
                     from_p.as_deref(),
                     &to_p,
-                    from_model.as_deref(),
-                    to_model,
+                    from_model_label.as_deref(),
+                    &to_model_label,
                 );
                 out.push(Line::from(vec![
                     Span::styled("┃ ", theme.fg(theme.amber)),

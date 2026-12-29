@@ -2057,8 +2057,14 @@ impl Worker {
                             let daemon_status = self.client.daemon_status().map_err(text)?;
                             let settings = self.client.settings().map_err(text)?;
                             let status_str = daemon_status["status"].as_str().unwrap_or("ready");
-                            let provider = settings["provider"].as_str().unwrap_or("-");
-                            let model = settings["model"].as_str().unwrap_or("-");
+                            let provider_raw = settings["provider"].as_str().unwrap_or("-");
+                            let provider = crate::view::pretty_route_id(provider_raw);
+                            let model_raw = settings["model"].as_str().unwrap_or("-");
+                            let model = if model_raw == "-" {
+                                model_raw.to_owned()
+                            } else {
+                                crate::view::display_model_name(model_raw, provider_raw)
+                            };
                             let exec = settings["exec"].as_str().unwrap_or("local");
                             let web = self.client.web_access_status(id.as_str()).ok();
                             let network = web
@@ -2606,7 +2612,11 @@ fn commit_daemon_routing(
     if let Some(chat) = right.chat.as_mut().filter(|chat| chat.id == chat_id) {
         chat.set_route(model.clone(), provider.clone());
     }
-    *status = format!("侧聊已切换为 {provider} / {model}");
+    *status = format!(
+        "侧聊已切换为 {} / {}",
+        crate::view::pretty_route_id(&provider),
+        crate::view::display_model_name(&model, &provider)
+    );
     Ok(())
 }
 

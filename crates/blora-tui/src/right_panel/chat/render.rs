@@ -35,10 +35,12 @@ pub(in crate::right_panel) fn render(
     };
     let row = Rect::new(body.x, body.bottom().saturating_sub(2), body.width, 1);
     let route_label = chat.route.as_ref().map(|(model, provider)| {
-        let mut label = String::with_capacity(provider.len() + model.len() + 1);
-        label.push_str(provider);
+        let provider_label = crate::view::pretty_route_id(provider);
+        let model_label = crate::view::display_model_name(model, provider);
+        let mut label = String::with_capacity(provider_label.len() + model_label.len() + 1);
+        label.push_str(&provider_label);
         label.push('/');
-        label.push_str(model);
+        label.push_str(&model_label);
         label
     });
     let permission_label = i18n::permission_name(chat.permission(model.permission_mode));
@@ -50,9 +52,11 @@ pub(in crate::right_panel) fn render(
         ),
         (
             Control::Provider,
-            route_label
-                .clone()
-                .unwrap_or_else(|| format!("{}/{}", model.provider, model.model)),
+            route_label.clone().unwrap_or_else(|| {
+                let provider = crate::view::pretty_route_id(model.provider);
+                let model_label = crate::view::display_model_name(model.model, model.provider);
+                format!("{provider}/{model_label}")
+            }),
         ),
     ];
     let fixed = [row.width.min(12), row.width.saturating_sub(12).min(8)];

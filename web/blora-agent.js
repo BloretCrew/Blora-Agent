@@ -1949,6 +1949,8 @@
       } catch (_) {
         this.models = [];
       }
+      const selected = this.selectedModel();
+      if (selected) this.setModel(selected);
       this.renderModelSelect();
     },
 
@@ -2026,9 +2028,28 @@
       return first ? first.id : '';
     },
 
+    modelDisplayName(id) {
+      const raw = String(id || '').trim();
+      if (!raw) return '';
+      const model = this._getModelById(raw);
+      if (model) return this.modelPickerLabel(model, raw);
+      const sep = raw.indexOf('::');
+      const provider = sep > 0 ? raw.slice(0, sep) : '';
+      const modelId = sep > 0 ? raw.slice(sep + 2) : raw;
+      const opaque = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(modelId)
+        || /^model_\d{10,}/i.test(modelId);
+      const label = opaque ? `${modelId.slice(0, 8)}…` : modelId;
+      return provider ? `${provider} · ${label}` : label;
+    },
+
     modelPickerLabel(model, id) {
-      if (!model) return id || t('暂无可用模型');
-      const name = model.name || model.model_id || String(model.id ?? id ?? '');
+      if (!model) return this.modelDisplayName(id) || t('暂无可用模型');
+      const opaque = value => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || ''))
+        || /^model_\d{10,}/i.test(String(value || ''));
+      const rawName = [model.name, model.alias, model.upstream_model_id]
+        .find(value => value && String(value).trim() && !opaque(value));
+      const rawId = model.model_id || String(model.id ?? id ?? '');
+      const name = rawName || (opaque(rawId) ? `${String(rawId).slice(0, 8)}…` : rawId);
       const provider = model.provider_name || model.provider || '';
       return provider && provider !== name ? `${provider} · ${name}` : name;
     },
@@ -2152,7 +2173,14 @@
       const cardHtml = (model, selectedId) => {
         const selected = String(model.id) === selectedId;
         const info = providerInfo(model);
-        const name = model.name || model.model_id || String(model.id ?? '');
+        const opaqueValue = value => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || ''))
+          || /^model_\d{10,}/i.test(String(value || ''));
+        const rawName = [model.name, model.alias, model.upstream_model_id]
+          .find(value => value && String(value).trim() && !opaqueValue(value)) || '';
+        const opaqueId = model.model_id || String(model.id ?? '');
+        const name = rawName || (opaqueValue(opaqueId)
+          ? `${String(opaqueId).slice(0, 8)}…`
+          : String(model.id ?? opaqueId));
         const rawId = model.model_id ?? (String(model.id ?? '').includes('::') ? String(model.id).split('::').slice(1).join('::') : String(model.id ?? ''));
         const metaParts = [];
         if (rawId && rawId !== name) metaParts.push(rawId);
@@ -6711,7 +6739,7 @@
           return reply([
             `**${t('当前状态')}**`,
             `- ${t('连接器')}：${connector ? `${connector.name}${connector.online ? `（${t('在线')}）` : `（${t('离线')}）`}` : t('未选择')}`,
-            `- ${t('模型')}：${this.selectedModel() || '-'}`,
+            `- ${t('模型')}：${this.modelDisplayName(this.selectedModel()) || '-'}`,
             `- ${t('运行模式')}：${this.agentMode || 'code'}`,
             `- ${t('运行权限')}：${this.selectedPermission()}`,
             `- ${t('运行状态')}：${this.streaming ? t('运行中') : t('空闲')}`,
@@ -6753,7 +6781,7 @@
             if (!arg) {
               await this.loadModels();
               if (this.modelsForMode().length) await this.openModelLibrary();
-              return reply(`${t('当前模型')}：${this.selectedModel() || '-'}`);
+              return reply(`${t('当前模型')}：${this.modelDisplayName(this.selectedModel()) || '-'}`);
             }
             const query = arg.toLowerCase();
             const model = this.models.find(item => String(item.id).toLowerCase() === query
@@ -6816,7 +6844,7 @@
           case 'context': {
             const id = requireSession();
             const ctx = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/context`);
-            const modelText = [ctx.provider, ctx.model].filter(Boolean).join(' / ') || this.selectedModel() || '-';
+            const modelText = this.modelDisplayName([ctx.provider, ctx.model].filter(Boolean).join('::')) || this.modelDisplayName(this.selectedModel()) || '-';
             return reply([
               `**${t('会话上下文')}**`,
               `- ${t('会话 ID')}：\`${ctx.session_id || id}\``,

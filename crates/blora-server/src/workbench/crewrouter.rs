@@ -69,6 +69,7 @@ pub(super) async fn save_connection(
         client
             .list_models()
             .map_err(|error| ApiError(error.to_string()))?;
+        let _ = client.model_name_map();
         let keys = client.list_keys().map_err(|error| {
             ApiError(format!(
                 "连接验证需要读取本人 Key（keys.read 和 keys.secret）：{error}"
@@ -130,19 +131,78 @@ pub(super) async fn models(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let client = client(&state, &headers).await?;
+    let fallback_client = client.clone();
     let query_text = query.get("q").cloned().unwrap_or_default();
     let page = query
         .get("page")
         .and_then(|value| value.parse().ok())
         .unwrap_or(1);
+    let query_for_api = query_text.clone();
     let result = blocking(move || {
-        client
-            .model_library_page(&query_text, page, 50)
-            .map_err(|error| ApiError(error.to_string()))
+        let result = client
+            .model_library_page(&query_for_api, page, 50)
+            .map_err(|error| ApiError(error.to_string()))?;
+        blora_crewrouter::cache_model_names(&result.models);
+        Ok::<_, ApiError>(result)
     })
-    .await?;
+    .await;
+    let (mut models, page_number, has_more) = match result {
+        Ok(result) => (result.models, result.page, result.has_more),
+        Err(error) => {
+            let cached = blora_crewrouter::cached_model_names();
+            if cached.is_empty() {
+                return Err(error);
+            }
+            let needle = query_text.trim().to_lowercase();
+            let models = cached
+                .into_iter()
+                .filter(|(model_id, name)| {
+                    needle.is_empty()
+                        || model_id.to_lowercase().contains(&needle)
+                        || name.to_lowercase().contains(&needle)
+                })
+                .map(|(model_id, name)| blora_crewrouter::CrewModel {
+                    model_id,
+                    name,
+                    alias: String::new(),
+                    upstream_model_id: String::new(),
+                    provider_id: "crewrouter".to_owned(),
+                    provider_name: "CrewRouter".to_owned(),
+                    team_id: String::new(),
+                    team_name: String::new(),
+                    series: String::new(),
+                    description: String::new(),
+                    input_price: None,
+                    output_price: None,
+                    test_ok: None,
+                    test_latency_ms: None,
+                    test_tokens_per_second: None,
+                    is_hidden: false,
+                    is_starred: false,
+                    provider_enabled: true,
+                })
+                .collect::<Vec<_>>();
+            (models, page, false)
+        }
+    };
+    if models.iter().any(|model| model.name.trim().is_empty())
+        && let Ok(names) = blocking(move || {
+            fallback_client
+                .model_name_map()
+                .map_err(|error| ApiError(error.to_string()))
+        })
+        .await
+    {
+        for model in &mut models {
+            if model.name.trim().is_empty()
+                && let Some(name) = names.get(&model.model_id)
+            {
+                model.name = name.clone();
+            }
+        }
+    }
     Ok(Json(
-        json!({"models": result.models, "page": result.page, "has_more": result.has_more}),
+        json!({"models": models, "page": page_number, "has_more": has_more}),
     ))
 }
 

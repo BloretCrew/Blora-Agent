@@ -483,7 +483,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 SlashOutcome::Status(format!(
                     "{}: {}",
                     i18n::tr("harness.native_settings", "Blora 原生设置"),
-                    model
+                    view::pretty_model_label(model, provider)
                 ))
             }
         }
@@ -496,7 +496,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 SlashOutcome::Status(format!(
                     "{}: provider={}",
                     i18n::tr("harness.native_settings", "Blora 原生设置"),
-                    provider
+                    view::pretty_route_id(provider)
                 ))
             }
         }

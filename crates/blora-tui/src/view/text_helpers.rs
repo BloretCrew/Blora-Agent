@@ -51,12 +51,39 @@ pub(crate) fn pretty_route_id(id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-pub(crate) fn display_model_name<'a>(model: &'a str, provider: &str) -> &'a str {
-    if !model.is_empty() {
-        return model;
+pub(crate) fn display_model_name(model: &str, provider: &str) -> String {
+    let raw = model.trim();
+    if raw.is_empty() {
+        return "—".to_owned();
     }
-    let _ = provider;
-    "—"
+    if provider.trim().eq_ignore_ascii_case("crewrouter")
+        || blora_crewrouter::display_model_name(raw, provider) != raw
+    {
+        return blora_crewrouter::display_model_name(raw, provider);
+    }
+    raw.to_owned()
+}
+
+pub(crate) fn pretty_model_label(model: &str, provider: &str) -> String {
+    let provider = provider.trim();
+    let model_name = display_model_name(model, provider);
+    if provider.is_empty()
+        || provider == "—"
+        || model_name == "—"
+        || provider.eq_ignore_ascii_case(&model_name)
+        || model_name
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}/", provider.to_ascii_lowercase()))
+    {
+        model_name
+    } else {
+        let provider_label = pretty_route_id(provider);
+        if provider_label.eq_ignore_ascii_case(&model_name) {
+            model_name
+        } else {
+            format!("{provider_label}/{model_name}")
+        }
+    }
 }
 
 #[must_use]

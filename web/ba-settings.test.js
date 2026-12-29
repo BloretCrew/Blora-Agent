@@ -725,6 +725,40 @@ test('new-session defaults group renders in nav and body with escaped values and
   assert.ok(bodyHtml.includes('开启新对话时'));
 });
 
+test('new-session model options prefer human labels and shorten opaque CrewRouter ids', () => {
+  const html = mod.renderNewSessionHtml({
+    newSession: {
+      mode: '',
+      permission: '',
+      model: 'crewrouter::66e8df01-b487-4859-89cd-c4710e93cc02',
+      models: [
+        {
+          id: 'crewrouter::66e8df01-b487-4859-89cd-c4710e93cc02',
+          provider_id: 'crewrouter',
+          model_id: '66e8df01-b487-4859-89cd-c4710e93cc02',
+          provider: 'CrewRouter',
+          name: 'deepseek-v4.1-flash',
+        },
+      ],
+    },
+    notice: null,
+  });
+  assert.ok(html.includes('deepseek-v4.1-flash'));
+  assert.ok(!html.includes('CrewRouter / 66e8df01-b487-4859-89cd-c4710e93cc02'));
+
+  const fallback = mod.renderNewSessionHtml({
+    newSession: {
+      mode: '',
+      permission: '',
+      model: 'crewrouter::11111111-2222-3333-4444-555555555555',
+      models: [],
+    },
+    notice: null,
+  });
+  assert.ok(fallback.includes('crewrouter / 11111111…（当前配置）'));
+  assert.ok(!fallback.includes('11111111-2222-3333-4444-555555555555（当前配置）'));
+});
+
 test('new-session settings section loads preferences and models, saves and resets', async () => {
   let stored = {
     reduce_motion: false,
