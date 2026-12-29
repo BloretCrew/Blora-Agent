@@ -1048,7 +1048,11 @@ fn render_settings_sidebar(
         hits,
     );
     let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
-    let mut y = 5u16;
+    enum Entry {
+        Header(&'static str),
+        Page(&'static crate::settings::SettingsPageMeta),
+    }
+    let mut entries: Vec<Entry> = Vec::new();
     for group in crate::settings::SettingsGroup::ALL {
         let pages: Vec<&'static crate::settings::SettingsPageMeta> =
             crate::settings::group_pages(group)
@@ -1057,30 +1061,60 @@ fn render_settings_sidebar(
         if pages.is_empty() {
             continue;
         }
-        if y + 2 >= area.height {
-            break;
-        }
-        render_settings_group_header(frame, row(y), group.title(), theme);
-        y += 1;
+        entries.push(Entry::Header(group.title()));
         for meta in pages {
-            if y + 2 >= area.height {
-                break;
-            }
-            let rect = row(y);
-            let label = format!("{} {}", meta.icon, meta.title);
-            sidebar_row(
-                frame,
-                rect,
-                &label,
-                Some(Hit::SettingsTab(meta.index)),
-                meta.index == dialog.page,
-                model,
-                theme,
-                hits,
-            );
-            hits.settings_tabs.push((rect, meta.index));
-            y += 1;
+            entries.push(Entry::Page(meta));
         }
+    }
+    let start_y = 5u16;
+    let footer_limit = area.height.saturating_sub(2);
+    let visible_rows = footer_limit.saturating_sub(start_y) as usize;
+    if visible_rows == 0 {
+        render_sidebar_user(frame, area, model, theme);
+        return;
+    }
+    let selected = entries
+        .iter()
+        .position(|entry| matches!(entry, Entry::Page(meta) if meta.index == dialog.page))
+        .unwrap_or(0);
+    let start = if entries.len() <= visible_rows {
+        0
+    } else {
+        selected
+            .saturating_sub(visible_rows.saturating_sub(1) / 2)
+            .min(entries.len() - visible_rows)
+    };
+    let mut y = start_y;
+    for entry in entries.into_iter().skip(start).take(visible_rows) {
+        let rect = row(y);
+        match entry {
+            Entry::Header(title) => {
+                let label = ellipsize(&format!("─ {title} ─"), usize::from(rect.width));
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        label,
+                        theme.fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                    ))
+                    .style(theme.base()),
+                    rect,
+                );
+            }
+            Entry::Page(meta) => {
+                let label = format!("{} {}", meta.icon, meta.title);
+                sidebar_row(
+                    frame,
+                    rect,
+                    &label,
+                    Some(Hit::SettingsTab(meta.index)),
+                    meta.index == dialog.page,
+                    model,
+                    theme,
+                    hits,
+                );
+                hits.settings_tabs.push((rect, meta.index));
+            }
+        }
+        y += 1;
     }
     let footer_y = area.height.saturating_sub(2);
     if y < footer_y && area.height >= 20 {
@@ -1097,25 +1131,6 @@ fn render_settings_sidebar(
         );
     }
     render_sidebar_user(frame, area, model, theme);
-}
-
-fn render_settings_group_header(frame: &mut Frame<'_>, rect: Rect, title: &str, theme: &Theme) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let prefix = format!("─ {title} ");
-    let remaining = usize::from(rect.width).saturating_sub(prefix.width() + 1);
-    let mut spans = vec![Span::styled(
-        prefix,
-        theme.fg(theme.text_mute).add_modifier(Modifier::BOLD),
-    )];
-    if remaining > 0 {
-        spans.push(Span::styled(
-            "─".repeat(remaining),
-            theme.fg(theme.hairline),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.base()), rect);
 }
 
 fn render_sidebar_user(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, theme: &Theme) {

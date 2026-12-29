@@ -56,27 +56,27 @@
   };
 
   const PERMISSION_MODES = [
-    { value: 'auto', label: 'auto（推荐）· 常规操作自动执行，高影响操作需 IM 内审批' },
-    { value: 'ask', label: 'ask · 每次写文件和执行命令都需要在 IM 内审批' },
-    { value: 'default', label: 'default · 同 ask，默认逐项确认' },
-    { value: 'acceptEdits', label: 'acceptEdits · 自动通过文件编辑，shell 命令仍需审批' },
-    { value: 'plan', label: 'plan · 只读计划模式，禁止修改' },
-    { value: 'yolo', label: 'yolo · 全部自动放行（高危，仅限受信环境）' },
+    { value: 'auto', label: '自动模式（推荐）· 常规操作自动执行，高风险操作先询问' },
+    { value: 'ask', label: '每次询问 · 写文件和执行命令都需要审批' },
+    { value: 'default', label: '默认确认 · 写文件和执行命令都需要确认' },
+    { value: 'acceptEdits', label: '允许编辑 · 自动通过文件编辑，命令仍需审批' },
+    { value: 'plan', label: '计划（只读）· 禁止修改' },
+    { value: 'yolo', label: '全自动 · 不经过审批，仅限可信环境' },
   ];
 
   const DM_POLICIES = [
-    { value: 'pairing', label: 'pairing · 陌生用户需配对码审批（默认推荐）' },
-    { value: 'allowlist', label: 'allowlist · 仅白名单用户可用' },
-    { value: 'open', label: 'open · 开放私聊（必须同时开启“允许所有用户”）' },
-    { value: 'disabled', label: 'disabled · 关闭私聊' },
+    { value: 'pairing', label: '配对码审批（推荐）· 陌生用户需先配对' },
+    { value: 'allowlist', label: '仅白名单用户可用' },
+    { value: 'open', label: '开放私聊（需同时开启“允许所有用户”）' },
+    { value: 'disabled', label: '关闭私聊' },
   ];
 
   const GROUP_POLICIES = [
-    { value: 'disabled', label: 'disabled · 不响应群聊（默认）' },
-    { value: 'mention', label: 'mention · 群成员 @ 机器人即可对话' },
-    { value: 'allowlist', label: 'allowlist · 白名单成员在群内可用' },
-    { value: 'pairing', label: 'pairing · 群成员需配对审批' },
-    { value: 'open', label: 'open · 群内完全开放（需开启“允许所有用户”）' },
+    { value: 'disabled', label: '不响应群聊（默认）' },
+    { value: 'mention', label: '群成员 @ 机器人即可对话' },
+    { value: 'allowlist', label: '仅白名单成员在群内可用' },
+    { value: 'pairing', label: '群成员需配对审批' },
+    { value: 'open', label: '群内完全开放（需开启“允许所有用户”）' },
   ];
 
   function escapeHtml(value) {
@@ -443,23 +443,22 @@
     const updatesActive = state.section === 'updates';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>IM 渠道</span>'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>消息渠道</span>'
       + '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (snowlumaActive ? 'true' : 'false') + '" data-action="switch-section" data-section="snowluma">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">❄</span><span>SnowLuma 部署</span>'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">❄</span><span>SnowLuma</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (newSessionActive ? 'true' : 'false') + '" data-action="switch-section" data-section="new-session">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>开启新对话时</span>'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>新对话默认</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (updatesActive ? 'true' : 'false') + '" data-action="switch-section" data-section="updates">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">↻</span><span>更新</span>'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">↻</span><span>自动更新</span>'
       + '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>'
       + '</button>'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (aboutActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
-      + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于与说明</span>'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于</span>'
       + '</button>'
-      + '<p class="ba-settings-nav__hint">配置保存在本机 0600 权限文件中，保存后自动热启动。</p>'
       + '</nav>';
   }
 
@@ -1062,20 +1061,20 @@
   }
 
   const NEW_SESSION_MODE_OPTIONS = [
-    { value: '', label: '跟随默认（Code 编码）' },
-    { value: 'code', label: 'Code 编码' },
-    { value: 'work', label: 'Work 办公' },
-    { value: 'agent', label: 'Agent 智能体' },
-    { value: 'imagine', label: 'Imagine 想象' },
-    { value: 'group', label: 'Group 群聊' },
+    { value: '', label: '跟随默认（Code）' },
+    { value: 'code', label: 'Code' },
+    { value: 'work', label: 'Work' },
+    { value: 'agent', label: 'Agent' },
+    { value: 'imagine', label: 'Imagine' },
+    { value: 'group', label: 'Group' },
   ];
   const NEW_SESSION_PERMISSION_OPTIONS = [
-    { value: '', label: '跟随默认（自动模式 auto）' },
-    { value: 'auto', label: '自动模式 (auto)' },
-    { value: 'acceptEdits', label: '自动编辑 (acceptEdits)' },
-    { value: 'default', label: '每次询问 (default)' },
-    { value: 'plan', label: '计划模式 (plan)' },
-    { value: 'bypassPermissions', label: '完全放行 (bypassPermissions)' },
+    { value: '', label: '跟随默认（自动模式）' },
+    { value: 'auto', label: '自动模式' },
+    { value: 'acceptEdits', label: '允许编辑' },
+    { value: 'default', label: '默认确认' },
+    { value: 'plan', label: '计划（只读）' },
+    { value: 'bypassPermissions', label: '全自动' },
   ];
 
   function newSessionModelOptions(newSession) {

@@ -376,7 +376,7 @@ impl SettingsDialog {
                 } else if !e.preview_summary.is_empty() {
                     e.preview_summary.clone()
                 } else {
-                    "按 Enter 生成预览".into()
+                    String::new()
                 },
             ),
             (
@@ -384,15 +384,15 @@ impl SettingsDialog {
                 if install_busy {
                     spinning("正在写入")
                 } else if e.overwrite_armed {
-                    "已存在 · 再次 Enter 确认覆盖".into()
+                    "再次 Enter 确认覆盖".into()
                 } else if e.exists {
-                    "已存在 · 按 Enter 更新".into()
+                    "blora.yml 已存在".into()
                 } else {
-                    "按 Enter 创建 blora.yml".into()
+                    String::new()
                 },
             ),
             (
-                "状态".into(),
+                "重新读取".into(),
                 if e.busy {
                     spinning(&e.status_message)
                 } else {

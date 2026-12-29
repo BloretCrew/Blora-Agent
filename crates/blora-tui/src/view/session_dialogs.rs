@@ -277,7 +277,7 @@ fn render_settings_body(
         }
         crate::settings::NEW_SESSION_PAGE => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
-            "↑↓ 选择 · Enter 打开模型选择 / 重置 · ←→ 修改运行模式与权限 · Tab 切换分类 · Esc 返回"
+            "↑↓ 选择 · Enter 打开模型选择 / 重置 · ←→ 修改运行模式与权限 · Tab 切页 · Esc 返回"
         }
         crate::web_settings::PAGE => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
@@ -289,7 +289,7 @@ fn render_settings_body(
         }
         crate::github_settings::PAGE => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
-            "↑↓ 选择 · ←→ 修改 · Enter 保存/执行 · Tab 切换分类 · Esc 返回对话"
+            "↑↓ 选择 · ←→ 修改 · Enter 保存/执行 · Tab 切页 · Esc 返回对话"
         }
         crate::settings::SETTINGS_DAEMON_PAGE => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
@@ -297,11 +297,11 @@ fn render_settings_body(
         }
         2 => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
-            "↑↓ 选择 · ← 重置供应商/模型 · Tab 切换分类 · Esc 返回对话"
+            "↑↓ 选择 · Enter/← 重置供应商/模型 · Tab 切页 · Esc 返回对话"
         }
         _ => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
-            "↑↓ 选择 · ←→ 修改 · Enter 确认 · Tab 切换分类 · Esc 返回对话"
+            "↑↓ 选择 · ←→ 修改 · Enter 确认 · Tab 切页 · Esc 返回对话"
         }
     };
     render_settings_hint(frame, hint, hint_text, theme);
@@ -319,7 +319,7 @@ fn web_settings_hint(dialog: &SettingsDialog) -> &'static str {
 
 fn network_settings_hint(dialog: &SettingsDialog) -> &'static str {
     if !dialog.daemon.available {
-        "网络设置仅在连接 Daemon 时可用 · Tab 切换分类 · Esc 返回"
+        "网络设置仅在连接 Daemon 时可用 · Tab 切页 · Esc 返回"
     } else if dialog.network_editor.saving {
         "正在保存网络设置"
     } else if dialog.port_editing() {
@@ -335,9 +335,9 @@ fn daemon_settings_hint(dialog: &SettingsDialog) -> &'static str {
     if dialog.daemon_confirm.is_some() {
         "再次 Enter 确认操作 · Esc 取消"
     } else if dialog.daemon.available {
-        "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切换分类 · Esc 返回"
+        "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切页 · Esc 返回"
     } else {
-        "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
+        "Daemon 管理仅在附着 daemon 时可用 · Tab 切页 · Esc 返回对话"
     }
 }
 

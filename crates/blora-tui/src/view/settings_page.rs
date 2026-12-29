@@ -5,6 +5,7 @@
 //! a scrollable viewport shared by every non-custom settings page.
 
 use super::*;
+use crate::github_settings;
 use crate::network_settings;
 use crate::settings::{self, SettingsPageMeta};
 use crate::theme::{Palette, Scheme};
@@ -28,7 +29,7 @@ impl StatusTone {
             Self::Good => theme.fg(theme.sage).add_modifier(Modifier::BOLD),
             Self::Warn => theme.fg(theme.amber).add_modifier(Modifier::BOLD),
             Self::Bad => theme.fg(theme.rose).add_modifier(Modifier::BOLD),
-            Self::Mute => theme.mute(),
+            Self::Mute => theme.dim(),
         }
     }
 }
@@ -64,7 +65,7 @@ struct RowModel {
     label: String,
     value: String,
     control: Control,
-    selected_hint: Option<String>,
+    description: Option<String>,
 }
 
 impl RowModel {
@@ -79,12 +80,12 @@ impl RowModel {
             label: label.into(),
             value: value.into(),
             control,
-            selected_hint: None,
+            description: None,
         }
     }
 
-    fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.selected_hint = Some(hint.into());
+    fn with_desc(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 }
@@ -99,7 +100,7 @@ enum Hero {
 enum Item {
     Section(&'static str),
     Row(RowModel),
-    Note(&'static str),
+    Note(String),
 }
 
 struct PageContent {
@@ -111,6 +112,45 @@ impl PageContent {
     fn new(hero: Option<Hero>, items: Vec<Item>) -> Self {
         Self { hero, items }
     }
+}
+
+fn contrast_fg_on_accent(theme: &Theme) -> Color {
+    fn luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            return 0.0;
+        };
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+    fn ratio(a: f64, b: f64) -> f64 {
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    let accent = luminance(theme.accent);
+    let mut best = (Color::Rgb(255, 255, 255), ratio(accent, 1.0));
+    for candidate in [theme.text, theme.bg] {
+        let value = ratio(accent, luminance(candidate));
+        if value > best.1 {
+            best = (candidate, value);
+        }
+    }
+    best.0
+}
+
+fn accent_fill(theme: &Theme, bold: bool) -> Style {
+    let mut style = Style::default()
+        .fg(contrast_fg_on_accent(theme))
+        .bg(theme.accent);
+    if bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    style
 }
 
 fn bool_label(enabled: bool) -> &'static str {
@@ -149,10 +189,17 @@ const WEB_BACKEND_LABELS: [&str; 8] = [
 ];
 const NETWORK_SCOPE_LABELS: [&str; 2] = ["仅本机 (127.0.0.1)", "局域网 (所有网卡)"];
 const NETWORK_AUTH_LABELS: [&str; 2] = ["开启（必需）", "关闭（仅回环）"];
-const NEW_SESSION_MODE_LABELS: [&str; 6] = ["跟随", "Code", "Work", "Agent", "Imagine", "Group"];
+const NEW_SESSION_MODE_LABELS: [&str; 6] =
+    ["跟随默认", "Code", "Work", "Agent", "Imagine", "Group"];
 const NEW_SESSION_MODE_IDS: [&str; 6] = ["", "code", "work", "agent", "imagine", "group"];
-const NEW_SESSION_PERMISSION_LABELS: [&str; 6] =
-    ["跟随", "自动", "自动编辑", "询问", "计划", "全自动"];
+const NEW_SESSION_PERMISSION_LABELS: [&str; 6] = [
+    "跟随默认",
+    "自动模式",
+    "允许编辑",
+    "默认确认",
+    "计划（只读）",
+    "全自动",
+];
 const NEW_SESSION_PERMISSION_IDS: [&str; 6] = [
     "",
     "auto",
@@ -189,10 +236,53 @@ fn build_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     }
 }
 
-fn github_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
+fn github_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     let mut items = vec![Item::Section("GitHub Actions 工作流")];
-    for (row, (label, value)) in dialog.github_rows(0).into_iter().enumerate() {
-        items.push(Item::Row(RowModel::new(row, label, value, Control::Info)));
+    for (row, (label, value)) in dialog.github_rows(model.tick).into_iter().enumerate() {
+        use github_settings::{
+            BASE_URL, MENTIONS, MODE, MODEL, PERMISSION, PREVIEW, PROVIDER, RELOAD, WRITE,
+        };
+        let control = match row {
+            MODE | PERMISSION => Control::Cycle {
+                swatches: Vec::new(),
+            },
+            PREVIEW => Control::Action {
+                label: "生成预览".to_owned(),
+                danger: false,
+                armed: false,
+            },
+            WRITE => Control::Action {
+                label: "写入工作流".to_owned(),
+                danger: false,
+                armed: dialog.github_editor.overwrite_armed,
+            },
+            BASE_URL | PROVIDER | MODEL | MENTIONS => Control::Action {
+                label: "编辑".to_owned(),
+                danger: false,
+                armed: false,
+            },
+            RELOAD => Control::Action {
+                label: "重新读取".to_owned(),
+                danger: false,
+                armed: false,
+            },
+            _ => Control::Info,
+        };
+        let description = match row {
+            MODE => "CrewRouter OIDC 无需仓库密钥；静态 API Key 使用仓库 Secret。",
+            BASE_URL => "CrewRouter 实例地址（OIDC 模式必填）。Enter 编辑。",
+            PROVIDER => "工作流使用的供应商；OIDC 模式自动使用 CrewRouter。",
+            MODEL => "工作流默认模型，留空使用默认模型。Enter 编辑。",
+            PERMISSION => "工作流运行时的权限模式。",
+            MENTIONS => "触发机器人的评论前缀，逗号分隔。Enter 编辑。",
+            PREVIEW => "按 Enter 生成将要写入的 YAML 预览。",
+            WRITE => "按 Enter 写入 .github/workflows/blora.yml；已存在时需再次确认。",
+            RELOAD => "按 Enter 重新读取工作区中的现有工作流配置。",
+            _ => "当前状态。",
+        };
+        items.push(Item::Row(
+            RowModel::new(row, label, value, control).with_desc(description),
+        ));
     }
     PageContent::new(None, items)
 }
@@ -210,13 +300,13 @@ fn update_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     let mode_text = if state.busy {
         loading.clone()
     } else {
-        let label = match status.map(|s| s.config.mode) {
+        match status.map(|s| s.config.mode) {
             Some(blora_types::update::UpdateMode::Staged) => "自动更新并在空闲生效",
             Some(blora_types::update::UpdateMode::Notify) => "仅检查并提示",
             Some(blora_types::update::UpdateMode::Off) => "关闭自动更新",
             None => "读取中…",
-        };
-        label.to_owned()
+        }
+        .to_owned()
     };
     let channel_text = status
         .map(|s| match s.config.channel {
@@ -225,90 +315,132 @@ fn update_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
         })
         .unwrap_or("—")
         .to_owned();
+    let channel_selected = status.map(|s| match s.config.channel {
+        blora_types::update::UpdateChannel::Stable => 0,
+        blora_types::update::UpdateChannel::Beta => 1,
+    });
     let interval_text = status
         .map(|s| format!("每 {} 小时", s.config.check_interval_hours))
         .unwrap_or_else(|| "—".to_owned());
 
-    let (summary, tone) = if let Some(err) = &state.error {
-        (format!("错误：{err}"), StatusTone::Bad)
+    let summary = if let Some(err) = &state.error {
+        format!("错误：{err}")
+    } else if let Some(note) = &state.notice {
+        note.clone()
+    } else if state.busy {
+        busy_label.clone()
     } else if let Some(s) = status {
         if let Some(staged) = &s.runtime.staged_version {
-            (format!("已暂存 {staged}，空闲自动切换"), StatusTone::Good)
-        } else if let Some(av) = &s.runtime.available_version {
-            (format!("可用新版本 {av}"), StatusTone::Warn)
-        } else {
-            (
-                format!("当前 {} · 已是最新", s.current_version),
-                StatusTone::Good,
+            format!(
+                "当前 {} · 已下载 {staged}，将在空闲时切换",
+                s.current_version
             )
-        }
-    } else {
-        ("正在读取更新状态…".to_owned(), StatusTone::Mute)
-    };
-
-    let detail_text = if let Some(note) = &state.notice {
-        note.clone()
-    } else if let Some(err) = &state.error {
-        format!("最近错误：{err}")
-    } else {
-        status
-            .map(|s| format!("安装方式：{}", s.install_method.label))
-            .unwrap_or_else(|| "支持自动下载校验、空闲切换与失败回滚".to_owned())
-    };
-
-    let action_label = |row: usize, default_label: &str| {
-        if dialog.daemon_confirm == Some(row) {
-            "再次 Enter 确认".to_owned()
-        } else if state.busy {
-            loading.clone()
+        } else if let Some(av) = &s.runtime.available_version {
+            format!("当前 {} · 可用新版本 {av}", s.current_version)
         } else {
-            default_label.to_owned()
+            format!("当前 {} · 已是最新版本", s.current_version)
         }
+    } else {
+        "正在读取更新状态…".to_owned()
     };
 
-    let _ = detail_text;
-    let mut items = vec![
+    let check_value = if state.busy {
+        loading.clone()
+    } else {
+        String::new()
+    };
+    let apply_value = if state.busy {
+        loading.clone()
+    } else {
+        String::new()
+    };
+    let rollback_value = if state.busy {
+        loading.clone()
+    } else {
+        String::new()
+    };
+
+    let channel_options = vec!["稳定版（stable）".to_owned(), "测试版（beta）".to_owned()];
+    let items = vec![
+        Item::Note(summary),
         Item::Section("版本与频道"),
         Item::Row(
-            RowModel::new(ROW_MODE_ROW, "自动更新策略", mode_text, Control::Info)
-                .with_hint("Enter / ← → 切换"),
+            RowModel::new(
+                crate::update_settings::ROW_MODE,
+                "自动更新策略",
+                mode_text,
+                Control::Cycle {
+                    swatches: Vec::new(),
+                },
+            )
+            .with_desc("可选自动（后台下载）、仅提示、关闭；按 Enter 或 ←→ 切换。"),
         ),
         Item::Row(
-            RowModel::new(ROW_CHANNEL_ROW, "发布频道", channel_text, Control::Info)
-                .with_hint("stable 正式版 / beta 测试版"),
+            RowModel::new(
+                crate::update_settings::ROW_CHANNEL,
+                "发布频道",
+                channel_text,
+                Control::Segmented {
+                    options: channel_options,
+                    selected: channel_selected,
+                },
+            )
+            .with_desc("稳定版只接收正式发布，测试版包含预发布。"),
         ),
         Item::Row(
-            RowModel::new(ROW_INTERVAL_ROW, "检查间隔", interval_text, Control::Info)
-                .with_hint("Enter / ← → 切换"),
+            RowModel::new(
+                crate::update_settings::ROW_INTERVAL,
+                "检查间隔",
+                interval_text,
+                Control::Cycle {
+                    swatches: Vec::new(),
+                },
+            )
+            .with_desc("后台检查新版本的间隔，可选 1 / 12 / 24 小时。"),
         ),
         Item::Section("版本操作"),
-        Item::Row(RowModel::new(
-            crate::update_settings::ROW_CHECK,
-            "检查更新",
-            action_label(crate::update_settings::ROW_CHECK, "立即检查新版本"),
-            Control::Info,
-        )),
-        Item::Row(RowModel::new(
-            crate::update_settings::ROW_APPLY,
-            "立即更新并重启",
-            action_label(crate::update_settings::ROW_APPLY, "下载并切换生效"),
-            Control::Info,
-        )),
-        Item::Row(RowModel::new(
-            crate::update_settings::ROW_ROLLBACK,
-            "回滚上一版本",
-            action_label(crate::update_settings::ROW_ROLLBACK, "回滚到之前版本"),
-            Control::Info,
-        )),
+        Item::Row(
+            RowModel::new(
+                crate::update_settings::ROW_CHECK,
+                "检查更新",
+                check_value,
+                Control::Action {
+                    label: "检查更新".to_owned(),
+                    danger: false,
+                    armed: false,
+                },
+            )
+            .with_desc("按 Enter 立即向 GitHub Releases 查询新版本。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                crate::update_settings::ROW_APPLY,
+                "立即更新并重启",
+                apply_value,
+                Control::Action {
+                    label: "更新并重启".to_owned(),
+                    danger: false,
+                    armed: dialog.daemon_confirm == Some(crate::update_settings::ROW_APPLY),
+                },
+            )
+            .with_desc("按 Enter 下载并切换到最新版本，需再次 Enter 确认。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                crate::update_settings::ROW_ROLLBACK,
+                "回滚上一版本",
+                rollback_value,
+                Control::Action {
+                    label: "回滚上一版本".to_owned(),
+                    danger: true,
+                    armed: dialog.daemon_confirm == Some(crate::update_settings::ROW_ROLLBACK),
+                },
+            )
+            .with_desc("按 Enter 切回上一个已安装版本，需再次 Enter 确认。"),
+        ),
     ];
-    let _ = tone;
-    let _ = summary;
     PageContent::new(None, items)
 }
-
-const ROW_MODE_ROW: usize = 0;
-const ROW_CHANNEL_ROW: usize = 1;
-const ROW_INTERVAL_ROW: usize = 2;
 
 fn general_page(model: &FrameModel<'_>) -> PageContent {
     let permission_options: Vec<String> = PermissionMode::ALL
@@ -321,38 +453,44 @@ fn general_page(model: &FrameModel<'_>) -> PageContent {
     PageContent::new(
         None,
         vec![
-            Item::Section("权限与行为"),
-            Item::Row(RowModel::new(
-                0,
-                "权限模式",
-                i18n::permission_name(model.permission_mode),
-                Control::Segmented {
-                    options: permission_options,
-                    selected: permission_selected,
-                },
-            )),
-            Item::Row(RowModel::new(
-                1,
-                "隐藏工具调用",
-                bool_label(model.hide_tools),
-                Control::Toggle {
-                    on: model.hide_tools,
-                },
-            )),
-            Item::Section("界面行为"),
-            Item::Row(RowModel::new(2, "确认提示", "始终显示", Control::Info)),
-            Item::Row(RowModel::new(3, "终端标题", "启用", Control::Info)),
-            Item::Section("首次引导"),
-            Item::Row(RowModel::new(
-                4,
-                "首次使用引导",
-                "重新打开引导流程",
-                Control::Action {
-                    label: "Enter 打开".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
-            )),
+            Item::Section("权限"),
+            Item::Row(
+                RowModel::new(
+                    0,
+                    "权限模式",
+                    i18n::permission_name(model.permission_mode),
+                    Control::Segmented {
+                        options: permission_options,
+                        selected: permission_selected,
+                    },
+                )
+                .with_desc("决定工具执行前是否需要你确认；全自动会跳过工具审批。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    1,
+                    "隐藏工具调用",
+                    bool_label(model.hide_tools),
+                    Control::Toggle {
+                        on: model.hide_tools,
+                    },
+                )
+                .with_desc("在对话中折叠工具调用记录，只显示回复正文。"),
+            ),
+            Item::Section("引导"),
+            Item::Row(
+                RowModel::new(
+                    2,
+                    "首次使用引导",
+                    "重新打开引导流程",
+                    Control::Action {
+                        label: "打开".to_owned(),
+                        danger: false,
+                        armed: false,
+                    },
+                )
+                .with_desc("重新打开欢迎、账号与完成引导流程。"),
+            ),
         ],
     )
 }
@@ -375,10 +513,10 @@ fn appearance_page(model: &FrameModel<'_>) -> PageContent {
                     "主题",
                     palette.name_zh(),
                     Control::Cycle {
-                        swatches: Vec::new(),
+                        swatches: palette.swatches().to_vec(),
                     },
                 )
-                .with_hint("←→ 切换主题"),
+                .with_desc("切换整体配色方案。"),
             ),
             Item::Row(
                 RowModel::new(
@@ -390,73 +528,96 @@ fn appearance_page(model: &FrameModel<'_>) -> PageContent {
                         selected: Some(scheme_index(scheme)),
                     },
                 )
-                .with_hint("←→ 切换配色"),
+                .with_desc("自动跟随终端，或固定浅色、深色或纯色。"),
             ),
-            Item::Section("动效与消息"),
-            Item::Row(RowModel::new(
-                2,
-                "减少编辑器动画",
-                bool_label(reduce_motion),
-                Control::Toggle { on: reduce_motion },
-            )),
-            Item::Row(RowModel::new(3, "界面语言", "简体中文", Control::Info)),
-            Item::Row(RowModel::new(
-                4,
-                "消息角色标记",
-                bool_label(model.message_roles),
-                Control::Toggle {
-                    on: model.message_roles,
-                },
-            )),
-            Item::Section("布局与阅读"),
-            Item::Row(RowModel::new(
-                5,
-                "专注模式 (收起侧栏)",
-                bool_label(settings::focus_mode()),
-                Control::Toggle {
-                    on: settings::focus_mode(),
-                },
-            )),
-            Item::Row(RowModel::new(
-                6,
-                "用户消息底色",
-                bool_label(settings::user_message_tint()),
-                Control::Toggle {
-                    on: settings::user_message_tint(),
-                },
-            )),
-            Item::Row(RowModel::new(
-                7,
-                "Markdown 块间距",
-                bool_label(settings::markdown_block_spacing()),
-                Control::Toggle {
-                    on: settings::markdown_block_spacing(),
-                },
-            )),
-            Item::Row(RowModel::new(
-                8,
-                "隐藏空会话",
-                bool_label(settings::hide_empty_sessions()),
-                Control::Toggle {
-                    on: settings::hide_empty_sessions(),
-                },
-            )),
-            Item::Row(RowModel::new(
-                9,
-                "信息栏进度条",
-                bool_label(settings::info_panel_bars()),
-                Control::Toggle {
-                    on: settings::info_panel_bars(),
-                },
-            )),
+            Item::Section("消息显示"),
             Item::Row(
                 RowModel::new(
-                    10,
+                    2,
+                    "消息角色标记",
+                    bool_label(model.message_roles),
+                    Control::Toggle {
+                        on: model.message_roles,
+                    },
+                )
+                .with_desc("在消息上方显示说话人名字和左侧色条。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    3,
+                    "用户消息底色",
+                    bool_label(settings::user_message_tint()),
+                    Control::Toggle {
+                        on: settings::user_message_tint(),
+                    },
+                )
+                .with_desc("为你的消息添加一层淡底色。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    4,
+                    "Markdown 块间距",
+                    bool_label(settings::markdown_block_spacing()),
+                    Control::Toggle {
+                        on: settings::markdown_block_spacing(),
+                    },
+                )
+                .with_desc("在 Markdown 段落之间留出空行。"),
+            ),
+            Item::Section("侧栏与面板"),
+            Item::Row(
+                RowModel::new(
+                    5,
+                    "专注模式",
+                    bool_label(settings::focus_mode()),
+                    Control::Toggle {
+                        on: settings::focus_mode(),
+                    },
+                )
+                .with_desc("隐藏左右侧栏，只保留对话区域。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    6,
+                    "隐藏空会话",
+                    bool_label(settings::hide_empty_sessions()),
+                    Control::Toggle {
+                        on: settings::hide_empty_sessions(),
+                    },
+                )
+                .with_desc("会话列表隐藏还没有消息的会话。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    7,
+                    "信息栏进度条",
+                    bool_label(settings::info_panel_bars()),
+                    Control::Toggle {
+                        on: settings::info_panel_bars(),
+                    },
+                )
+                .with_desc("在右侧信息栏用进度条显示用量。"),
+            ),
+            Item::Section("编辑器与图片"),
+            Item::Row(
+                RowModel::new(
+                    8,
+                    "减少编辑器动画",
+                    bool_label(reduce_motion),
+                    Control::Toggle { on: reduce_motion },
+                )
+                .with_desc("关闭编辑器切换时的过渡动画。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    9,
                     "终端图片协议",
                     settings::image_protocol_label(),
-                    Control::Info,
+                    Control::Cycle {
+                        swatches: Vec::new(),
+                    },
                 )
-                .with_hint("Enter/←→ 切换 auto/kitty/unicode/off，也可用 BLORA_IMAGE_PROTOCOL"),
+                .with_desc("终端内图片显示方式；自动会按终端能力选择。"),
             ),
         ],
     )
@@ -490,12 +651,20 @@ fn model_page(model: &FrameModel<'_>) -> PageContent {
     PageContent::new(
         None,
         vec![
-            Item::Section("当前模型"),
-            Item::Row(RowModel::new(0, "供应商", provider, provider_control)),
-            Item::Row(RowModel::new(1, "模型", model_name, model_control)),
+            Item::Section("当前会话模型"),
+            Item::Row(
+                RowModel::new(0, "供应商", provider, provider_control)
+                    .with_desc("当前会话使用的供应商；← 或 Enter 重置为默认。"),
+            ),
+            Item::Row(
+                RowModel::new(1, "模型", model_name, model_control)
+                    .with_desc("当前会话使用的模型；← 或 Enter 重置为默认。"),
+            ),
             Item::Section("内核参数"),
-            Item::Row(RowModel::new(2, "上下文窗口", context_label, Control::Info)),
-            Item::Row(RowModel::new(3, "响应方式", "流式", Control::Info)),
+            Item::Row(
+                RowModel::new(2, "上下文窗口", context_label, Control::Info)
+                    .with_desc("当前模型可用的上下文长度（只读）。"),
+            ),
         ],
     )
 }
@@ -546,89 +715,111 @@ fn daemon_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
     } else {
         "关闭"
     };
+    let ready = daemon.available && !daemon.loading;
+    let action_control = |label: &str, danger: bool, armed: bool| {
+        if ready {
+            Control::Action {
+                label: label.to_owned(),
+                danger,
+                armed,
+            }
+        } else {
+            Control::Info
+        }
+    };
     let mut items = vec![
         Item::Section("运行状态"),
-        Item::Row(RowModel::new(
-            0,
-            "Daemon 状态",
-            status,
-            Control::Status { tone },
-        )),
-        Item::Row(RowModel::new(1, "监听地址", listen_value, Control::Info)),
-        Item::Row(RowModel::new(
-            2,
-            "活动运行",
-            daemon.active_runs.to_string(),
-            Control::Metric,
-        )),
-        Item::Row(RowModel::new(
-            3,
-            "等待处理",
-            daemon.waiting_sessions.to_string(),
-            Control::Metric,
-        )),
-        Item::Row(RowModel::new(
-            4,
-            "中断请求",
-            daemon.interrupted_requests.to_string(),
-            Control::Metric,
-        )),
+        Item::Row(
+            RowModel::new(0, "连接状态", status, Control::Status { tone })
+                .with_desc("后台服务（Daemon）当前的连接状态。"),
+        ),
+        Item::Row(
+            RowModel::new(1, "监听地址", listen_value, Control::Info)
+                .with_desc("当前监听地址与开放范围。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                2,
+                "正在运行",
+                daemon.active_runs.to_string(),
+                Control::Metric,
+            )
+            .with_desc("正在执行的运行数量。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                3,
+                "等待处理",
+                daemon.waiting_sessions.to_string(),
+                Control::Metric,
+            )
+            .with_desc("等待处理的会话数量。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                4,
+                "中断请求",
+                daemon.interrupted_requests.to_string(),
+                Control::Metric,
+            )
+            .with_desc("被中断的请求数量。"),
+        ),
         Item::Section("控制"),
         Item::Row(
             RowModel::new(
                 5,
-                "影子评估（只记录）",
+                "影子评估",
                 shadow,
-                Control::Toggle {
-                    on: daemon.permission_shadow_evaluation,
+                if daemon.available {
+                    Control::Toggle {
+                        on: daemon.permission_shadow_evaluation,
+                    }
+                } else {
+                    Control::Info
                 },
             )
-            .with_hint("Enter 切换"),
+            .with_desc("只记录判断结果供评估，不改变权限决定。"),
         ),
-        Item::Row(RowModel::new(
-            6,
-            "刷新状态",
-            action_value(6),
-            Control::Action {
-                label: "Enter 刷新".to_owned(),
-                danger: false,
-                armed: false,
-            },
-        )),
-        Item::Row(RowModel::new(
-            7,
-            "重启 Daemon",
-            action_value(7),
-            Control::Action {
-                label: "Enter 重启".to_owned(),
-                danger: true,
-                armed: dialog.daemon_confirm == Some(7),
-            },
-        )),
-        Item::Row(RowModel::new(
-            8,
-            "停止 Daemon",
-            action_value(8),
-            Control::Action {
-                label: "Enter 停止".to_owned(),
-                danger: true,
-                armed: dialog.daemon_confirm == Some(8),
-            },
-        )),
-        Item::Row(RowModel::new(
-            9,
-            "强制停止（取消运行）",
-            action_value(9),
-            Control::Action {
-                label: "Enter 强制停止".to_owned(),
-                danger: true,
-                armed: dialog.daemon_confirm == Some(9),
-            },
-        )),
+        Item::Row(
+            RowModel::new(
+                6,
+                "刷新状态",
+                action_value(6),
+                action_control("刷新", false, false),
+            )
+            .with_desc("按 Enter 重新读取 Daemon 状态。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                7,
+                "重启 Daemon",
+                action_value(7),
+                action_control("重启", true, dialog.daemon_confirm == Some(7)),
+            )
+            .with_desc("按 Enter 重启后台服务，需再次 Enter 确认。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                8,
+                "停止 Daemon",
+                action_value(8),
+                action_control("停止", true, dialog.daemon_confirm == Some(8)),
+            )
+            .with_desc("按 Enter 停止后台服务，需再次 Enter 确认。"),
+        ),
+        Item::Row(
+            RowModel::new(
+                9,
+                "强制停止",
+                action_value(9),
+                action_control("强制停止", true, dialog.daemon_confirm == Some(9)),
+            )
+            .with_desc("停止服务并取消正在运行的请求，需再次 Enter 确认。"),
+        ),
         Item::Section("影子评估记录"),
     ];
     if daemon.shadow_evaluations.is_empty() {
-        items.push(Item::Note("暂无影子评估记录"));
+        items.push(Item::Note("暂无影子评估记录".to_owned()));
     } else {
         for (offset, record) in daemon.shadow_evaluations.iter().take(3).enumerate() {
             let label = record.human_verdict.as_deref().unwrap_or("未标注");
@@ -636,18 +827,18 @@ fn daemon_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
                 RowModel::new(
                     10 + offset,
                     format!(
-                        "影子 {} {} · 人工 {}",
+                        "{} · 影子 {} · 人工 {}",
                         record.capability, record.shadow_verdict, label
                     ),
                     format!(
-                        "{} · {}ms · v{} · {}",
-                        record.model, record.elapsed_ms, record.policy_version, record.created_at
+                        "{} · {}ms · v{}",
+                        record.model, record.elapsed_ms, record.policy_version
                     ),
                     Control::Cycle {
                         swatches: Vec::new(),
                     },
                 )
-                .with_hint("←→ 标注"),
+                .with_desc("按 ←→ 标注人工结果（allow / deny / ask），仅用于离线评估。"),
             ));
         }
     }
@@ -657,6 +848,17 @@ fn daemon_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
 fn web_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     let rows = dialog.web_rows(model.tick);
     let interactive = matches!(dialog.web_status, Some(Ok(_)));
+    let descriptions: [&str; 9] = [
+        "联网搜索权限：继承策略、禁止、启用并先询问或直接允许。",
+        "网页读取权限，选项含义同联网搜索。",
+        "搜索服务：自动选择或指定 SearXNG、Tavily、Exa、Brave 等。",
+        "运行中的后台任务是否允许联网。",
+        "自动模式下是否允许把查询发给备用服务。",
+        "按 Enter 保存到当前工作区会话设置。",
+        "按 Enter 重新从工作区读取当前设置。",
+        "执行端宿主网络策略与来源（只读）。",
+        "联网诊断结果（只读）。",
+    ];
     let mut items = vec![Item::Section("访问策略")];
     for (index, (label, value)) in rows.iter().enumerate() {
         let control = match index {
@@ -683,16 +885,28 @@ fn web_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
                     Control::Info
                 }
             }
-            5 => Control::Action {
-                label: "Enter 保存".to_owned(),
-                danger: false,
-                armed: false,
-            },
-            6 => Control::Action {
-                label: "Enter 刷新".to_owned(),
-                danger: false,
-                armed: false,
-            },
+            5 => {
+                if interactive {
+                    Control::Action {
+                        label: "保存".to_owned(),
+                        danger: false,
+                        armed: false,
+                    }
+                } else {
+                    Control::Info
+                }
+            }
+            6 => {
+                if interactive {
+                    Control::Action {
+                        label: "重新读取".to_owned(),
+                        danger: false,
+                        armed: false,
+                    }
+                } else {
+                    Control::Info
+                }
+            }
             _ => Control::Info,
         };
         if index == 5 {
@@ -700,12 +914,10 @@ fn web_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
         } else if index == 7 {
             items.push(Item::Section("运行诊断"));
         }
-        items.push(Item::Row(RowModel::new(
-            index,
-            label.clone(),
-            value.clone(),
-            control,
-        )));
+        let description = descriptions.get(index).copied().unwrap_or("");
+        items.push(Item::Row(
+            RowModel::new(index, label.clone(), value.clone(), control).with_desc(description),
+        ));
     }
     PageContent::new(None, items)
 }
@@ -717,6 +929,34 @@ fn network_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
         .get(network_settings::ADDRESS)
         .map(|row| row.1.clone())
         .unwrap_or_default();
+    let descriptions: [&str; 15] = [
+        "仅本机最安全；局域网让同一网络内的设备可以访问。",
+        "监听端口，范围 1024–65535；仅本机时可用 0 自动分配。",
+        "开启后远程访问需要访问令牌或局域网登录。",
+        "同一 IP 多次登录失败后临时限速。",
+        "按 Enter 显示或隐藏当前访问令牌。",
+        "保存时生成新的访问令牌，旧令牌立即失效。",
+        "按 Enter 保存更改到 Daemon。",
+        "按 Enter 重新从 Daemon 读取当前设置。",
+        "按 Enter 重启 Daemon，让监听范围或端口生效。",
+        "远程浏览器用它访问 Blora。",
+        "按 Enter 生成 5 分钟内有效的一次性局域网登录码。",
+        "按 Enter 撤销所有已登录的局域网浏览器会话。",
+        "按 Enter 清除近期的登录失败与限速计数。",
+        "安全提示：局域网明文 HTTP 的风险说明。",
+        "当前操作提示（只读）。",
+    ];
+    let action = |label: &str, danger: bool, armed: bool| {
+        if ready {
+            Control::Action {
+                label: label.to_owned(),
+                danger,
+                armed,
+            }
+        } else {
+            Control::Info
+        }
+    };
     let mut items = Vec::new();
     for (index, (label, value)) in rows.iter().enumerate() {
         let section = match index {
@@ -753,11 +993,6 @@ fn network_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
                             swatches: Vec::new(),
                         },
                     )
-                    .with_hint(if dialog.port_editing() {
-                        "Enter 确认"
-                    } else {
-                        "←→ 选择 · 数字输入"
-                    })
                 } else {
                     RowModel::new(index, label.clone(), value.clone(), Control::Info)
                 }
@@ -788,13 +1023,7 @@ fn network_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
                     RowModel::new(index, label.clone(), value.clone(), Control::Info)
                 }
             }
-            4 => {
-                let mut row = RowModel::new(index, label.clone(), value.clone(), Control::Info);
-                if ready {
-                    row = row.with_hint("Enter 显示/隐藏");
-                }
-                row
-            }
+            4 | 9 | 13 | 14 => RowModel::new(index, label.clone(), value.clone(), Control::Info),
             5 => {
                 if ready {
                     RowModel::new(
@@ -805,7 +1034,6 @@ fn network_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
                             on: value == "保存时轮换",
                         },
                     )
-                    .with_hint("Enter 切换")
                 } else {
                     RowModel::new(index, label.clone(), value.clone(), Control::Info)
                 }
@@ -814,66 +1042,58 @@ fn network_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent 
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 保存".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
+                action("保存", false, false),
             ),
             7 => RowModel::new(
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 刷新".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
+                action("重新读取", false, false),
             ),
             8 => RowModel::new(
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 重启".to_owned(),
-                    danger: true,
-                    armed: dialog.daemon_confirm == Some(network_settings::RESTART),
-                },
+                action(
+                    "重启 Daemon",
+                    true,
+                    dialog.daemon_confirm == Some(network_settings::RESTART),
+                ),
             ),
-            9 => RowModel::new(index, label.clone(), value.clone(), Control::Info),
             10 => RowModel::new(
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 生成".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
+                action("生成配对码", false, false),
             ),
             11 => RowModel::new(
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 撤销".to_owned(),
-                    danger: true,
-                    armed: dialog.daemon_confirm == Some(network_settings::LAN_SESSIONS),
-                },
+                action(
+                    "撤销全部会话",
+                    true,
+                    dialog.daemon_confirm == Some(network_settings::LAN_SESSIONS),
+                ),
             ),
             12 => RowModel::new(
                 index,
                 label.clone(),
                 value.clone(),
-                Control::Action {
-                    label: "Enter 清除".to_owned(),
-                    danger: false,
-                    armed: dialog.daemon_confirm == Some(network_settings::RATE_STATUS),
-                },
+                action(
+                    "清除限速",
+                    false,
+                    dialog.daemon_confirm == Some(network_settings::RATE_STATUS),
+                ),
             ),
             _ => RowModel::new(index, label.clone(), value.clone(), Control::Info),
         };
-        items.push(Item::Row(row));
+        let description = if index == network_settings::PORT && dialog.port_editing() {
+            "输入端口后按 Enter 确认，Esc 取消；范围 1024–65535（本机可 0）。"
+        } else {
+            descriptions.get(index).copied().unwrap_or("")
+        };
+        items.push(Item::Row(row.with_desc(description)));
     }
     let hero = (!address.trim().is_empty()).then_some(Hero::NetworkAddress { address });
     PageContent::new(hero, items)
@@ -905,45 +1125,57 @@ fn new_session_page(dialog: &SettingsDialog) -> PageContent {
         Some(Hero::NewSession { summary }),
         vec![
             Item::Section("新对话默认"),
-            Item::Row(RowModel::new(
-                0,
-                "默认模型",
-                ns.model_display(),
-                Control::Action {
-                    label: "Enter 选择".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
-            )),
-            Item::Row(RowModel::new(
-                1,
-                "运行模式",
-                ns.mode_display(),
-                Control::Segmented {
-                    options: mode_options,
-                    selected: mode_selected,
-                },
-            )),
-            Item::Row(RowModel::new(
-                2,
-                "权限模式",
-                ns.permission_display(),
-                Control::Segmented {
-                    options: permission_options,
-                    selected: permission_selected,
-                },
-            )),
+            Item::Row(
+                RowModel::new(
+                    0,
+                    "默认模型",
+                    ns.model_display(),
+                    Control::Action {
+                        label: "选择模型".to_owned(),
+                        danger: false,
+                        armed: false,
+                    },
+                )
+                .with_desc("按 Enter 打开模型选择；新建对话时使用这个模型。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    1,
+                    "运行模式",
+                    ns.mode_display(),
+                    Control::Segmented {
+                        options: mode_options,
+                        selected: mode_selected,
+                    },
+                )
+                .with_desc("新建对话默认进入的工作模式（Code / Work / Agent / Imagine / Group）。"),
+            ),
+            Item::Row(
+                RowModel::new(
+                    2,
+                    "权限模式",
+                    ns.permission_display(),
+                    Control::Segmented {
+                        options: permission_options,
+                        selected: permission_selected,
+                    },
+                )
+                .with_desc("新建对话默认的工具审批权限。"),
+            ),
             Item::Section("恢复"),
-            Item::Row(RowModel::new(
-                3,
-                "恢复跟随默认",
-                "清空以上三项覆盖",
-                Control::Action {
-                    label: "Enter 重置".to_owned(),
-                    danger: false,
-                    armed: false,
-                },
-            )),
+            Item::Row(
+                RowModel::new(
+                    3,
+                    "恢复跟随默认",
+                    "清空以上三项覆盖",
+                    Control::Action {
+                        label: "重置".to_owned(),
+                        danger: false,
+                        armed: false,
+                    },
+                )
+                .with_desc("清空模型、运行模式和权限模式覆盖，全部跟随当前设置。"),
+            ),
         ],
     )
 }
@@ -985,10 +1217,10 @@ pub(crate) fn render_page_header(
     ];
     let subtitle_width = usize::from(left_width).saturating_sub(title_width + 3);
     if subtitle_width >= 4 {
-        spans.push(Span::styled("  ·  ", theme.mute()));
+        spans.push(Span::styled("  ·  ", theme.dim()));
         spans.push(Span::styled(
             ellipsize(meta.subtitle, subtitle_width),
-            theme.mute(),
+            theme.dim(),
         ));
     }
     frame.render_widget(
@@ -1013,7 +1245,7 @@ pub(crate) fn render_page_header(
                 .fg(theme.rose)
                 .bg(theme.bg_raised)
                 .add_modifier(Modifier::BOLD),
-            StatusTone::Mute => theme.fg(theme.text_mute).bg(theme.bg_raised),
+            StatusTone::Mute => theme.fg(theme.text_dim).bg(theme.bg_raised),
         };
         frame.render_widget(
             Paragraph::new(Span::styled(format!(" {text} "), style)),
@@ -1159,13 +1391,42 @@ pub(crate) fn render_settings_tabs(
         return;
     }
     let group_visible = dialog.channels.qq_online() || dialog.channels.group_online;
-    let pages: Vec<&'static SettingsPageMeta> = settings::SETTINGS_PAGES
+    let mut pages: Vec<&'static SettingsPageMeta> = settings::SETTINGS_PAGES
         .iter()
         .filter(|meta| meta.index != settings::GROUP_SETTINGS_PAGE || group_visible)
         .collect();
     if pages.is_empty() {
         return;
     }
+    let hint = format!("↑↓ 页面 · Tab 切页 · Esc 返回 · {} 页", pages.len());
+    let hint_width = hint.width() as u16;
+    if area.width > hint_width + 4 {
+        let hint_area = Rect::new(
+            area.right().saturating_sub(hint_width),
+            area.y,
+            hint_width,
+            1,
+        );
+        let tab_area = Rect::new(area.x, area.y, area.width.saturating_sub(hint_width + 2), 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(hint, theme.dim())).style(theme.base()),
+            hint_area,
+        );
+        render_settings_tab_bar(frame, tab_area, model, dialog, &pages, theme, hits);
+        return;
+    }
+    render_settings_tab_bar(frame, area, model, dialog, &pages, theme, hits);
+}
+
+fn render_settings_tab_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    pages: &[&'static SettingsPageMeta],
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let labels: Vec<String> = pages
         .iter()
         .map(|meta| format!(" {} {} ", meta.icon, meta.short_title))
@@ -1214,10 +1475,13 @@ pub(crate) fn render_settings_tabs(
             theme.bg_raised
         };
         let style = if selected {
-            theme
-                .fg(theme.on_accent)
-                .bg(fill)
-                .add_modifier(Modifier::BOLD)
+            if theme.painted() {
+                accent_fill(theme, true)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            }
+        } else if hovered {
+            theme.fg(theme.text).bg(fill)
         } else {
             theme.fg(theme.text_dim).bg(fill)
         };
@@ -1256,7 +1520,7 @@ pub(crate) fn render_settings_content(
 fn render_hero(frame: &mut Frame<'_>, area: Rect, hero: &Hero, theme: &Theme) {
     let line = match hero {
         Hero::ThemePreview { palette, scheme } => {
-            let mut spans = vec![Span::styled("主题预览  ", theme.mute())];
+            let mut spans = vec![Span::styled("主题预览  ", theme.dim())];
             for color in palette.swatches() {
                 spans.push(Span::styled("●", Style::default().fg(color)));
             }
@@ -1266,28 +1530,26 @@ fn render_hero(frame: &mut Frame<'_>, area: Rect, hero: &Hero, theme: &Theme) {
             ));
             spans.push(Span::styled(
                 format!("   {}", palette.about_zh()),
-                theme.mute(),
+                theme.dim(),
             ));
             Line::from(spans)
         }
         Hero::NewSession { summary } => Line::from(vec![
-            Span::styled("✦ 新对话将使用  ", theme.mute()),
+            Span::styled("✦ 新对话将使用  ", theme.dim()),
             Span::styled(
-                format!(" {summary} "),
-                theme
-                    .fg(theme.on_accent)
-                    .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
+                summary.clone(),
+                theme.fg(theme.text).add_modifier(Modifier::BOLD),
             ),
         ]),
         Hero::NetworkAddress { address } => Line::from(vec![
-            Span::styled("⇄ 访问地址  ", theme.mute()),
+            Span::styled("⇄ 访问地址  ", theme.dim()),
             Span::styled(
                 format!(" {address} "),
-                theme
-                    .fg(theme.on_accent)
-                    .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
+                if theme.painted() {
+                    accent_fill(theme, true)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                },
             ),
         ]),
     };
@@ -1306,13 +1568,36 @@ fn render_items(
     if area.width == 0 || area.height == 0 || items.is_empty() {
         return;
     }
+    let selected_row = dialog.selected;
+    let visible = usize::from(area.height);
+    let height_of = |item: &Item| -> usize {
+        match item {
+            Item::Row(row)
+                if row.index == selected_row && row.description.is_some() && visible >= 2 =>
+            {
+                2
+            }
+            _ => 1,
+        }
+    };
+    let total: usize = items.iter().map(&height_of).sum();
     let selected_pos = items
         .iter()
-        .position(|item| matches!(item, Item::Row(row) if row.index == dialog.selected));
-    let visible = usize::from(area.height);
-    let total = items.len();
+        .position(|item| matches!(item, Item::Row(row) if row.index == selected_row));
     let offset = match selected_pos {
-        Some(position) => catalog_window_offset(position, visible, total),
+        Some(position) => {
+            let start: usize = items[..position].iter().map(&height_of).sum();
+            let height = height_of(&items[position]);
+            let max_offset = total.saturating_sub(visible);
+            let mut offset = start
+                .saturating_add(height)
+                .saturating_sub(visible)
+                .min(max_offset);
+            if start < offset {
+                offset = start.min(max_offset);
+            }
+            offset
+        }
         None => 0,
     };
     let label_width = items
@@ -1324,22 +1609,50 @@ fn render_items(
         .max()
         .unwrap_or(14)
         .clamp(12, 24);
-    for (position, item) in items.iter().skip(offset).take(visible).enumerate() {
-        let rect = Rect::new(
-            area.x,
-            area.y.saturating_add(position as u16),
-            area.width,
-            1,
-        );
+    let mut line = 0usize;
+    for item in items {
+        let height = height_of(item);
+        let item_start = line;
+        line += height;
+        if line <= offset || item_start >= offset + visible {
+            continue;
+        }
+        let main_y = if item_start >= offset && item_start < offset + visible {
+            Some(area.y + (item_start - offset) as u16)
+        } else {
+            None
+        };
         match item {
-            Item::Section(title) => render_section(frame, rect, title, theme),
-            Item::Note(text) => frame.render_widget(
-                Paragraph::new(ellipsize(text, usize::from(rect.width))).style(theme.mute()),
-                rect,
-            ),
+            Item::Section(title) => {
+                if let Some(y) = main_y {
+                    render_section(frame, Rect::new(area.x, y, area.width, 1), title, theme);
+                }
+            }
+            Item::Note(text) => {
+                if let Some(y) = main_y {
+                    let style = if text.trim_start().starts_with("错误") {
+                        theme.fg(theme.rose).add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.dim()
+                    };
+                    frame.render_widget(
+                        Paragraph::new(ellipsize(text, usize::from(area.width))).style(style),
+                        Rect::new(area.x, y, area.width, 1),
+                    );
+                }
+            }
             Item::Row(row) => {
-                let selected = row.index == dialog.selected;
-                let hovered = model.pointer.is_some_and(|(col, r)| contains(rect, col, r));
+                let selected = row.index == selected_row;
+                let Some(y) = main_y else {
+                    continue;
+                };
+                let hovered = model.pointer.is_some_and(|(col, r)| {
+                    col >= area.x
+                        && col < area.right()
+                        && r >= y
+                        && r < y.saturating_add(height as u16)
+                });
+                let rect = Rect::new(area.x, y, area.width, 1);
                 let line = build_row_line(
                     row,
                     label_width,
@@ -1355,24 +1668,43 @@ fn render_items(
                 };
                 frame.render_widget(Paragraph::new(line).style(style), rect);
                 hits.settings_rows.push((rect, row.index));
+                if selected && let Some(desc) = &row.description {
+                    let desc_line = item_start + 1;
+                    if desc_line >= offset && desc_line < offset + visible {
+                        let desc_y = area.y + (desc_line - offset) as u16;
+                        let indent = 4usize.min(usize::from(area.width));
+                        let width = usize::from(area.width).saturating_sub(indent);
+                        frame.render_widget(
+                            Paragraph::new(ellipsize(desc, width)).style(theme.dim()),
+                            Rect::new(
+                                area.x.saturating_add(indent as u16),
+                                desc_y,
+                                area.width.saturating_sub(indent as u16),
+                                1,
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
 }
 
 fn render_section(frame: &mut Frame<'_>, rect: Rect, title: &str, theme: &Theme) {
-    let prefix = format!("  ▍ {title} ");
     let mut spans = vec![
-        Span::styled("  ", theme.base()),
-        Span::styled("▍", theme.fg(theme.accent)),
+        Span::styled("  ▍ ", theme.fg(theme.accent).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!(" {title} "),
-            theme.fg(theme.text_dim).add_modifier(Modifier::BOLD),
+            format!("{title} "),
+            theme.fg(theme.text).add_modifier(Modifier::BOLD),
         ),
     ];
-    let remaining = usize::from(rect.width).saturating_sub(prefix.width() + 1);
+    let used = 4 + title.width() + 1;
+    let remaining = usize::from(rect.width).saturating_sub(used + 1);
     if remaining > 0 {
-        spans.push(Span::styled("─".repeat(remaining), theme.mute()));
+        spans.push(Span::styled(
+            "─".repeat(remaining),
+            theme.fg(theme.hairline),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.base()), rect);
 }
@@ -1386,45 +1718,48 @@ fn build_row_line(
     theme: &Theme,
 ) -> Line<'static> {
     let marker = if selected {
-        "❯ "
+        Span::styled("❯ ", theme.fg(theme.accent).add_modifier(Modifier::BOLD))
     } else if active {
-        "› "
+        Span::styled("› ", theme.dim())
     } else {
-        "  "
+        Span::styled("  ", theme.base())
     };
     let label_style = if selected {
         theme.fg(theme.text).add_modifier(Modifier::BOLD)
     } else {
-        theme.fg(theme.text_dim)
+        theme.fg(theme.text)
     };
     let mut spans = vec![
-        Span::styled(marker, theme.fg(theme.rose)),
+        marker,
         Span::styled(pad_right(&row.label, label_width), label_style),
         Span::styled(" ", theme.base()),
     ];
     let control_width = usize::from(width).saturating_sub(2 + label_width + 1);
     match &row.control {
         Control::Toggle { on } => {
-            spans.push(Span::styled("[ ", theme.mute()));
-            if *on {
-                spans.push(Span::styled(
-                    "●━━",
-                    theme.fg(theme.sage).add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::styled(" ]", theme.mute()));
-                spans.push(Span::styled(
-                    format!(" {}", row.value),
-                    theme.fg(theme.sage).add_modifier(Modifier::BOLD),
-                ));
+            let (text, style) = if *on {
+                (
+                    "开启",
+                    if theme.painted() {
+                        theme
+                            .fg(theme.on_accent)
+                            .bg(theme.sage)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.sage_bold()
+                    },
+                )
             } else {
-                spans.push(Span::styled("━━○", theme.mute()));
-                spans.push(Span::styled(" ]", theme.mute()));
-                spans.push(Span::styled(format!(" {}", row.value), theme.mute()));
-            }
-            if selected {
-                let hint = row.selected_hint.as_deref().unwrap_or("←→");
-                spans.push(Span::styled(format!("  {hint}"), theme.mute()));
-            }
+                (
+                    "关闭",
+                    if theme.painted() {
+                        theme.fg(theme.text_dim).bg(theme.bg_raised)
+                    } else {
+                        theme.dim()
+                    },
+                )
+            };
+            spans.push(Span::styled(format!("[ {text} ]"), style));
         }
         Control::Segmented {
             options,
@@ -1442,29 +1777,24 @@ fn build_row_line(
                     }
                     let active_segment = *current == Some(index);
                     let style = if active_segment {
-                        theme
-                            .fg(theme.on_accent)
-                            .bg(theme.accent)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
+                        if theme.painted() {
+                            accent_fill(theme, true)
+                        } else {
+                            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                        }
+                    } else if theme.painted() {
                         theme.fg(theme.text_dim).bg(theme.bg_raised)
+                    } else {
+                        theme.dim()
                     };
                     spans.push(Span::styled(format!(" {option} "), style));
                 }
             } else {
-                spans.extend(cycle_spans(&row.value, &[], theme));
-            }
-            if selected {
-                let hint = row.selected_hint.as_deref().unwrap_or("←→");
-                spans.push(Span::styled(format!("  {hint}"), theme.mute()));
+                spans.extend(cycle_spans(&row.value, &[], control_width, theme));
             }
         }
         Control::Cycle { swatches } => {
-            spans.extend(cycle_spans(&row.value, swatches, theme));
-            if selected {
-                let hint = row.selected_hint.as_deref().unwrap_or("←→");
-                spans.push(Span::styled(format!("  {hint}"), theme.mute()));
-            }
+            spans.extend(cycle_spans(&row.value, swatches, control_width, theme));
         }
         Control::Status { tone } => {
             spans.push(Span::styled(format!("● {}", row.value), tone.style(theme)));
@@ -1479,10 +1809,14 @@ fn build_row_line(
             ));
         }
         Control::Reset => {
-            spans.push(Span::styled(row.value.clone(), theme.fg(theme.sage)));
+            spans.push(Span::styled(row.value.clone(), theme.fg(theme.text)));
             spans.push(Span::styled(
-                "  [ ← 重置 ]",
-                theme.fg(theme.amber).add_modifier(Modifier::BOLD),
+                "  [ 重置 ]",
+                if theme.painted() {
+                    accent_fill(theme, true)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                },
             ));
         }
         Control::Action {
@@ -1490,66 +1824,84 @@ fn build_row_line(
             danger,
             armed,
         } => {
+            let shown = label.strip_prefix("Enter ").unwrap_or(label);
             let (text, style) = if *armed {
                 (
                     "再次 Enter 确认".to_owned(),
-                    theme
-                        .fg(theme.on_accent)
-                        .bg(theme.rose)
-                        .add_modifier(Modifier::BOLD),
+                    if theme.painted() {
+                        let fg = if theme.is_dark() {
+                            theme.bg
+                        } else {
+                            Color::Rgb(255, 255, 255)
+                        };
+                        theme.fg(fg).bg(theme.rose).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    },
                 )
             } else if *danger {
                 (
-                    label.clone(),
-                    theme
-                        .fg(theme.rose)
-                        .bg(theme.bg_raised)
-                        .add_modifier(Modifier::BOLD),
+                    shown.to_owned(),
+                    if theme.painted() {
+                        theme
+                            .fg(theme.rose)
+                            .bg(theme.bg_raised)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.fg(theme.rose).add_modifier(Modifier::BOLD)
+                    },
                 )
             } else {
                 (
-                    label.clone(),
-                    theme
-                        .fg(theme.accent)
-                        .bg(theme.bg_select)
-                        .add_modifier(Modifier::BOLD),
+                    shown.to_owned(),
+                    if theme.painted() {
+                        accent_fill(theme, true)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    },
                 )
             };
             spans.push(Span::styled(format!("[ {text} ]"), style));
             let value = row.value.trim();
-            if !value.is_empty()
-                && !value.starts_with("Enter ")
-                && !(*armed && value == "再次 Enter 确认")
-            {
-                spans.push(Span::styled(
-                    format!("  {value}"),
-                    value_style(value, theme),
-                ));
+            if !value.is_empty() && !value.starts_with("Enter ") && !*armed {
+                let used = text.width() + 5;
+                let remaining = control_width.saturating_sub(used + 2);
+                if remaining > 1 {
+                    spans.push(Span::styled(
+                        format!("  {}", ellipsize(value, remaining)),
+                        value_style(value, theme),
+                    ));
+                }
             }
         }
         Control::Info => {
-            spans.push(Span::styled(
-                row.value.clone(),
-                value_style(&row.value, theme),
-            ));
-            if selected && let Some(hint) = row.selected_hint.as_deref() {
-                spans.push(Span::styled(format!("  {hint}"), theme.mute()));
-            }
+            let shown = ellipsize(&row.value, control_width);
+            spans.push(Span::styled(shown, value_style(&row.value, theme)));
         }
     }
     Line::from(spans)
 }
 
-fn cycle_spans(value: &str, swatches: &[Color], theme: &Theme) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled("‹ ", theme.fg(theme.accent))];
+fn cycle_spans(value: &str, swatches: &[Color], width: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let arrow = theme.fg(theme.accent);
+    let mut spans = vec![Span::styled("‹ ", arrow)];
     for color in swatches {
         spans.push(Span::styled("●", Style::default().fg(*color)));
     }
     if !swatches.is_empty() {
         spans.push(Span::styled("  ", theme.base()));
     }
-    spans.push(Span::styled(value.to_owned(), theme.fg(theme.sage)));
-    spans.push(Span::styled(" ›", theme.fg(theme.accent)));
+    let used = if swatches.is_empty() {
+        4
+    } else {
+        4 + swatches.len() * 2
+    };
+    let remaining = width.saturating_sub(used + 1);
+    spans.push(Span::styled(
+        ellipsize(value, remaining.max(1)),
+        theme.fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(" ›", arrow));
     spans
 }
 
@@ -1697,20 +2049,23 @@ mod tests {
         let (text, hits) = render_page(&dialog, 100, 30, true);
         for needle in [
             "通用",
-            "权限与行为",
-            "界面行为",
-            "首次引导",
+            "权限",
+            "引导",
             "权限模式",
             "自动模式",
             "允许编辑",
             "计划（只读）",
             "隐藏工具调用",
             "首次使用引导",
+            "决定工具执行前是否需要你确认",
         ] {
             assert!(text.contains(needle), "missing {needle}: {text}");
         }
-        assert!(text.contains("●━━") || text.contains("━━○"), "{text}");
-        assert_eq!(hits.settings_rows.len(), 5);
+        assert!(
+            text.contains("[ 开启 ]") || text.contains("[ 关闭 ]"),
+            "{text}"
+        );
+        assert_eq!(hits.settings_rows.len(), 3);
         assert_eq!(
             hits.hit(hits.settings_rows[0].0.x, hits.settings_rows[0].0.y),
             Some(Hit::SettingsRow(0))

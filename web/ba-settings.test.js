@@ -697,7 +697,7 @@ test('new-session defaults group renders in nav and body with escaped values and
   const navAbout = mod.renderNav({ section: 'about', pairing: { pending: [] } });
   assert.match(navAbout, /data-active="true" data-action="switch-section" data-section="about"/);
   const nav = mod.renderNav({ section: 'new-session', pairing: { pending: [] } });
-  assert.ok(nav.includes('开启新对话时'));
+  assert.ok(nav.includes('新对话默认'));
   assert.match(nav, /data-active="true" data-action="switch-section" data-section="new-session"/);
   assert.match(nav, /data-active="false" data-action="switch-section" data-section="channels"/);
 

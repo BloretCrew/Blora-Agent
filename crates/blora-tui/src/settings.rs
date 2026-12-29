@@ -194,11 +194,11 @@ impl NewSessionEditor {
 
     pub(crate) fn mode_display(&self) -> String {
         match self.mode.as_str() {
-            "code" => "Code 编码",
-            "work" => "Work 办公",
-            "agent" => "Agent 智能体",
-            "imagine" => "Imagine 想象",
-            "group" => "Group 群聊",
+            "code" => "Code",
+            "work" => "Work",
+            "agent" => "Agent",
+            "imagine" => "Imagine",
+            "group" => "Group",
             _ => "跟随默认（Code）",
         }
         .to_owned()
@@ -206,14 +206,13 @@ impl NewSessionEditor {
 
     pub(crate) fn permission_display(&self) -> String {
         match self.permission.as_str() {
-            "auto" => "自动模式 (auto)",
-            "acceptEdits" => "自动编辑 (acceptEdits)",
-            "default" => "每次询问 (default)",
-            "plan" => "计划模式 (plan)",
-            "bypassPermissions" => "完全放行 (bypassPermissions)",
-            _ => "跟随默认（auto）",
+            "auto" => "自动模式".to_owned(),
+            "acceptEdits" => "允许编辑".to_owned(),
+            "default" => "默认确认".to_owned(),
+            "plan" => "计划（只读）".to_owned(),
+            "bypassPermissions" => "全自动".to_owned(),
+            _ => "跟随默认（自动模式）".to_owned(),
         }
-        .to_owned()
     }
 
     fn as_defaults(&self) -> blora_storage::NewSessionDefaults {
@@ -380,7 +379,6 @@ pub(super) fn open_from_pointer(
 pub(super) enum InputOutcome {
     Stay,
     Close,
-    Saved,
     OpenOnboarding,
     Adjust { increase: bool },
     SaveNewSession,
@@ -472,7 +470,7 @@ impl InputAction {
         if dialog.page == crate::github_settings::PAGE {
             return self.apply_github(dialog);
         }
-        let onboarding_row = |row| dialog.page == 0 && row == 4;
+        let onboarding_row = |row| dialog.page == 0 && row == 2;
         match self {
             Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
             Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
@@ -486,7 +484,7 @@ impl InputAction {
                 return InputOutcome::Adjust { increase: true };
             }
             Self::Adjust(increase) => return InputOutcome::Adjust { increase },
-            Self::Confirm => return InputOutcome::Saved,
+            Self::Confirm => return InputOutcome::Adjust { increase: true },
             Self::Cancel | Self::Back => return InputOutcome::Close,
             Self::Char(_) | Self::Backspace => (),
         }
@@ -1037,10 +1035,6 @@ pub(super) fn handle_input(
     match action.apply(dialog) {
         InputOutcome::Stay => {}
         InputOutcome::Close => *slot = None,
-        InputOutcome::Saved => {
-            *slot = None;
-            *status = "设置已保存".to_owned();
-        }
         InputOutcome::OpenOnboarding => return true,
         InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(enabled)) => {
             match preferences.set_permission_shadow_evaluation(enabled) {
@@ -1239,8 +1233,9 @@ pub(super) fn dispatch_pointer_with(
 
 pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
-        0 => 5,
+        0 => 3,
         1 => 10,
+        2 => 3,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
         crate::github_settings::PAGE => crate::github_settings::ROWS,
@@ -1371,15 +1366,16 @@ mod input_tests {
             selected: 1,
             ..view::SettingsDialog::new(0)
         };
-        let action = InputAction::hit(Some(&view::Hit::SettingsRow(4))).unwrap();
+        let action = InputAction::hit(Some(&view::Hit::SettingsRow(2))).unwrap();
         assert!(matches!(
             action.apply(&mut dialog),
             InputOutcome::OpenOnboarding
         ));
         assert_eq!(dialog.selected, 1);
-        InputAction::SelectRow(3).apply(&mut dialog);
-        assert_eq!(dialog.selected, 3);
+        InputAction::SelectRow(1).apply(&mut dialog);
+        assert_eq!(dialog.selected, 1);
         InputAction::Move(true).apply(&mut dialog);
+        assert_eq!(dialog.selected, 2);
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::OpenOnboarding
@@ -1392,7 +1388,7 @@ mod input_tests {
         assert_eq!((dialog.page, dialog.selected), (1, 0));
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
-            InputOutcome::Saved
+            InputOutcome::Adjust { increase: true }
         ));
     }
 
@@ -1412,7 +1408,7 @@ mod input_tests {
         let mut model = String::new();
         let mut provider = String::new();
         assert!(!dispatch_input(
-            InputAction::SelectRow(4),
+            InputAction::SelectRow(2),
             Some(crate::dialogs::DialogId::Git),
             &mut settings,
             &mut stack,
@@ -1432,7 +1428,7 @@ mod input_tests {
         ));
         assert!(onboarding.is_none());
         assert!(dispatch_input(
-            InputAction::SelectRow(4),
+            InputAction::SelectRow(2),
             Some(crate::dialogs::DialogId::Settings),
             &mut settings,
             &mut stack,
@@ -1824,40 +1820,40 @@ pub(super) fn apply_settings_row(
             });
         }
         (1, 2) => {
-            let enabled = !*reduce_motion;
-            preferences
-                .set_reduce_motion(enabled)
-                .map_err(blora_types::BloraError::Other)?;
-            *reduce_motion = enabled;
-        }
-        (1, 4) => {
             let enabled = !*message_roles;
             preferences
                 .set_message_roles(enabled)
                 .map_err(blora_types::BloraError::Other)?;
             *message_roles = enabled;
         }
+        (1, 3) => {
+            let next = !user_message_tint();
+            USER_MESSAGE_TINT.store(next, Ordering::Relaxed);
+        }
+        (1, 4) => {
+            let next = !markdown_block_spacing();
+            MARKDOWN_BLOCK_SPACING.store(next, Ordering::Relaxed);
+        }
         (1, 5) => {
             let next = !focus_mode();
             FOCUS_MODE.store(next, Ordering::Relaxed);
         }
         (1, 6) => {
-            let next = !user_message_tint();
-            USER_MESSAGE_TINT.store(next, Ordering::Relaxed);
-        }
-        (1, 7) => {
-            let next = !markdown_block_spacing();
-            MARKDOWN_BLOCK_SPACING.store(next, Ordering::Relaxed);
-        }
-        (1, 8) => {
             let next = !hide_empty_sessions();
             HIDE_EMPTY_SESSIONS.store(next, Ordering::Relaxed);
         }
-        (1, 9) => {
+        (1, 7) => {
             let next = !info_panel_bars();
             INFO_PANEL_BARS.store(next, Ordering::Relaxed);
         }
-        (1, 10) => {
+        (1, 8) => {
+            let enabled = !*reduce_motion;
+            preferences
+                .set_reduce_motion(enabled)
+                .map_err(blora_types::BloraError::Other)?;
+            *reduce_motion = enabled;
+        }
+        (1, 9) => {
             let next = (IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) + 1) % 4;
             IMAGE_PROTOCOL_MODE.store(next, Ordering::Relaxed);
         }
@@ -1874,7 +1870,7 @@ pub(super) fn apply_settings_row(
                 }
             };
         }
-        (0, 1) => *hide_tools = if increase { true } else { !*hide_tools },
+        (0, 1) => *hide_tools = !*hide_tools,
         (2, 0) => provider.clear(),
         (2, 1) => model.clear(),
         _ => {}
@@ -2045,11 +2041,11 @@ mod appearance_settings_tests {
         let initial_bars = info_panel_bars();
 
         for (row, expected) in [
+            (3, !initial_tint),
+            (4, !initial_spacing),
             (5, !initial_focus),
-            (6, !initial_tint),
-            (7, !initial_spacing),
-            (8, !initial_hide),
-            (9, !initial_bars),
+            (6, !initial_hide),
+            (7, !initial_bars),
         ] {
             apply_settings_row(
                 &runtime,
@@ -2065,11 +2061,11 @@ mod appearance_settings_tests {
             )
             .unwrap();
             let actual = match row {
+                3 => user_message_tint(),
+                4 => markdown_block_spacing(),
                 5 => focus_mode(),
-                6 => user_message_tint(),
-                7 => markdown_block_spacing(),
-                8 => hide_empty_sessions(),
-                9 => info_panel_bars(),
+                6 => hide_empty_sessions(),
+                7 => info_panel_bars(),
                 _ => unreachable!(),
             };
             assert_eq!(actual, expected, "row {row}");
