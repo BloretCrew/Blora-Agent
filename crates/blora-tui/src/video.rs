@@ -653,12 +653,26 @@ impl VideoDecoder {
         let handle = thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let mut frame = vec![0u8; frame_size];
+            let interval = Duration::from_millis(1000 / u64::from(VIDEO_PLAYBACK_FPS));
+            let mut next_due = Instant::now();
             loop {
                 if stop_thread.load(Ordering::Relaxed) {
                     break;
                 }
                 if reader.read_exact(&mut frame).is_err() {
                     break;
+                }
+                let now = Instant::now();
+                if next_due > now {
+                    let mut remaining = next_due - now;
+                    while !remaining.is_zero() {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let chunk = remaining.min(Duration::from_millis(10));
+                        thread::sleep(chunk);
+                        remaining = remaining.saturating_sub(chunk);
+                    }
                 }
                 match tx.try_send(frame.clone()) {
                     Ok(()) => {}
@@ -668,6 +682,7 @@ impl VideoDecoder {
                     }
                     Err(TrySendError::Disconnected(_)) => break,
                 }
+                next_due = Instant::now() + interval;
             }
         });
         Some(Self {

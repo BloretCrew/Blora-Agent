@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
@@ -281,6 +282,7 @@ impl Decoder {
             let mut reader = std::io::BufReader::new(stdout);
             let mut frame = vec![0u8; frame_size];
             let mut index = 0u64;
+            let mut next_due = Instant::now();
             loop {
                 if stop_thread.load(Ordering::Relaxed) {
                     break;
@@ -288,13 +290,24 @@ impl Decoder {
                 if reader.read_exact(&mut frame).is_err() {
                     break;
                 }
+                let now = Instant::now();
+                if next_due > now {
+                    let mut remaining = next_due - now;
+                    while !remaining.is_zero() {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let chunk = remaining.min(Duration::from_millis(10));
+                        thread::sleep(chunk);
+                        remaining = remaining.saturating_sub(chunk);
+                    }
+                }
                 let timestamp = start_ms.saturating_add(index.saturating_mul(FRAME_MS));
                 if tx.try_send((timestamp, frame.clone())).is_err() {
                     // The UI drains at frame cadence; skip only when far behind.
-                    index += 1;
-                    continue;
                 }
                 index += 1;
+                next_due = Instant::now() + Duration::from_millis(FRAME_MS);
             }
         });
         Some(Self {
@@ -353,6 +366,39 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
         script
+    }
+
+    #[test]
+    fn playback_paces_frames_in_real_time() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let video_path = dir.path().join("clip.mp4");
+        std::fs::write(&video_path, b"fake").unwrap();
+        let info = VideoInfo {
+            width: 160,
+            height: 160,
+            duration_ms: 500,
+            fps_x100: 800,
+        };
+        let frame_size = 20 * 20 * 4;
+        let raw = dir.path().join("frames.raw");
+        std::fs::write(&raw, vec![9u8; frame_size * 4]).unwrap();
+        let script = dir.path().join("ffmpeg");
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", raw.display())).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        crate::video::set_test_tools(Some(script.to_string_lossy().into_owned()), None);
+        let mut video = MediaVideo::new(&video_path, Some(info), 20, 10);
+        let started = Instant::now();
+        video.play();
+        while !video.finished && started.elapsed() < Duration::from_secs(3) {
+            let _ = video.drain_latest();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(video.finished);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        crate::video::clear_test_tools();
     }
 
     #[test]
