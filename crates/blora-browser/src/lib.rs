@@ -5,6 +5,7 @@
 
 pub mod cdp;
 pub mod policy;
+pub mod proxy;
 pub mod service;
 pub mod state;
 pub mod types;

@@ -9,11 +9,12 @@ Blora Web UI 的会话内浏览器由服务端 Chromium 驱动，人和 Agent �
   - `cdp.rs`：同步 CDP 驱动。启动 headless Chromium（或通过 `BLORA_BROWSER_CDP` 连接已有调试端点），接收 screencast JPEG 帧，派发可信鼠标/键盘/IME 输入，执行截图、快照和运行时调用；同时启用 `Runtime`/`Log`/`Network`/`Performance` 域，维护控制台、未捕获异常、浏览器日志、网络请求与性能指标缓冲。
   - `runtime/editor.js`：注入 CDP 隔离世界的页面运行时，负责元素描述、定位器、补丁应用/撤销/清理、快照与 ref 解析。样式通过 `document.adoptedStyleSheets` 注入，不依赖页面 CSP，也不会被框架重渲染覆盖。
   - `policy.rs`：URL 与私网策略。只允许 http(s)，拒绝云元数据地址，私网/回环需要会话级显式允许。
+  - `proxy.rs`：每浏览器仅监听回环的 HTTP 代理，支持 HTTP 与 CONNECT；校验解析后的 IP，阻止未授权私网/元数据/链路本地地址，覆盖页面子资源。
   - `state.rs`：会话状态、编辑日志、轨迹与持久化结构。
-- `crates/blora-server/src/browser_api.rs`：WebSocket 桥与状态端点。二进制帧转发给面板，文本消息转发状态、编辑、轨迹、活动与错误；复用现有会话认证。
+- `crates/blora-server/src/browser_api.rs`：WebSocket 桥与状态端点。二进制帧转发给面板，文本消息转发状态、编辑、轨迹、诊断、活动、标签页与错误；复用现有会话认证。
 - `crates/blora-automation/src/browser.rs`：旧浏览器 API 的门面，委托 `blora-browser`，让现有工具调用继续工作。
 - `crates/blora-tools`：`browser` 工具按会话 ID 调用共享浏览器，新增 `edits`、`ack_edits`、`edit`、`trace`、`point` 等动作。
-- `web/ba-browser.js` + `web/ba-browser.css`：右侧面板中的浏览器界面：画面流、输入、选择/拖动/缩放、文本编辑、检查器、修改列表、操作记录、控制台/性能诊断、Agent 指针、发送面板与展开模式。
+- `web/ba-browser.js` + `web/ba-browser.css`：右侧面板中的浏览器界面：画面流、输入、选择/拖动/缩放、文本编辑、属性/class/结构检查器、视口作用域、修改列表、操作记录、控制台/性能诊断与导出、多标签页、Agent 指针、发送面板与展开模式。
 
 ## 数据流
 
@@ -40,7 +41,7 @@ flowchart LR
 ## 操作轨迹与 Agent 指针
 
 - 人点击/输入/滚动/选择/编辑通过运行时与面板命令记录为 `HumanAction`，敏感输入脱敏，轨迹写入 `.blora/browser/traces/`。
-- Agent 用 `browser action=console` / `diagnostics` / `performance` 读取页面控制台、未捕获异常、浏览器日志、HTTP 失败和性能数据；面板“控制台”页签显示同一份实时数据与性能摘要。
+- Agent 用 `browser action=console` / `diagnostics` / `performance` 读取页面控制台、未捕获异常、浏览器日志、HTTP 失败、iframe/Worker 日志和性能数据；面板“控制台”页签显示同一份实时数据、性能摘要、LCP/CLS/长任务、网络请求列表和 JSON 导出。
 - 发送 bundle 时附带最近 30 条轨迹；Agent 也可用 `browser action=trace` 查询。
 - Agent 每次工具动作广播 `activity` 事件。面板据此显示活动横幅、目标高亮、Agent 指针（移动、点击涟漪、停留淡出）和“接管”按钮。接管后 Agent 的下一步返回 `preempted`。
 - `browser action=point` 允许 Agent 显式指向某个元素并显示标签，不点击、不修改页面。
@@ -58,8 +59,8 @@ flowchart LR
 
 - v1 编辑主文档 DOM；跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改由 Agent 改源码。
 - 复制元素使用 `cloneNode(true)`，不复制事件监听，作为视觉副本供 Agent 实现。
-- 诊断目前只覆盖主 frame：Worker、跨域 iframe 内部的控制台与网络事件不会进入面板；Core Web Vitals（LCP/CLS/长任务）尚未安装 PerformanceObserver，只有按需的 navigation/resource/paint/metrics 快照。
-- 控制台与网络缓冲在每次主文档导航时清空，不跨页面保留历史；单页最多 300 条、文本截断到 2000 字符。
-- 当前没有内建每会话 HTTP 代理；顶层导航和工具动作受策略约束，但页面子资源仍可能访问私网地址。需要更严格的子资源隔离时，应在 `cdp.rs` 启动参数中接入会话级代理并做 CONNECT/域名校验。
-- 面板 v1 只展示单活动标签页；多标签页的数据模型已保留，UI 尚未开放。
-- 检查器暂未提供属性/class 批量编辑、元素重排和响应式补丁作用域；这些已记录为后续阶段。
+- 诊断覆盖主 frame 与自动附加的 iframe/Worker 目标；跨进程 Service Worker 或未附加的独立 target 仍可能缺少部分事件。
+- 控制台与网络缓冲在每次主文档导航时清空，只在 `history` 保留上一页计数摘要；单页最多 300 条、文本截断到 2000 字符。
+- 响应式补丁作用域当前以视口宽度精确匹配，不是 CSS 媒体查询断点表达式。
+- 多标签页 UI 已开放新建/切换/关闭，但标签页的独立历史、会话恢复和跨标签页编辑作用域仍有限。
+- 复制元素使用 `cloneNode(true)`，不复制事件监听；跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改仍由 Agent 改源码。

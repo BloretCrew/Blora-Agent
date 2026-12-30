@@ -29,11 +29,11 @@ pub(super) fn computer() -> ToolSpec {
 pub(super) fn browser() -> ToolSpec {
     ToolSpec {
         name: "browser",
-        description: "Drive the session's shared Chrome/Chromium through CDP. Actions: open/navigate, snapshot, click, dblclick, hover, drag, type, press, scroll, screenshot, evaluate, console, diagnostics, performance, dialog, wait_for, back, forward, reload, list, close, set_viewport, point, edits, ack_edits, edit, trace. console/diagnostics expose captured console logs, uncaught exceptions, browser log entries, failed HTTP requests, and performance metrics; use since/limit/kinds to narrow. Use snapshot to get element refs, then click/type with ref. edits/trace expose the human's visual edits and recorded actions in the same browser.",
+        description: "Drive the session's shared Chrome/Chromium through CDP. Actions: open/navigate, snapshot, click, dblclick, hover, drag, type, press, scroll, screenshot, evaluate, console, diagnostics, performance, dialog, wait_for, back, forward, reload, list, close, set_viewport, point, edits, ack_edits, edit, trace, tab. console/diagnostics expose captured console logs, uncaught exceptions, browser log entries, failed HTTP requests, and performance metrics; use since/limit/kinds to narrow. Use snapshot to get element refs, then click/type with ref. edits/trace expose the human's visual edits and recorded actions in the same browser.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "dblclick", "hover", "drag", "type", "press", "scroll", "screenshot", "evaluate", "console", "diagnostics", "performance", "dialog", "wait_for", "back", "forward", "reload", "list", "close", "set_viewport", "point", "edits", "ack_edits", "edit", "trace"]},
+                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "dblclick", "hover", "drag", "type", "press", "scroll", "screenshot", "evaluate", "console", "diagnostics", "performance", "dialog", "wait_for", "back", "forward", "reload", "list", "close", "set_viewport", "point", "edits", "ack_edits", "edit", "trace", "tab"]},
                 "url": {"type": "string"},
                 "selector": {"type": "string"},
                 "ref": {"type": "string"},
@@ -45,7 +45,7 @@ pub(super) fn browser() -> ToolSpec {
                 "expression": {"type": "string"},
                 "accept": {"type": "boolean"},
                 "prompt_text": {"type": "string"},
-                "params": {"type": "object"},
+                "params": {"type": "object", "description": "Action-specific parameters; tab uses {op: new|switch|close|list, url?, tab_id?}."},
                 "width": {"type": "integer", "minimum": 200, "maximum": 4000},
                 "height": {"type": "integer", "minimum": 200, "maximum": 4000},
                 "label": {"type": "string"},

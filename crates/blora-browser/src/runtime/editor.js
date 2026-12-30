@@ -67,6 +67,16 @@
     if (href && el.tagName === 'A') list.push(`a[href="${escapeCss(href)}"]`);
     const alt = el.getAttribute('alt');
     if (alt && el.tagName === 'IMG') list.push(`img[alt="${escapeCss(alt)}"]`);
+    const role = el.getAttribute('role');
+    if (role) list.push(`${tag}[role="${escapeCss(role)}"]`);
+    const type = el.getAttribute('type');
+    if (type && (el.tagName === 'INPUT' || el.tagName === 'BUTTON')) list.push(`${tag}[type="${escapeCss(type)}"]`);
+    for (const attr of Array.from(el.attributes || [])) {
+      if (!attr.name.startsWith('data-') || attr.name === 'data-blora-target') continue;
+      if (['data-testid', 'data-test', 'data-test-id', 'data-qa'].includes(attr.name)) continue;
+      list.push(`${tag}[${attr.name}="${escapeCss(attr.value)}"]`);
+      break;
+    }
     if (el.classList && el.classList.length) {
       const classes = Array.from(el.classList).filter(c => c && !c.startsWith('blora')).slice(0, 2);
       if (classes.length) list.push(`${tag}.${classes.map(escapeCss).join('.')}`);
@@ -112,22 +122,44 @@
     };
   }
 
+  function selectorScore(selector) {
+    if (selector.startsWith('#')) return 10;
+    if (selector.includes('[data-')) return 8;
+    if (selector.includes('[name=') || selector.includes('[aria-label=')) return 6;
+    if (selector.includes('[href=') || selector.includes('[alt=')) return 5;
+    if (selector.includes('[role=') || selector.includes('[type=')) return 4;
+    return 3;
+  }
+
+  function scoreNode(node, selector, locator) {
+    let score = selectorScore(selector);
+    if (locator.tag && node.tagName.toLowerCase() === locator.tag) score += 2;
+    const wanted = norm(locator.text);
+    if (wanted && textOf(node).includes(wanted.slice(0, 40))) score += 4;
+    if (locator.path && pathOf(node) === locator.path) score += 4;
+    return score;
+  }
+
   function resolve(locator) {
     if (!locator) return null;
     const selectors = Array.isArray(locator.selectors) ? locator.selectors : [];
+    let best = null;
+    let bestScore = -1;
     for (const selector of selectors) {
       try {
         const nodes = Array.from(document.querySelectorAll(selector));
-        if (!nodes.length) continue;
-        if (nodes.length === 1) return nodes[0];
-        const wanted = norm(locator.text);
-        const exact = nodes.find(node => !wanted || textOf(node) === wanted);
-        if (exact) return exact;
-        return nodes[0];
+        for (const node of nodes) {
+          const score = scoreNode(node, selector, locator);
+          if (score > bestScore) {
+            best = node;
+            bestScore = score;
+          }
+        }
       } catch (_) {
         // Ignore invalid selectors from stale or hostile descriptors.
       }
     }
+    if (best) return best;
     if (locator.path) {
       try {
         const node = document.querySelector(locator.path);
@@ -298,6 +330,16 @@
     if (!el) return { ok: false, error: 'stale', stale: true };
     const id = targetFor(el);
     const data = op.data || {};
+    if (data.scope === 'current' && data.viewport_width && Math.abs(window.innerWidth - Number(data.viewport_width)) > 2) {
+      try {
+        if (op.kind === 'style.set' || op.kind === 'style.remove') {
+          setRule(id, safeProperty(data.property), '');
+        } else if (op.kind === 'element.move' || op.kind === 'element.resize') {
+          for (const prop of ['translate', 'width', 'height']) setRule(id, prop, '');
+        }
+      } catch (_) {}
+      return { ok: true, skipped: true, eid: id };
+    }
     try {
       if (op.kind === 'style.set' || op.kind === 'style.remove') {
         const prop = safeProperty(data.property);
@@ -387,12 +429,23 @@
         return { ok: true, before: null, after: locatorOf(clone), eid: targetFor(clone) };
       }
       if (op.kind === 'element.reorder') {
-        const reference = resolve(data.before || data.after || null);
-        if (!reference || !reference.parentNode) return { ok: false, error: 'stale' };
-        const parent = reference.parentNode;
-        const before = { parent: el.parentNode ? locatorOf(el.parentNode) : null };
-        if (data.after) parent.insertBefore(el, reference.nextSibling);
-        else parent.insertBefore(el, reference);
+        const parent = el.parentNode;
+        if (!parent) return { ok: false, error: 'stale' };
+        const before = { parent: locatorOf(parent), previous: el.previousElementSibling ? locatorOf(el.previousElementSibling) : null };
+        if (data.direction === 'up') {
+          const previous = el.previousElementSibling;
+          if (!previous) return { ok: true, before, after: before, noop: true, eid: id };
+          parent.insertBefore(el, previous);
+        } else if (data.direction === 'down') {
+          const next = el.nextElementSibling;
+          if (!next) return { ok: true, before, after: before, noop: true, eid: id };
+          parent.insertBefore(el, next.nextSibling);
+        } else {
+          const reference = resolve(data.before || data.after || null);
+          if (!reference || !reference.parentNode) return { ok: false, error: 'stale' };
+          if (data.after) reference.parentNode.insertBefore(el, reference.nextSibling);
+          else reference.parentNode.insertBefore(el, reference);
+        }
         return { ok: true, before, after: locatorOf(el), eid: id };
       }
       if (op.kind === 'html.set') {
@@ -470,6 +523,17 @@
         state.duplicates.delete(op.id || '');
         return { ok: true };
       }
+      if (op.kind === 'element.reorder') {
+        if (!el || !el.parentNode) return { ok: false, error: 'stale' };
+        if (data.direction === 'up') {
+          const next = el.nextElementSibling;
+          if (next) el.parentNode.insertBefore(el, next.nextSibling);
+        } else if (data.direction === 'down') {
+          const previous = el.previousElementSibling;
+          if (previous) el.parentNode.insertBefore(el, previous);
+        }
+        return { ok: true, eid: targetFor(el) };
+      }
       if (op.kind === 'html.set') {
         if (!el) return { ok: false, error: 'stale' };
         el.outerHTML = String(typeof before === 'string' ? before : before.html || '');
@@ -544,6 +608,11 @@
       const el = targetElement(op.target);
       if (!el) {
         results.push({ id: op.id, ok: false, error: 'stale', stale: true });
+        continue;
+      }
+      const opData = op.data || {};
+      if (opData.scope === 'current' && opData.viewport_width && Math.abs(window.innerWidth - Number(opData.viewport_width)) > 2) {
+        results.push({ id: op.id, ok: true, skipped: true });
         continue;
       }
       if (baseMatches(op, el)) {

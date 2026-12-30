@@ -12,7 +12,7 @@
 - 多模态：图片附件写入 `.blora/attachments/`，支持视觉的模型收到图像内容块
 - 工具发现：`tool_search` 延迟声明 MCP/插件工具；MCP 支持多服务器、resources/prompts、stdio/HTTP
 - 编排：后台子代理、`goal`、`team`/`team_task` Kanban、`workflow`、`artifact`、`structured_output`、`schedule`
-- 自动化：Python/JavaScript `execute_code`、原生 CDP `browser`、`computer`（默认关闭）、图片编辑/视频/TTS/vision
+- 自动化：Python/JavaScript `execute_code`、原生 CDP `browser`（共享 Web 面板、可视化编辑、控制台/性能诊断、多标签页）、`computer`（默认关闭）、图片编辑/视频/TTS/vision
 - 项目规则从仓库根逐级向下发现 `AGENTS.md` / `CLAUDE.md`，外加全局 `~/.blora/rules.md`
 - 工作区路径边界；权限模式 `auto`（默认，自动模式）/ `acceptEdits`（允许编辑）/ `default`（默认确认）/ `plan` / `bypassPermissions`（全自动），旧别名 `ask` / `auto-edit` / `yolo` 继续兼容；`--yes` 显式选择全自动
 - 模型用 `update_plan` 维护清单，`plan.updated` 事件进投影，CLI 与 Web API 可见

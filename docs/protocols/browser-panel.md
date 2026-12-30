@@ -32,7 +32,8 @@
 - `input.mouse {kind: move|down|up|wheel, x, y, button, buttons, click_count, modifiers, delta_x, delta_y}`
 - `input.key {kind: keydown|keyup|insert_text|composition, key, code, text, modifiers}`
 - `select.probe {x, y}`（不记录）、`select.pick {x, y}`（记录为选择动作）
-- `edit.commit {op}`、`edit.undo {op_id}`、`edit.discard {op_id}`、`edit.redo {op_id}`
+- `edit.commit {op}`、`edit.undo {op_id}`、`edit.discard {op_id}`、`edit.redo {op_id}`、`edit.reapply`（视口变化后重新应用待处理补丁）
+- `tab.new {url?}`、`tab.switch {tab_id}`、`tab.close {tab_id}`、`tab.list`
 - `edits.send {op_ids, instruction}`、`edits.retract {op_ids}`
 - `trace.set {recording}`、`trace.clear`、`trace.query {since, limit, kinds}`
 - `diagnostics {since?, limit?, kinds?}`（`kinds`: `logs`/`console`/`errors`/`network`/`performance`/`all`）、`console`、`performance`
@@ -40,7 +41,7 @@
 
 服务端事件（无 `id`）：
 
-- `state {state}`：`status` 为 `idle|starting|ready|navigating|crashed|closed`，并带 `url/title/viewport/agent_busy`。
+- `state {state}`：`status` 为 `idle|starting|ready|navigating|crashed|closed`，并带 `url/title/viewport/agent_busy/tabs`；`tabs` 每项为 `{tab_id, url, title, active}`。
 - 二进制 `frame`：4 字节大端 header 长度 + UTF-8 JSON header `{type:"frame", seq, width, height, timestamp}` + JPEG 字节。
 - `edits {ops, trace}`：完整编辑日志与轨迹快照；初始连接也可能收到 `edits {data:{pending, sent, all, trace}}`。
 - `activity {id, actor, action, phase, target, target_rect, coords, summary, label}`：Agent 动作开始/结束，用于 Agent 指针、目标高亮和接管横幅。
@@ -65,7 +66,7 @@ VisualOp {
 - `attr.set {name, value}`、`attr.remove {name}`、`class.toggle {name, on}`
 - `element.move {dx, dy}`（写入 CSS `translate`）
 - `element.resize {width, height, translateX?, translateY?}`
-- `element.delete {}`、`element.duplicate {}`、`element.reorder {before|after}`、`html.set {html}`
+- `element.delete {}`、`element.duplicate {}`、`element.reorder {before|after|direction: up|down}`、`html.set {html}`
 
 `Locator` 包含 `selectors[]`、`tag`、`text`、`attrs`、`path`。运行时按顺序解析并校验；找不到时返回 `stale`，不会模糊匹配到其他元素。
 
@@ -117,5 +118,13 @@ bundle 写入 `.blora/browser/edits/<session>/<bundle_id>.json`；`ops` 标记�
 - `console`：返回 `{epoch, url, title, logs, errors}`，含控制台、未捕获异常、浏览器日志和网络失败。
 - `performance`：返回 `{performance: {metrics, timings, layout}}`。
 - `diagnostics`：返回全部诊断；`kinds` 可筛选 `logs`/`network`/`performance`，`since`/`limit` 支持增量读取。
+- `tab`：`params: {op: "new"|"switch"|"close"|"list", url?, tab_id?}` 管理浏览器标签页；`new` 可带 http(s) URL，`switch`/`close` 按 `tab_id` 操作，`list` 返回标签页数组。
+
+### 网络与安全
+
+- 每个本地 Chromium 进程配一个仅监听回环的会话级 HTTP 代理；Chromium 使用 `--proxy-server` 与 `--proxy-bypass-list=<-loopback>`，子资源请求也经过代理。
+- 代理解析目标域名并校验解析后的 IP：云元数据、链路本地和未指定地址始终拒绝；私网/回环仅允许当前会话 `allowed_private_origins` 中显式加入的 origin（或 `BLORA_BROWSER_ALLOW_PRIVATE=1`）。
+- 顶层导航只允许 http(s)；`Browser.setDownloadBehavior` 设为 `deny`；Chromium 启用 `--deny-permission-prompts`、`--disable-notifications` 并禁用后台联网、扩展、同步和 QUIC。
+- 本地 Chromium 在独立进程组中运行；关闭、崩溃恢复或空闲回收时终止整组进程并清理 profile。
 
 原始 `cdp` 动作不再暴露给模型；内部运行时和测试保留直接 CDP 访问。

@@ -31,8 +31,10 @@
   let trace = [];
   let diagnostics = { logs: [], network: [], failures: [], performance: null, epoch: 0 };
   let consoleFilter = 'all';
+  let editScope = 'all';
   let diagnosticsTimer = null;
   let selection = null;
+  let multiSelection = [];
   let hover = null;
   let mode = 'browse';
   let fit = 1;
@@ -121,6 +123,9 @@
     const wrap = h('div', 'ba-br');
     el.wrap = wrap;
 
+    el.tabBar = h('div', 'ba-br-tabbar');
+    el.tabBar.setAttribute('role', 'tablist');
+    el.tabBar.setAttribute('aria-label', '浏览器标签页');
     const toolbar = h('div', 'ba-br-toolbar');
     el.back = iconButton('arrow-left-16-regular', '后退', () => command('back'));
     el.forward = iconButton('arrow-right-16-regular', '前进', () => command('forward'));
@@ -151,7 +156,9 @@
     el.viewport.onchange = () => {
       const [width, height] = el.viewport.value.split('x').map(Number);
       const preset = VIEWPORTS.find(item => item.width === width && item.height === height);
-      send('viewport', { width, height, device_scale: 1, mobile: !!preset?.mobile }).catch(showError);
+      send('viewport', { width, height, device_scale: 1, mobile: !!preset?.mobile })
+        .then(() => send('edit.reapply'))
+        .catch(showError);
     };
     el.expand = iconButton('full-screen-maximize-16-regular', '展开/还原', toggleFocus);
     const navGroup = h('div', 'ba-br-group');
@@ -186,6 +193,7 @@
     el.surface = h('div', 'ba-br-surface');
     el.canvas = h('canvas', 'ba-br-frame');
     el.overlay = h('div', 'ba-br-overlay');
+    el.multiLayer = h('div', 'ba-br-multi');
     el.hover = h('div', 'ba-br-hover');
     el.selection = h('div', 'ba-br-selection');
     el.selectionLabel = h('div', 'ba-br-selection-label');
@@ -202,7 +210,7 @@
     el.agentPointer.hidden = true;
     el.agentPointerLabel = h('span', 'ba-br-agent-pointer-label');
     el.agentPointer.append(el.agentPointerLabel);
-    el.overlay.append(el.hover, el.selection, el.agentPointer);
+    el.overlay.append(el.multiLayer, el.hover, el.selection, el.agentPointer);
     el.surface.append(el.canvas, el.overlay);
     el.empty = h('div', 'ba-br-empty');
     const emptyTitle = h('strong', '', '在会话中打开网页');
@@ -288,7 +296,7 @@
     el.sheet.hidden = true;
 
     main.append(stage, inspector);
-    wrap.append(toolbar, main, dock, el.sheet);
+    wrap.append(el.tabBar, toolbar, main, dock, el.sheet);
     root.append(wrap);
 
     el.canvas.addEventListener('pointerdown', onPointerDown);
@@ -318,6 +326,7 @@
     el.textEditor.addEventListener('blur', () => { /* explicit commit only */ });
     root.addEventListener('keydown', onPanelKey);
     setMode('browse');
+    renderTabs();
     renderOverlay();
     renderDock();
     renderInspector();
@@ -429,6 +438,7 @@
       if ([...el.viewport.options].some(option => option.value === key)) el.viewport.value = key;
     }
     el.empty.hidden = !!state.url && state.status !== 'idle';
+    renderTabs();
     if (state.url && state.url !== lastDiagUrl) {
       lastDiagUrl = state.url;
       scheduleDiagnosticsRefresh();
@@ -534,6 +544,21 @@
       el.dimension.hidden = mode !== 'select' || !!drag;
       for (const handle of HANDLES) el.handles[handle].hidden = mode !== 'select';
     }
+    if (el.multiLayer) {
+      el.multiLayer.replaceChildren();
+      if (mode === 'select' && multiSelection.length > 1) {
+        for (const item of multiSelection) {
+          if (!item.rect) continue;
+          const box = pageToSurface(item.rect);
+          const node = h('div', 'ba-br-multi-box');
+          node.style.left = `${box.left}px`;
+          node.style.top = `${box.top}px`;
+          node.style.width = `${box.width}px`;
+          node.style.height = `${box.height}px`;
+          el.multiLayer.append(node);
+        }
+      }
+    }
     const showHover = mode !== 'browse' && hover && hover.rect && !drag;
     el.hover.hidden = !showHover;
     if (showHover) {
@@ -546,7 +571,8 @@
     }
   }
 
-  function applySelection(descriptor, rect) {
+  function applySelection(descriptor, rect, keepMulti = false) {
+    if (!keepMulti) multiSelection = [];
     if (!descriptor) {
       selection = null;
       selectionRect = null;
@@ -575,6 +601,19 @@
       return;
     }
     if (event.button !== 0) return;
+    if (mode === 'select' && event.shiftKey) {
+      send('select.pick', { x: point.x, y: point.y }).then(descriptor => {
+        if (!descriptor || !descriptor.rect) return;
+        const key = (descriptor.locator?.selectors || [])[0] || descriptor.eid || descriptor.tag;
+        if (!multiSelection.some(item => ((item.locator?.selectors || [])[0] || item.eid) === key)) {
+          multiSelection.push(descriptor);
+        }
+        if (!selection) applySelection(descriptor, descriptor.rect, true);
+        renderOverlay();
+        renderInspector();
+      }).catch(showError);
+      return;
+    }
     if (selection && selection.rect) {
       const box = el.surface.getBoundingClientRect();
       const hit = handleAt(event.clientX, event.clientY);
@@ -688,8 +727,11 @@
 
   function commitOp(kind, data, rect) {
     if (!selection?.locator) return;
+    const scopedData = editScope === 'current'
+      ? { ...data, scope: 'current', viewport_width: state.viewport?.width, viewport_height: state.viewport?.height }
+      : data;
     const op = {
-      id: '', kind, target: selection.locator, data,
+      id: '', kind, target: selection.locator, data: scopedData,
       actor: 'human', status: 'draft', before: null, after: null,
       source_hint: selection.source_hint || null,
     };
@@ -722,6 +764,22 @@
       ghostRect = null;
       renderOverlay();
       showError(error.message || '应用修改失败');
+    });
+  }
+
+  function commitMultiOp(kind, data) {
+    const items = multiSelection.slice();
+    if (!items.length) return;
+    const sends = items.map(item => send('edit.commit', {
+      op: {
+        id: '', kind, target: item.locator, data,
+        actor: 'human', status: 'draft', before: null, after: null,
+        source_hint: item.source_hint || null,
+      },
+    }).catch(showError));
+    Promise.all(sends).then(() => {
+      multiSelection = [];
+      applySelection(null);
     });
   }
 
@@ -892,6 +950,50 @@
     }
   }
 
+  function renderTabs() {
+    if (!el.tabBar) return;
+    const tabs = Array.isArray(state.tabs) ? state.tabs : [];
+    el.tabBar.replaceChildren();
+    el.tabBar.hidden = tabs.length <= 1 && !state.url;
+    if (!tabs.length) return;
+    for (const tab of tabs) {
+      const item = h('div', `ba-br-tab${tab.active ? ' is-active' : ''}`);
+      item.setAttribute('role', 'tab');
+      item.setAttribute('aria-selected', String(!!tab.active));
+      const label = button(tab.title || tab.url || '新标签页', tab.url || tab.title || '', () => switchTab(tab.tab_id), 'ba-br-tab-main');
+      item.append(label);
+      if (tabs.length > 1) {
+        item.append(button('×', '关闭标签页', event => {
+          event.stopPropagation();
+          closeTab(tab.tab_id);
+        }, 'ba-br-tab-close'));
+      }
+      el.tabBar.append(item);
+    }
+    el.tabBar.append(button('＋', '新建标签页', newTab, 'ba-br-tab-add'));
+  }
+
+  function newTab() {
+    send('tab.new', {}).then(() => {
+      applySelection(null);
+      refreshDiagnostics();
+    }).catch(showError);
+  }
+
+  function switchTab(tabId) {
+    send('tab.switch', { tab_id: tabId }).then(() => {
+      applySelection(null);
+      refreshDiagnostics();
+    }).catch(showError);
+  }
+
+  function closeTab(tabId) {
+    send('tab.close', { tab_id: tabId }).then(() => {
+      applySelection(null);
+      refreshDiagnostics();
+    }).catch(showError);
+  }
+
   function scheduleDiagnosticsRefresh() {
     clearTimeout(diagnosticsTimer);
     diagnosticsTimer = setTimeout(() => {
@@ -1026,12 +1128,13 @@
 
   function renderConsoleDock() {
     const filterBar = h('div', 'ba-br-console-filter');
-    for (const [id, label] of [['all', '全部'], ['error', '错误'], ['warn', '警告'], ['network', '网络']]) {
+    for (const [id, label] of [['all', '全部'], ['error', '错误'], ['warn', '警告'], ['network', '网络'], ['subframe', '子目标']]) {
       const b = button(label, label, () => { consoleFilter = id; renderDock(); });
       b.classList.toggle('is-active', consoleFilter === id);
       b.setAttribute('aria-pressed', String(consoleFilter === id));
       filterBar.append(b);
     }
+    filterBar.append(button('导出', '导出诊断 JSON', exportDiagnostics));
     const perf = diagnostics.performance;
     if (perf) {
       const summary = h('div', 'ba-br-perf');
@@ -1051,15 +1154,42 @@
       }
       if (metrics.Nodes != null) parts.push(`节点 ${metrics.Nodes}`);
       if (diagnostics.failures.length) parts.push(`失败请求 ${diagnostics.failures.length}`);
+      const vitals = perf.vitals || {};
+      if (vitals.lcp && vitals.lcp.value != null) parts.push(`LCP ${Math.round(vitals.lcp.value)}ms`);
+      if (vitals.cls != null) parts.push(`CLS ${Number(vitals.cls).toFixed(3)}`);
+      if (vitals.inp != null) parts.push(`INP ${Math.round(vitals.inp)}ms`);
+      if (Array.isArray(vitals.longTasks) && vitals.longTasks.length) parts.push(`长任务 ${vitals.longTasks.length}`);
       summary.textContent = parts.length ? parts.join(' · ') : '暂无性能数据';
       filterBar.append(summary);
     }
     el.dockBody.append(filterBar);
+    if (consoleFilter === 'network') {
+      if (!diagnostics.network.length) {
+        el.dockBody.append(h('div', 'ba-br-muted ba-br-dock-empty', '还没有网络请求。'));
+        return;
+      }
+      for (const entry of [...diagnostics.network].reverse()) {
+        const row = h('div', 'ba-br-console-row ba-br-network-row');
+        row.dataset.level = entry.failed || (entry.status || 0) >= 400 ? 'error' : 'info';
+        const status = h('span', 'ba-br-level', entry.failed ? 'FAIL' : String(entry.status || '…'));
+        const method = h('span', 'ba-br-console-source', `${entry.method || 'GET'}${entry.type ? ` · ${entry.type}` : ''}`);
+        const text = h('span', 'ba-br-console-text', entry.url || '');
+        text.title = entry.url || '';
+        const details = entry.failed
+          ? (entry.error || 'request failed')
+          : `${Math.round(entry.duration_ms || 0)}ms · ${entry.size || 0}B${entry.from_cache ? ' · cache' : ''}`;
+        const where = h('span', 'ba-br-console-loc', details);
+        where.title = details;
+        row.append(status, method, text, where, h('span', 'ba-br-trace-time', formatTime(entry.ts)));
+        el.dockBody.append(row);
+      }
+      return;
+    }
     const visible = diagnostics.logs.filter(entry => {
       if (consoleFilter === 'all') return true;
       if (consoleFilter === 'error') return entry.level === 'error';
       if (consoleFilter === 'warn') return entry.level === 'warn';
-      if (consoleFilter === 'network') return entry.kind === 'network' || entry.source === 'network';
+      if (consoleFilter === 'subframe') return entry.target_type && entry.target_type !== 'page';
       return true;
     });
     if (!visible.length) {
@@ -1079,8 +1209,26 @@
       const where = h('span', 'ba-br-console-loc', location);
       where.title = location;
       row.append(level, source, text, where, h('span', 'ba-br-trace-time', formatTime(entry.ts)));
+      if (entry.target_type && entry.target_type !== 'page') {
+        row.append(h('span', 'ba-br-target', entry.target_type));
+      }
       el.dockBody.append(row);
     }
+  }
+
+  function exportDiagnostics() {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      state: { url: state.url, title: state.title, viewport: state.viewport, epoch: diagnostics.epoch },
+      diagnostics,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'blora-browser-diagnostics.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function formatTime(ts) {
@@ -1099,12 +1247,39 @@
     el.inspectorBody.hidden = !selection;
     el.inspectorBody.replaceChildren();
     if (!selection) { el.breadcrumb.textContent = ''; return; }
+    if (multiSelection.length > 1) {
+      const multi = h('section', 'ba-br-style-group');
+      multi.append(h('h4', '', `已选 ${multiSelection.length} 个元素`));
+      const row = h('div', 'ba-br-op-actions');
+      row.append(
+        button('批量隐藏', '隐藏所有选中元素', () => commitMultiOp('style.set', { property: 'display', value: 'none' })),
+        button('批量删除', '删除所有选中元素', () => {
+          if (!confirm(tr(`删除选中的 ${multiSelection.length} 个元素？`))) return;
+          commitMultiOp('element.delete', {});
+        }),
+        button('清空选择', '清空多选', () => { multiSelection = []; renderOverlay(); renderInspector(); }),
+      );
+      multi.append(row);
+      el.inspectorBody.append(multi);
+    }
     const path = selection.locator?.path || selection.tag || '';
     el.breadcrumb.textContent = path.split(' > ').slice(-3).join(' > ');
     if (inspectorTab === 'element') {
       renderElementTab();
       return;
     }
+    const scopeRow = h('label', 'ba-br-field ba-br-scope');
+    scopeRow.append(h('span', '', '作用域'));
+    const scopeSelect = h('select', 'ba-br-value');
+    for (const [id, label] of [['all', '所有尺寸'], ['current', '当前视口']]) {
+      const option = h('option', '', label);
+      option.value = id;
+      option.selected = editScope === id;
+      scopeSelect.append(option);
+    }
+    scopeSelect.onchange = () => { editScope = scopeSelect.value; };
+    scopeRow.append(scopeSelect);
+    el.inspectorBody.append(scopeRow);
     const computed = selection.computed || {};
     const groups = [
       ['布局', [['display', computed.display], ['width', computed.width], ['height', computed.height], ['position', computed.position]]],
@@ -1164,10 +1339,58 @@
     textGroup.append(textInput, apply);
     el.inspectorBody.append(textGroup);
 
+    const classGroup = h('section', 'ba-br-style-group');
+    classGroup.append(h('h4', '', 'Class'));
+    const chips = h('div', 'ba-br-chips');
+    for (const name of selection.classes || []) {
+      const chip = button(name, `移除 class ${name}`, () => commitOp('class.toggle', { name, on: false }), 'ba-br-chip-btn');
+      chips.append(chip);
+    }
+    const classRow = h('div', 'ba-br-add-row');
+    const classInput = h('input', 'ba-br-value');
+    classInput.placeholder = '添加 class';
+    classRow.append(classInput, button('添加', '添加 class', () => {
+      const name = classInput.value.trim();
+      if (!name) return;
+      commitOp('class.toggle', { name, on: true });
+    }));
+    classGroup.append(chips, classRow);
+    el.inspectorBody.append(classGroup);
+
+    const attrGroup = h('section', 'ba-br-style-group');
+    attrGroup.append(h('h4', '', '属性'));
+    for (const [name, value] of Object.entries(selection.attributes || {})) {
+      const row = h('div', 'ba-br-attr-row');
+      row.append(h('span', 'ba-br-attr-name', name));
+      const input = h('input', 'ba-br-value');
+      input.value = value == null ? '' : String(value);
+      input.title = `${name}=${value}`;
+      input.onchange = () => {
+        if (input.value === String(value ?? '')) return;
+        commitOp('attr.set', { name, value: input.value });
+      };
+      row.append(input, button('×', `移除属性 ${name}`, () => commitOp('attr.remove', { name })));
+      attrGroup.append(row);
+    }
+    const attrRow = h('div', 'ba-br-add-row');
+    const attrName = h('input', 'ba-br-value');
+    attrName.placeholder = '属性名';
+    const attrValue = h('input', 'ba-br-value');
+    attrValue.placeholder = '值';
+    attrRow.append(attrName, attrValue, button('添加', '添加属性', () => {
+      const name = attrName.value.trim();
+      if (!name || !/^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/.test(name)) return;
+      commitOp('attr.set', { name, value: attrValue.value });
+    }));
+    attrGroup.append(attrRow);
+    el.inspectorBody.append(attrGroup);
+
     const structure = h('section', 'ba-br-style-group');
     structure.append(h('h4', '', '结构'));
     const actions = h('div', 'ba-br-op-actions');
     actions.append(
+      button('上移', '上移元素', () => commitOp('element.reorder', { direction: 'up' })),
+      button('下移', '下移元素', () => commitOp('element.reorder', { direction: 'down' })),
       button('复制', '复制元素', () => commitOp('element.duplicate', {})),
       button('隐藏', '隐藏元素', () => commitOp('style.set', { property: 'display', value: 'none' })),
       button('删除', '删除元素', () => {
@@ -1392,6 +1615,7 @@
     frameBitmap = null;
     lastFrame = null;
     selection = null;
+    multiSelection = [];
     hover = null;
     drag = null;
     ghostRect = null;
@@ -1399,6 +1623,7 @@
     trace = [];
     diagnostics = { logs: [], network: [], failures: [], performance: null, epoch: 0 };
     consoleFilter = 'all';
+    editScope = 'all';
     lastDiagUrl = '';
     clearTimeout(diagnosticsTimer);
     diagnosticsTimer = null;

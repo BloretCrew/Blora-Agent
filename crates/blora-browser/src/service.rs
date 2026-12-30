@@ -246,6 +246,10 @@ impl BrowserSession {
         self.call(|reply| Command::Redo { op_id, reply }).await
     }
 
+    pub async fn reapply_edits(&self) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::Reapply { reply }).await
+    }
+
     pub async fn ack_ops(
         &self,
         ids: Vec<String>,
@@ -318,7 +322,35 @@ impl BrowserSession {
     }
 
     pub async fn close(&self) -> std::result::Result<Value, String> {
-        self.call(|reply| Command::Close { reply }).await
+        let result = self.call(|reply| Command::Close { reply }).await;
+        service().remove(&self.session_id);
+        result
+    }
+
+    pub async fn tab_new(
+        &self,
+        url: Option<String>,
+        allow_private: bool,
+    ) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::TabNew {
+            url,
+            allow_private,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn tab_switch(&self, tab_id: String) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::TabSwitch { tab_id, reply })
+            .await
+    }
+
+    pub async fn tab_close(&self, tab_id: String) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::TabClose { tab_id, reply }).await
+    }
+
+    pub async fn tab_list(&self) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::TabList { reply }).await
     }
 
     pub async fn dialog(
@@ -923,6 +955,40 @@ impl BrowserSession {
                 self.record_agent_action("point", descriptor, format!("指向 {label}"), None);
                 text(Value::String(format!("pointed at {label}")))
             }
+            "tab" => {
+                let params = request.params.clone().unwrap_or_else(|| json!({}));
+                let op = params.get("op").and_then(Value::as_str).unwrap_or("list");
+                let value = match op {
+                    "new" => {
+                        let url = params.get("url").and_then(Value::as_str).map(str::to_owned);
+                        self.call_blocking(|reply| Command::TabNew {
+                            url,
+                            allow_private: false,
+                            reply,
+                        })
+                    }
+                    "switch" => {
+                        let tab_id = params
+                            .get("tab_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.call_blocking(|reply| Command::TabSwitch { tab_id, reply })
+                    }
+                    "close" => {
+                        let tab_id = params
+                            .get("tab_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.call_blocking(|reply| Command::TabClose { tab_id, reply })
+                    }
+                    _ => self.call_blocking(|reply| Command::TabList { reply }),
+                }
+                .map_err(BloraError::Other)?;
+                self.record_agent_action("tab", None, format!("标签页 {op}"), Some(value.clone()));
+                text(value)
+            }
             "edits" => {
                 let value = self
                     .call_blocking(|reply| Command::ListEdits { reply })
@@ -1144,6 +1210,25 @@ enum Command {
     },
     Redo {
         op_id: String,
+        reply: Reply,
+    },
+    Reapply {
+        reply: Reply,
+    },
+    TabNew {
+        url: Option<String>,
+        allow_private: bool,
+        reply: Reply,
+    },
+    TabSwitch {
+        tab_id: String,
+        reply: Reply,
+    },
+    TabClose {
+        tab_id: String,
+        reply: Reply,
+    },
+    TabList {
         reply: Reply,
     },
     AckOps {
@@ -1498,6 +1583,36 @@ impl Actor {
                 let result = self.redo_op(&op_id);
                 self.reply(reply, result);
             }
+            Command::Reapply { reply } => {
+                let result = self.reapply_edits();
+                self.reply(reply, result);
+            }
+            Command::TabNew {
+                url,
+                allow_private,
+                reply,
+            } => {
+                let result = self.tab_new(url, allow_private);
+                self.reply(reply, result);
+            }
+            Command::TabSwitch { tab_id, reply } => {
+                let result = self
+                    .with_browser(|browser| browser.switch_tab(&tab_id))
+                    .map_err(|error| error);
+                self.reply(reply, result);
+            }
+            Command::TabClose { tab_id, reply } => {
+                let result = self
+                    .with_browser(|browser| browser.close_tab(&tab_id))
+                    .map_err(|error| error);
+                self.reply(reply, result);
+            }
+            Command::TabList { reply } => {
+                let result = self
+                    .with_browser(|browser| Ok(Value::Array(browser.tabs_value())))
+                    .map_err(|error| error);
+                self.reply(reply, result);
+            }
             Command::AckOps {
                 ids,
                 status,
@@ -1620,7 +1735,21 @@ impl Actor {
                 self.shared.clone(),
                 self.events.clone(),
             ) {
-                Ok(browser) => self.browser = Some(browser),
+                Ok(mut browser) => {
+                    let last_url = self
+                        .shared
+                        .lock()
+                        .map(|shared| shared.state.url.clone())
+                        .unwrap_or_default();
+                    let restore = !last_url.is_empty() && last_url != "about:blank";
+                    if restore {
+                        let _ = browser.navigate(&last_url);
+                    }
+                    self.browser = Some(browser);
+                    if restore {
+                        self.after_navigation();
+                    }
+                }
                 Err(error) => {
                     self.set_status("crashed");
                     let _ = self.events.send(BrowserEvent::Error {
@@ -1798,6 +1927,10 @@ impl Actor {
                     self.persist();
                     return Ok(json!({"op": op, "stale": true, "error": value.get("error")}));
                 }
+                if value.get("skipped").and_then(Value::as_bool) == Some(true) {
+                    self.broadcast_edits();
+                    return Ok(json!({"op": op, "skipped": true}));
+                }
                 let mut shared = self
                     .shared
                     .lock()
@@ -1828,6 +1961,79 @@ impl Actor {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn tab_new(
+        &mut self,
+        url: Option<String>,
+        allow_private: bool,
+    ) -> std::result::Result<Value, String> {
+        let normalized = match url {
+            Some(raw) if !raw.trim().is_empty() => {
+                let allowed = self
+                    .shared
+                    .lock()
+                    .map(|shared| shared.allowed_private_origins.clone())
+                    .unwrap_or_default();
+                let parsed = validate_url_with_policy(&raw, allow_private, &allowed)
+                    .map_err(|error| error.to_string())?;
+                if allow_private && private_host(parsed.host_str().unwrap_or_default()) {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        let origin = crate::policy::origin(&parsed);
+                        if !shared.allowed_private_origins.contains(&origin) {
+                            shared.allowed_private_origins.push(origin);
+                        }
+                    }
+                }
+                Some(parsed.to_string())
+            }
+            _ => None,
+        };
+        self.with_browser(|browser| browser.new_tab(normalized.as_deref()))
+            .map_err(|error| error)
+    }
+
+    fn reapply_edits(&mut self) -> std::result::Result<Value, String> {
+        let ops: Vec<VisualOp> = {
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared
+                .journal
+                .ops
+                .iter()
+                .filter(|op| !matches!(op.status.as_str(), "applied" | "rejected" | "reverted"))
+                .cloned()
+                .collect()
+        };
+        let mut applied = 0;
+        let mut skipped = 0;
+        let mut stale = 0;
+        for op in ops {
+            let Ok(op_json) = serde_json::to_value(&op) else {
+                continue;
+            };
+            match self.with_browser(|browser| browser.apply_op(&op_json)) {
+                Ok(value) if value.get("skipped").and_then(Value::as_bool) == Some(true) => {
+                    skipped += 1;
+                }
+                Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    applied += 1;
+                }
+                _ => {
+                    stale += 1;
+                    if let Ok(mut shared) = self.shared.lock() {
+                        if let Some(existing) = shared.journal.find_op_mut(&op.id) {
+                            existing.status = "stale".to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        self.broadcast_edits();
+        self.persist();
+        Ok(json!({"applied": applied, "skipped": skipped, "stale": stale}))
     }
 
     fn undo_op(&mut self, op_id: &str) -> std::result::Result<Value, String> {
@@ -2450,6 +2656,35 @@ fn describe_op(op: &VisualOp) -> String {
             data.get("width").and_then(Value::as_f64).unwrap_or(0.0),
             data.get("height").and_then(Value::as_f64).unwrap_or(0.0)
         ),
+        "attr.set" => format!(
+            "{target} 属性 {} = {}",
+            data.get("name").and_then(Value::as_str).unwrap_or("?"),
+            data.get("value").and_then(Value::as_str).unwrap_or("")
+        ),
+        "attr.remove" => format!(
+            "{target} 移除属性 {}",
+            data.get("name").and_then(Value::as_str).unwrap_or("?")
+        ),
+        "class.toggle" => format!(
+            "{target} {} class {}",
+            if data.get("on").and_then(Value::as_bool).unwrap_or(true) {
+                "添加"
+            } else {
+                "移除"
+            },
+            data.get("name").and_then(Value::as_str).unwrap_or("?")
+        ),
+        "element.reorder" => format!(
+            "{target} {}",
+            match data.get("direction").and_then(Value::as_str) {
+                Some("up") => "上移",
+                Some("down") => "下移",
+                _ => "重排",
+            }
+        ),
+        "element.delete" => format!("{target} 删除"),
+        "element.duplicate" => format!("{target} 复制"),
+        "html.set" => format!("{target} 替换 HTML"),
         other => format!("{target} {other}"),
     }
 }

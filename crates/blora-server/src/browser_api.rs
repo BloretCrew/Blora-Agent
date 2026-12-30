@@ -268,6 +268,28 @@ async fn handle_client_text(
                 .to_owned();
             session.redo(op_id).await
         }
+        "edit.reapply" => session.reapply_edits().await,
+        "tab.new" => {
+            let url = value.get("url").and_then(Value::as_str).map(str::to_owned);
+            session.tab_new(url, true).await
+        }
+        "tab.switch" => {
+            let tab_id = value
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            session.tab_switch(tab_id).await
+        }
+        "tab.close" => {
+            let tab_id = value
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            session.tab_close(tab_id).await
+        }
+        "tab.list" => session.tab_list().await,
         "edits.send" => {
             let op_ids = value
                 .get("op_ids")

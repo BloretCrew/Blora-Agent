@@ -3,18 +3,20 @@
 
 //! Minimal synchronous CDP driver used by one browser-session actor thread.
 
+use crate::proxy::BrowserProxy;
 use crate::state::SessionShared;
 use crate::types::{BrowserEvent, BrowserState, Viewport};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use blora_types::{BloraError, Result};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tungstenite::stream::MaybeTlsStream;
@@ -32,6 +34,18 @@ struct RequestInfo {
     mime: Option<String>,
     from_cache: bool,
     from_service_worker: bool,
+    target_type: String,
+    target_id: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TabState {
+    target_id: String,
+    page_session: Option<String>,
+    frame_id: Option<String>,
+    runtime_ctx: Option<i64>,
+    url: String,
+    title: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +54,7 @@ struct DiagnosticsState {
     seq: u64,
     logs: Vec<Value>,
     network: Vec<Value>,
+    history: Vec<Value>,
     requests: HashMap<String, RequestInfo>,
 }
 
@@ -58,6 +73,10 @@ pub struct CdpBrowser {
     frame_seq: u64,
     dialogs: Vec<Value>,
     diagnostics: DiagnosticsState,
+    session_targets: HashMap<String, (String, String)>,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    proxy: Option<BrowserProxy>,
     user_data: PathBuf,
 }
 
@@ -73,11 +92,11 @@ impl CdpBrowser {
         let remote_url = std::env::var("BLORA_BROWSER_CDP")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        let (child, mut socket, remote) = if let Some(base) = remote_url {
+        let (child, mut socket, remote, proxy) = if let Some(base) = remote_url {
             let ws_url = remote_ws_url(base.trim())?;
             let (socket, _) = tungstenite::connect(ws_url)
                 .map_err(|err| BloraError::Exec(format!("browser websocket: {err}")))?;
-            (None, socket, true)
+            (None, socket, true, None)
         } else {
             let executable = find_browser().ok_or_else(|| {
                 BloraError::Other(
@@ -85,6 +104,7 @@ impl CdpBrowser {
                 )
             })?;
             std::fs::create_dir_all(&user_data).map_err(BloraError::exec)?;
+            let proxy = BrowserProxy::start(shared.clone())?;
             let mut command = Command::new(&executable);
             command
                 .arg("--headless=new")
@@ -97,6 +117,13 @@ impl CdpBrowser {
                 .arg("--disable-component-update")
                 .arg("--disable-domain-reliability")
                 .arg("--disable-client-side-phishing-detection")
+                .arg("--disable-dev-shm-usage")
+                .arg("--disable-crash-reporter")
+                .arg("--disable-breakpad")
+                .arg("--disable-background-networking")
+                .arg("--disable-notifications")
+                .arg("--deny-permission-prompts")
+                .arg("--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication")
                 .arg("--disable-quic")
                 .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
                 .arg("--remote-debugging-port=0")
@@ -109,14 +136,64 @@ impl CdpBrowser {
             if std::env::var("BLORA_BROWSER_NO_SANDBOX").is_ok() {
                 command.arg("--no-sandbox");
             }
-            let child = command
-                .spawn()
-                .map_err(|err| BloraError::Exec(format!("start browser: {err}")))?;
-            let (port, path) = read_devtools_port(&user_data, Duration::from_secs(15))?;
-            let url = format!("ws://127.0.0.1:{port}{path}");
-            let (socket, _) = tungstenite::connect(url)
-                .map_err(|err| BloraError::Exec(format!("browser websocket: {err}")))?;
-            (Some(child), socket, false)
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            if std::env::var("BLORA_BROWSER_DEBUG").is_ok() {
+                if let Ok(log) = std::fs::File::create(user_data.join("chrome.log")) {
+                    let log_err = log.try_clone().ok();
+                    command.stdout(Stdio::from(log));
+                    if let Some(log_err) = log_err {
+                        command.stderr(Stdio::from(log_err));
+                    }
+                }
+            }
+            let mut launched = None;
+            let mut last_error = None;
+            for attempt in 0..2 {
+                let _ = std::fs::remove_file(user_data.join("DevToolsActivePort"));
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        last_error = Some(BloraError::Exec(format!("start browser: {error}")));
+                        break;
+                    }
+                };
+                let port_path = match read_devtools_port(&user_data, Duration::from_secs(30)) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        terminate_child(&mut child);
+                        last_error = Some(error);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let (port, path) = port_path;
+                let url = format!("ws://127.0.0.1:{port}{path}");
+                match tungstenite::connect(url) {
+                    Ok((socket, _)) => {
+                        launched = Some((child, socket));
+                        break;
+                    }
+                    Err(error) => {
+                        terminate_child(&mut child);
+                        last_error = Some(BloraError::Exec(format!("browser websocket: {error}")));
+                        if attempt == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            let Some((child, socket)) = launched else {
+                return Err(last_error
+                    .unwrap_or_else(|| BloraError::Exec("browser failed to start".to_owned())));
+            };
+            (Some(child), socket, false, Some(proxy))
         };
         if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(8)));
@@ -136,6 +213,10 @@ impl CdpBrowser {
             frame_seq: 0,
             dialogs: Vec::new(),
             diagnostics: DiagnosticsState::default(),
+            session_targets: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            proxy,
             user_data,
         };
         let target =
@@ -153,7 +234,12 @@ impl CdpBrowser {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        browser.target_id = target_id;
+        browser.target_id = target_id.clone();
+        if let Some(session) = page_session.clone() {
+            browser
+                .session_targets
+                .insert(session, ("page".to_owned(), target_id));
+        }
         browser.page_session = page_session;
         browser.command("Page.enable", json!({}))?;
         browser.command("Runtime.enable", json!({}))?;
@@ -163,6 +249,15 @@ impl CdpBrowser {
             json!({"maxTotalBufferSize": 10_000_000, "maxResourceBufferSize": 5_000_000}),
         );
         let _ = browser.command("Performance.enable", json!({"timeDomain": "timeTicks"}));
+        let _ = browser.command_browser("Browser.setDownloadBehavior", json!({"behavior": "deny"}));
+        let _ = browser.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": vitals_script()}),
+        );
+        let _ = browser.command(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+        );
         if let Ok(tree) = browser.command("Page.getFrameTree", json!({})) {
             if let Some(id) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
                 browser.frame_id = Some(id.to_owned());
@@ -170,6 +265,9 @@ impl CdpBrowser {
         }
         browser.set_viewport(Viewport::default())?;
         browser.start_screencast()?;
+        let first = browser.current_tab();
+        browser.tabs.push(first);
+        browser.active_tab = 0;
         browser.refresh_state("ready")?;
         Ok(browser)
     }
@@ -201,6 +299,7 @@ impl CdpBrowser {
     }
 
     pub fn start_screencast(&mut self) -> Result<()> {
+        let _ = self.command("Page.stopScreencast", json!({}));
         self.command(
             "Page.startScreencast",
             json!({
@@ -275,8 +374,198 @@ impl CdpBrowser {
             }
             shared.state.viewport = self.viewport.clone();
         }
-        self.publish_state();
+        self.sync_tabs_state();
         Ok(())
+    }
+
+    fn current_tab(&self) -> TabState {
+        let (url, title) = self
+            .shared
+            .lock()
+            .map(|shared| (shared.state.url.clone(), shared.state.title.clone()))
+            .unwrap_or_default();
+        TabState {
+            target_id: self.target_id.clone(),
+            page_session: self.page_session.clone(),
+            frame_id: self.frame_id.clone(),
+            runtime_ctx: self.runtime_ctx,
+            url,
+            title,
+        }
+    }
+
+    fn sync_tabs_state(&mut self) {
+        let current = self.current_tab();
+        if self.tabs.is_empty() {
+            self.tabs.push(current);
+            self.active_tab = 0;
+        } else if self.active_tab < self.tabs.len() {
+            self.tabs[self.active_tab] = current;
+        }
+        let values: Vec<Value> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                json!({
+                    "tab_id": tab.target_id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "active": index == self.active_tab,
+                })
+            })
+            .collect();
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.state.tabs = values;
+            let _ = self.events.send(BrowserEvent::State {
+                state: shared.state.clone(),
+            });
+        }
+    }
+
+    fn enable_new_page_session(&mut self) -> Result<()> {
+        self.command("Page.enable", json!({}))?;
+        self.command("Runtime.enable", json!({}))?;
+        let _ = self.command("Log.enable", json!({}));
+        let _ = self.command(
+            "Network.enable",
+            json!({"maxTotalBufferSize": 10_000_000, "maxResourceBufferSize": 5_000_000}),
+        );
+        let _ = self.command("Performance.enable", json!({"timeDomain": "timeTicks"}));
+        let _ = self.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": vitals_script()}),
+        );
+        let _ = self.command(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+        );
+        if let Ok(tree) = self.command("Page.getFrameTree", json!({})) {
+            if let Some(id) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                self.frame_id = Some(id.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new_tab(&mut self, url: Option<&str>) -> Result<Value> {
+        self.sync_tabs_state();
+        let target = self.command_browser("Target.createTarget", json!({"url": "about:blank"}))?;
+        let target_id = target
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BloraError::Other("browser target missing".to_owned()))?
+            .to_owned();
+        let attached = self.command_browser(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )?;
+        let page_session = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.target_id = target_id.clone();
+        if let Some(session) = page_session.clone() {
+            self.session_targets
+                .insert(session.clone(), ("page".to_owned(), target_id.clone()));
+        }
+        self.page_session = page_session;
+        self.frame_id = None;
+        self.runtime_ctx = None;
+        self.tabs.push(TabState {
+            target_id: target_id.clone(),
+            ..TabState::default()
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.enable_new_page_session()?;
+        self.set_viewport(self.viewport.clone())?;
+        self.start_screencast()?;
+        if let Some(url) = url {
+            self.navigate(url)?;
+        } else {
+            self.refresh_state("ready")?;
+        }
+        let new_tab = self.current_tab();
+        self.tabs[self.active_tab] = new_tab;
+        self.sync_tabs_state();
+        Ok(json!({"tab_id": target_id, "tabs": self.tabs_value()}))
+    }
+
+    pub fn switch_tab(&mut self, tab_id: &str) -> Result<Value> {
+        self.sync_tabs_state();
+        let Some(index) = self.tabs.iter().position(|tab| tab.target_id == tab_id) else {
+            return Err(BloraError::Other(format!("tab not found: {tab_id}")));
+        };
+        if index == self.active_tab {
+            return Ok(json!({"tab_id": tab_id, "tabs": self.tabs_value()}));
+        }
+        let tab = self.tabs[index].clone();
+        self.target_id = tab.target_id.clone();
+        self.page_session = tab.page_session.clone();
+        self.frame_id = tab.frame_id.clone();
+        self.runtime_ctx = tab.runtime_ctx;
+        if let Some(session) = tab.page_session.clone() {
+            self.session_targets
+                .insert(session, ("page".to_owned(), tab.target_id.clone()));
+        }
+        let _ = self.command_browser("Target.activateTarget", json!({"targetId": tab.target_id}));
+        self.active_tab = index;
+        self.start_screencast()?;
+        self.refresh_state("ready")?;
+        Ok(json!({"tab_id": tab_id, "tabs": self.tabs_value()}))
+    }
+
+    pub fn close_tab(&mut self, tab_id: &str) -> Result<Value> {
+        self.sync_tabs_state();
+        if self.tabs.len() <= 1 {
+            return Err(BloraError::Other(
+                "cannot close the last browser tab".to_owned(),
+            ));
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.target_id == tab_id) else {
+            return Err(BloraError::Other(format!("tab not found: {tab_id}")));
+        };
+        if index == self.active_tab {
+            let next = if index + 1 < self.tabs.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            let next_id = self.tabs[next].target_id.clone();
+            self.switch_tab(&next_id)?;
+        }
+        let closing = self.tabs[index].clone();
+        let _ = self.command_browser("Target.closeTarget", json!({"targetId": tab_id}));
+        self.tabs.retain(|tab| tab.target_id != tab_id);
+        if let Some(session) = closing.page_session {
+            self.session_targets.remove(&session);
+        }
+        if let Some(active) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.target_id == self.target_id)
+        {
+            self.active_tab = active;
+        } else if !self.tabs.is_empty() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.sync_tabs_state();
+        Ok(json!({"closed": tab_id, "tabs": self.tabs_value()}))
+    }
+
+    pub fn tabs_value(&self) -> Vec<Value> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                json!({
+                    "tab_id": tab.target_id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "active": index == self.active_tab,
+                })
+            })
+            .collect()
     }
 
     pub fn publish_state(&self) {
@@ -480,7 +769,55 @@ impl CdpBrowser {
         serde_json::from_str(&text).map_err(|err| BloraError::Other(format!("source hint: {err}")))
     }
 
+    fn event_target(&self, value: &Value) -> (String, String) {
+        let session = value.get("sessionId").and_then(Value::as_str);
+        if let Some(session) = session {
+            if let Some((kind, target)) = self.session_targets.get(session) {
+                return (kind.clone(), target.clone());
+            }
+            return ("child".to_owned(), session.to_owned());
+        }
+        ("page".to_owned(), self.target_id.clone())
+    }
+
+    fn send_only_to(&mut self, session: &str, method: &str, params: Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+            "sessionId": session,
+        });
+        let _ = self.socket.send(Message::Text(payload.to_string().into()));
+    }
+
     fn reset_diagnostics(&mut self, reason: &str) {
+        if !self.diagnostics.logs.is_empty() || !self.diagnostics.network.is_empty() {
+            let url = self
+                .shared
+                .lock()
+                .map(|shared| shared.state.url.clone())
+                .unwrap_or_default();
+            let summary = json!({
+                "epoch": self.diagnostics.epoch,
+                "reason": reason,
+                "url": url,
+                "logs": self.diagnostics.logs.len(),
+                "errors": self.diagnostics.logs.iter().filter(|entry| {
+                    matches!(entry.get("level").and_then(Value::as_str), Some("error" | "warn"))
+                }).count(),
+                "network": self.diagnostics.network.len(),
+                "failures": self.diagnostics.network.iter().filter(|entry| {
+                    entry.get("failed").and_then(Value::as_bool) == Some(true)
+                }).count(),
+            });
+            self.diagnostics.history.push(summary);
+            if self.diagnostics.history.len() > 20 {
+                let overflow = self.diagnostics.history.len() - 20;
+                self.diagnostics.history.drain(0..overflow);
+            }
+        }
         self.diagnostics.epoch += 1;
         self.diagnostics.logs.clear();
         self.diagnostics.network.clear();
@@ -502,6 +839,16 @@ impl CdpBrowser {
     }
 
     fn push_log(&mut self, mut entry: Value) {
+        if let Some(object) = entry.as_object_mut() {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                let redacted = redact_text(text);
+                object.insert("text".to_owned(), json!(redacted));
+            }
+            if let Some(url) = object.get("url").and_then(Value::as_str) {
+                let redacted = redact_url(url);
+                object.insert("url".to_owned(), json!(redacted));
+            }
+        }
         let seq = self.next_diag_seq();
         let epoch = self.diagnostics.epoch;
         if let Some(object) = entry.as_object_mut() {
@@ -585,6 +932,7 @@ impl CdpBrowser {
             "epoch": self.diagnostics.epoch,
             "url": page.get("url").cloned().unwrap_or(Value::Null),
             "title": page.get("title").cloned().unwrap_or(Value::Null),
+            "history": self.diagnostics.history,
             "counts": {
                 "logs": self.diagnostics.logs.len(),
                 "network": self.diagnostics.network.len(),
@@ -659,10 +1007,16 @@ impl CdpBrowser {
         let layout = self
             .command("Page.getLayoutMetrics", json!({}))
             .unwrap_or(Value::Null);
+        let vitals = self
+            .evaluate_main("JSON.stringify(window.__bloraVitals || null)")
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or(Value::Null);
         Ok(json!({
             "metrics": Value::Object(metrics_map),
             "timings": timings,
             "layout": layout,
+            "vitals": vitals,
         }))
     }
 
@@ -922,8 +1276,10 @@ impl CdpBrowser {
     pub fn shutdown(&mut self) {
         self.stop_screencast();
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(child);
+        }
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.shutdown();
         }
         if !self.remote {
             let _ = std::fs::remove_dir_all(&self.user_data);
@@ -1027,8 +1383,64 @@ impl CdpBrowser {
             .unwrap_or_default()
             .to_owned();
         let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let (target_type, target_id) = self.event_target(&value);
+        let session_key = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         match method.as_str() {
+            "Target.attachedToTarget" => {
+                let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let info = params.get("targetInfo").cloned().unwrap_or(Value::Null);
+                let kind = info
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("child")
+                    .to_owned();
+                let target = info
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(session_id)
+                    .to_owned();
+                self.session_targets
+                    .insert(session_id.to_owned(), (kind.clone(), target));
+                if matches!(
+                    kind.as_str(),
+                    "page" | "iframe" | "worker" | "service_worker" | "shared_worker"
+                ) {
+                    self.send_only_to(session_id, "Runtime.enable", json!({}));
+                    self.send_only_to(session_id, "Log.enable", json!({}));
+                    self.send_only_to(
+                        session_id,
+                        "Network.enable",
+                        json!({"maxTotalBufferSize": 10_000_000, "maxResourceBufferSize": 5_000_000}),
+                    );
+                    if params.get("waitingForDebugger").and_then(Value::as_bool) == Some(true) {
+                        self.send_only_to(session_id, "Runtime.runIfWaitingForDebugger", json!({}));
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
+                    self.session_targets.remove(session_id);
+                }
+            }
             "Page.screencastFrame" => {
+                if !session_key.is_empty()
+                    && Some(session_key.as_str()) != self.page_session.as_deref()
+                {
+                    if let Some(frame_id) = params.get("sessionId").and_then(Value::as_i64) {
+                        self.send_only_to(
+                            &session_key,
+                            "Page.screencastFrameAck",
+                            json!({"sessionId": frame_id}),
+                        );
+                    }
+                    return;
+                }
                 if let Some(session_id) = params.get("sessionId").and_then(Value::as_i64) {
                     let _ =
                         self.send_only("Page.screencastFrameAck", json!({"sessionId": session_id}));
@@ -1075,10 +1487,8 @@ impl CdpBrowser {
                                 shared.state.status = "ready".to_owned();
                             }
                         }
-                        let _ = self.events.send(BrowserEvent::State {
-                            state: shared.state.clone(),
-                        });
                     }
+                    self.sync_tabs_state();
                 }
             }
             "Runtime.executionContextsCleared" => {
@@ -1148,6 +1558,8 @@ impl CdpBrowser {
                     "url": url,
                     "line": line,
                     "column": column,
+                    "target_type": target_type,
+                    "target_id": target_id,
                 });
                 self.push_log(entry);
             }
@@ -1190,6 +1602,8 @@ impl CdpBrowser {
                     "line": line,
                     "column": column,
                     "stack": stack,
+                    "target_type": target_type,
+                    "target_id": target_id,
                 });
                 self.push_log(entry);
             }
@@ -1221,6 +1635,8 @@ impl CdpBrowser {
                     "line": line,
                     "column": column,
                     "stack": stack,
+                    "target_type": target_type,
+                    "target_id": target_id,
                 });
                 self.push_log(log);
             }
@@ -1253,8 +1669,9 @@ impl CdpBrowser {
                 if self.diagnostics.requests.len() > 500 {
                     self.diagnostics.requests.clear();
                 }
+                let key = request_key(&session_key, &request_id);
                 self.diagnostics.requests.insert(
-                    request_id,
+                    key,
                     RequestInfo {
                         url,
                         method,
@@ -1264,6 +1681,8 @@ impl CdpBrowser {
                         mime: None,
                         from_cache: false,
                         from_service_worker: false,
+                        target_type: target_type.clone(),
+                        target_id: target_id.clone(),
                     },
                 );
             }
@@ -1290,14 +1709,15 @@ impl CdpBrowser {
                     .get("url")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if let Some(info) = self.diagnostics.requests.get_mut(request_id) {
+                let key = request_key(&session_key, request_id);
+                if let Some(info) = self.diagnostics.requests.get_mut(&key) {
                     info.status = status;
                     info.mime = mime;
                     info.from_cache = from_cache;
                     info.from_service_worker = from_sw;
                 } else if let Some(url) = response_url {
                     self.diagnostics.requests.insert(
-                        request_id.to_owned(),
+                        key,
                         RequestInfo {
                             url,
                             method: "GET".to_owned(),
@@ -1311,6 +1731,8 @@ impl CdpBrowser {
                             mime,
                             from_cache,
                             from_service_worker: from_sw,
+                            target_type: target_type.clone(),
+                            target_id: target_id.clone(),
                         },
                     );
                 }
@@ -1328,7 +1750,8 @@ impl CdpBrowser {
                     .get("encodedDataLength")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0) as i64;
-                if let Some(info) = self.diagnostics.requests.remove(request_id) {
+                let key = request_key(&session_key, request_id);
+                if let Some(info) = self.diagnostics.requests.remove(&key) {
                     let duration_ms = if info.start > 0.0 && timestamp > info.start {
                         (timestamp - info.start) * 1000.0
                     } else {
@@ -1346,6 +1769,8 @@ impl CdpBrowser {
                         "from_cache": info.from_cache,
                         "from_service_worker": info.from_service_worker,
                         "failed": false,
+                        "target_type": info.target_type,
+                        "target_id": info.target_id,
                     });
                     self.push_network(entry);
                     if info.status.is_some_and(|status| status >= 400) {
@@ -1356,6 +1781,8 @@ impl CdpBrowser {
                             "source": "network",
                             "url": info.url,
                             "status": info.status,
+                            "target_type": info.target_type,
+                            "target_id": info.target_id,
                         });
                         self.push_log(log);
                     }
@@ -1383,10 +1810,11 @@ impl CdpBrowser {
                     .get("blockedReason")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let key = request_key(&session_key, request_id);
                 let info = self
                     .diagnostics
                     .requests
-                    .remove(request_id)
+                    .remove(&key)
                     .unwrap_or_else(|| RequestInfo {
                         url: String::new(),
                         method: "GET".to_owned(),
@@ -1400,6 +1828,8 @@ impl CdpBrowser {
                         mime: None,
                         from_cache: false,
                         from_service_worker: false,
+                        target_type: target_type.clone(),
+                        target_id: target_id.clone(),
                     });
                 let duration_ms = if info.start > 0.0 && timestamp > info.start {
                     (timestamp - info.start) * 1000.0
@@ -1419,6 +1849,8 @@ impl CdpBrowser {
                     "canceled": canceled,
                     "error": error_text,
                     "blocked_reason": blocked,
+                    "target_type": info.target_type,
+                    "target_id": info.target_id,
                 });
                 self.push_network(entry);
                 let text = if let Some(blocked) = &blocked {
@@ -1436,6 +1868,8 @@ impl CdpBrowser {
                     "source": "network",
                     "url": info.url,
                     "error": error_text,
+                    "target_type": info.target_type,
+                    "target_id": info.target_id,
                 });
                 self.push_log(log);
             }
@@ -1447,9 +1881,24 @@ impl CdpBrowser {
 impl Drop for CdpBrowser {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
+            terminate_child(child);
         }
     }
+}
+
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn remote_ws_url(base: &str) -> Result<String> {
@@ -1620,6 +2069,83 @@ fn key_to_code(key: &str) -> String {
     }
 }
 
+fn request_key(session: &str, request_id: &str) -> String {
+    format!("{session}:{request_id}")
+}
+
+fn sensitive_text_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"(?i)(\b(?:token|password|passwd|secret|authorization|api[_-]?key|cookie)\b\s*[:=]\s*)([^\s,&;]+)",
+        )
+        .expect("sensitive text regex")
+    })
+}
+
+fn bearer_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+").expect("bearer regex"))
+}
+
+fn url_secret_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?i)([?&](?:token|password|passwd|secret|api[_-]?key|code|key)=)[^&\s#]+")
+            .expect("url secret regex")
+    })
+}
+
+fn redact_text(text: &str) -> String {
+    let text = bearer_regex().replace_all(text, "${1}[redacted]");
+    sensitive_text_regex()
+        .replace_all(&text, "${1}[redacted]")
+        .into_owned()
+}
+
+fn redact_url(url: &str) -> String {
+    url_secret_regex()
+        .replace_all(url, "${1}[redacted]")
+        .into_owned()
+}
+
+fn vitals_script() -> &'static str {
+    r#"(() => {
+      if (window.__bloraVitals) return;
+      const state = { lcp: null, cls: 0, longTasks: [], inp: null, fid: null };
+      window.__bloraVitals = state;
+      const observe = (type, handler) => {
+        try {
+          new PerformanceObserver(list => handler(list.getEntries())).observe({ type, buffered: true });
+        } catch (_) {}
+      };
+      observe('largest-contentful-paint', entries => {
+        const last = entries[entries.length - 1];
+        if (last) state.lcp = { value: last.startTime, size: last.size || 0, url: last.url || '' };
+      });
+      observe('layout-shift', entries => {
+        for (const entry of entries) {
+          if (!entry.hadRecentInput) state.cls += entry.value || 0;
+        }
+      });
+      observe('longtask', entries => {
+        for (const entry of entries) {
+          state.longTasks.push({ start: entry.startTime, duration: entry.duration });
+          if (state.longTasks.length > 30) state.longTasks.shift();
+        }
+      });
+      observe('event', entries => {
+        for (const entry of entries) {
+          if (entry.interactionId && entry.duration > (state.inp || 0)) state.inp = entry.duration;
+        }
+      });
+      observe('first-input', entries => {
+        const entry = entries[0];
+        if (entry) state.fid = entry.processingStart - entry.startTime;
+      });
+    })()"#
+}
+
 fn tail_values(mut values: Vec<Value>, limit: usize) -> Vec<Value> {
     if values.len() > limit {
         let overflow = values.len() - limit;
@@ -1707,5 +2233,22 @@ fn event_location(value: &Value) -> (Option<String>, Option<i64>, Option<i64>) {
 pub fn update_state<F: FnOnce(&mut BrowserState)>(shared: &Arc<Mutex<SessionShared>>, update: F) {
     if let Ok(mut guard) = shared.lock() {
         update(&mut guard.state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{redact_text, redact_url};
+
+    #[test]
+    fn redacts_sensitive_console_and_url_values() {
+        let text = redact_text("password=hunter2 Authorization: Bearer abc.def token=xyz");
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("abc.def"));
+        assert!(!text.contains("xyz"));
+        assert!(text.contains("[redacted]"));
+        let url = redact_url("https://example.com/?token=secret&ok=1");
+        assert!(!url.contains("secret"));
+        assert!(url.contains("ok=1"));
     }
 }

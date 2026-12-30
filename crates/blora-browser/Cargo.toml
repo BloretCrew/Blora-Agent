@@ -9,6 +9,7 @@ description = "Shared CDP browser sessions and visual editing for Blora Agent."
 
 [dependencies]
 base64.workspace = true
+regex.workspace = true
 blora-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

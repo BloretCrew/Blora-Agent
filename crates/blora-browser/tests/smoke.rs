@@ -67,6 +67,7 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
         return;
     }
     let (url, stop) = fixture_server();
+    let (private_url, private_stop) = fixture_server();
     let workspace = tempfile::tempdir().expect("tempdir");
     let session_id = format!(
         "smoke-{}-{}",
@@ -79,6 +80,80 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     let session = service().for_session(&session_id, workspace.path());
     let opened = session.open(&url, true).await.expect("open fixture");
     assert!(opened.get("url").is_some(), "{opened}");
+    let blocked = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(format!(
+                "fetch(\"{private_url}\").then(() => \"allowed\").catch(() => \"blocked\")"
+            )),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("subresource policy")
+    .text;
+    assert!(
+        blocked.contains("blocked"),
+        "proxy should block unlisted private origin: {blocked}"
+    );
+    let initial_tabs = run_tool(
+        &session,
+        BrowserRequest {
+            action: "tab".to_owned(),
+            params: Some(json!({"op": "list"})),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("tab list")
+    .text;
+    let initial_tabs: serde_json::Value = serde_json::from_str(&initial_tabs).expect("tabs json");
+    assert_eq!(initial_tabs.as_array().map(Vec::len), Some(1));
+    let original_tab = initial_tabs[0]["tab_id"]
+        .as_str()
+        .expect("original tab id")
+        .to_owned();
+    let created = run_tool(
+        &session,
+        BrowserRequest {
+            action: "tab".to_owned(),
+            params: Some(json!({"op": "new", "url": url})),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("tab new")
+    .text;
+    let created: serde_json::Value = serde_json::from_str(&created).expect("new tab json");
+    assert_eq!(created["tabs"].as_array().map(Vec::len), Some(2));
+    let new_tab = created["tab_id"].as_str().expect("new tab id").to_owned();
+    run_tool(
+        &session,
+        BrowserRequest {
+            action: "tab".to_owned(),
+            params: Some(json!({"op": "switch", "tab_id": original_tab})),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("tab switch");
+    let switched = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some("location.href".to_owned()),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("tab url")
+    .text;
+    assert!(switched.contains(&url), "{switched}");
+    run_tool(
+        &session,
+        BrowserRequest {
+            action: "tab".to_owned(),
+            params: Some(json!({"op": "close", "tab_id": new_tab})),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("tab close");
 
     let snapshot = run_tool(
         &session,
@@ -185,6 +260,39 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     .text;
     assert!(color.contains("37"), "expected original blue, got {color}");
 
+    let attr_op = session
+        .apply_op(VisualOp {
+            id: String::new(),
+            seq: 0,
+            page_key: String::new(),
+            actor: "human".to_owned(),
+            created_at: 0,
+            kind: "attr.set".to_owned(),
+            target: locator_from(&descriptor),
+            data: json!({"name": "data-test-attr", "value": "ok"}),
+            before: serde_json::Value::Null,
+            after: serde_json::Value::Null,
+            status: "draft".to_owned(),
+            note: None,
+            source_hint: None,
+        })
+        .await
+        .expect("apply attr op");
+    assert_eq!(attr_op["op"]["status"], "draft");
+    let attr = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                "document.getElementById('login').getAttribute('data-test-attr')".to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("attr value")
+    .text;
+    assert!(attr.contains("ok"), "{attr}");
+
     let applied = session
         .apply_op(VisualOp {
             id: String::new(),
@@ -249,6 +357,96 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
         "ack should clear preview patch, got {color}"
     );
 
+    let scoped = session
+        .apply_op(VisualOp {
+            id: String::new(),
+            seq: 0,
+            page_key: String::new(),
+            actor: "human".to_owned(),
+            created_at: 0,
+            kind: "style.set".to_owned(),
+            target: locator_from(&descriptor),
+            data: json!({
+                "property": "background-color",
+                "value": "rgb(16, 185, 129)",
+                "scope": "current",
+                "viewport_width": 1280
+            }),
+            before: serde_json::Value::Null,
+            after: serde_json::Value::Null,
+            status: "draft".to_owned(),
+            note: None,
+            source_hint: None,
+        })
+        .await
+        .expect("apply scoped op");
+    assert_eq!(scoped["op"]["status"], "draft");
+    let color = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                "getComputedStyle(document.getElementById('login')).backgroundColor".to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("scoped color")
+    .text;
+    assert!(color.contains("16"), "{color}");
+    session
+        .set_viewport(blora_browser::Viewport {
+            width: 800,
+            height: 600,
+            device_scale: 1.0,
+            mobile: false,
+        })
+        .await
+        .expect("narrow viewport");
+    session.reapply_edits().await.expect("reapply narrow");
+    let color = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                "getComputedStyle(document.getElementById('login')).backgroundColor".to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("narrow color")
+    .text;
+    assert!(
+        color.contains("37"),
+        "scoped patch should skip narrow viewport: {color}"
+    );
+    session
+        .set_viewport(blora_browser::Viewport {
+            width: 1280,
+            height: 800,
+            device_scale: 1.0,
+            mobile: false,
+        })
+        .await
+        .expect("restore viewport");
+    session.reapply_edits().await.expect("reapply wide");
+    let color = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                "getComputedStyle(document.getElementById('login')).backgroundColor".to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("wide color")
+    .text;
+    assert!(
+        color.contains("16"),
+        "scoped patch should apply at original viewport: {color}"
+    );
+
     let screenshot = run_tool(
         &session,
         BrowserRequest {
@@ -263,12 +461,30 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     let text = trace.to_string();
     assert!(text.contains("click") || text.contains("点击"), "{text}");
 
-    run_tool(&session, BrowserRequest {
+    run_tool(
+        &session,
+        BrowserRequest {
             action: "evaluate".to_owned(),
-            expression: Some("console.log('hello-log'); console.error('hello-error'); setTimeout(() => { throw new Error('boom-exception'); }, 0); fetch('/missing').then(r => r.status)".to_owned()),
+            expression: Some(
+                r#"console.log('hello-log'); console.log('token=abc123'); console.error('hello-error'); setTimeout(() => { throw new Error('boom-exception'); }, 0); fetch('/missing').then(r => r.status)"#
+                    .to_owned(),
+            ),
             ..BrowserRequest::default()
-        })
-        .expect("emit diagnostics");
+        },
+    )
+    .expect("emit diagnostics");
+    run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                r#"(() => { const f = document.createElement('iframe'); f.srcdoc = "<script>console.log('iframe-log');setTimeout(function(){throw new Error('iframe-boom')},0)<\/script>"; document.body.appendChild(f); return 'ok'; })()"#
+                    .to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("emit iframe diagnostics");
     std::thread::sleep(Duration::from_millis(500));
     let console = run_tool(
         &session,
@@ -284,6 +500,11 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     assert!(console.contains("hello-error"), "{console}");
     assert!(console.contains("boom-exception"), "{console}");
     assert!(console.contains("404"), "{console}");
+    assert!(console.contains("[redacted]"), "{console}");
+    assert!(!console.contains("abc123"), "{console}");
+    assert!(console.contains("iframe-log"), "{console}");
+    assert!(console.contains("iframe-boom"), "{console}");
+    assert!(console.contains("iframe"), "{console}");
     let parsed: serde_json::Value = serde_json::from_str(&console).expect("console json");
     assert!(
         parsed["logs"]
@@ -337,4 +558,5 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
 
     session.close().await.expect("close");
     stop.store(true, Ordering::SeqCst);
+    private_stop.store(true, Ordering::SeqCst);
 }

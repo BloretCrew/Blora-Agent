@@ -503,6 +503,7 @@ version = "27.0.0-beta.5"
 dependencies = [
  "base64 0.22.1",
  "blora-types",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

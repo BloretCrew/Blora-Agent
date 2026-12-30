@@ -175,6 +175,16 @@ async function main() {
       fs.writeFileSync(SCREENSHOT, Buffer.from(shot.data, 'base64'));
     }
 
+    // Focus mode reveals the inspector with attribute and class editing.
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-toolbar button[title="展开/还原"]').click()`);
+    await waitFor(cdp, sessionId, 'document.body.classList.contains("ba-br-focus")', 10000);
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-tabs [data-tab="element"]').click()`);
+    await waitFor(cdp, sessionId, '!!document.querySelector(".ba-br-attr-row")', 10000);
+    const inspectorText = await evaluate(cdp, sessionId, `document.querySelector('.ba-br-inspector').textContent`);
+    assert.match(inspectorText, /Class/);
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-toolbar button[title="展开/还原"]').click()`);
+    await waitFor(cdp, sessionId, '!document.body.classList.contains("ba-br-focus")', 10000);
+
     // Console diagnostics tab shows page logs, errors, and performance summary.
     await evaluate(cdp, sessionId, `document.querySelector('.ba-br-dock-tabs [data-tab="console"]').click()`);
     await waitFor(cdp, sessionId, '!!document.querySelector(".ba-br-console-row")', 15000);
@@ -182,6 +192,14 @@ async function main() {
     assert.match(consoleText, /fixture-loaded|404/);
     const perfText = await evaluate(cdp, sessionId, `document.querySelector('.ba-br-perf')?.textContent || ''`);
     assert.ok(perfText.length > 0, 'performance summary missing');
+
+    // Multi-tab bar: create a tab, switch back, close the extra tab.
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-tab-add').click()`);
+    await waitFor(cdp, sessionId, 'document.querySelectorAll(".ba-br-tab").length === 2', 15000);
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-tab:not(.is-active) .ba-br-tab-main').click()`);
+    await waitFor(cdp, sessionId, `document.querySelector('.ba-br-tab.is-active .ba-br-tab-main')?.textContent.includes('Fixture')`, 15000);
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-tab:not(.is-active) .ba-br-tab-close').click()`);
+    await waitFor(cdp, sessionId, 'document.querySelectorAll(".ba-br-tab").length === 1', 15000);
 
     // Send the draft edit bundle to the agent (message delivery may fail without a model).
     await evaluate(cdp, sessionId, `document.querySelector('.ba-br-send').click()`);
