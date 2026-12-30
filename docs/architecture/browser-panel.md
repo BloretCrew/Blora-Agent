@@ -55,6 +55,12 @@ flowchart LR
 - 页面文本、元素描述、轨迹摘要、控制台/错误文本和源码提示按不可信字符串渲染，使用 `textContent`；日志与网络缓冲有上限并在导航时清空。
 - 单会话编辑日志最多 500 条、轨迹最多 200 条；空闲 15 分钟关闭 Chromium。
 
+## 测试与门禁
+
+- `scripts/check-browser-panel.sh` 运行 `cargo test -p blora-browser --locked`、`cargo test -p blora-tools --lib --locked` 和 `web/ba-browser-geometry.test.js`；没有 Chrome/Chromium 时明确跳过 CDP 测试。
+- `.github/workflows/ci.yml` 的 `browser-panel` job 调用该脚本；设置 `BLORA_BROWSER_E2E=1` 时追加完整 UI 端到端脚本。
+- 手动端到端验证使用 `scripts/web-browser-panel-e2e.cjs`，需要运行中的 Blora Web 服务、fixture 服务和 Chrome 调试端点。
+
 ## 已知边界
 
 - v1 编辑主文档 DOM；跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改由 Agent 改源码。

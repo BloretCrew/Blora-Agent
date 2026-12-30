@@ -141,13 +141,11 @@ impl CdpBrowser {
                 use std::os::unix::process::CommandExt;
                 command.process_group(0);
             }
-            if std::env::var("BLORA_BROWSER_DEBUG").is_ok() {
-                if let Ok(log) = std::fs::File::create(user_data.join("chrome.log")) {
-                    let log_err = log.try_clone().ok();
-                    command.stdout(Stdio::from(log));
-                    if let Some(log_err) = log_err {
-                        command.stderr(Stdio::from(log_err));
-                    }
+            if let Ok(log) = std::fs::File::create(user_data.join("chrome.log")) {
+                let log_err = log.try_clone().ok();
+                command.stdout(Stdio::from(log));
+                if let Some(log_err) = log_err {
+                    command.stderr(Stdio::from(log_err));
                 }
             }
             let mut launched = None;
@@ -450,6 +448,11 @@ impl CdpBrowser {
 
     pub fn new_tab(&mut self, url: Option<&str>) -> Result<Value> {
         self.sync_tabs_state();
+        if self.tabs.len() >= 8 {
+            return Err(BloraError::Other(
+                "browser tab limit reached (8)".to_owned(),
+            ));
+        }
         let target = self.command_browser("Target.createTarget", json!({"url": "about:blank"}))?;
         let target_id = target
             .get("targetId")

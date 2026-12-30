@@ -48,6 +48,23 @@ jobs:
           fi
           exit "$status"
 
+  browser-panel:
+    name: Browser panel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run browser panel checks
+        shell: bash
+        run: bash scripts/check-browser-panel.sh
+
   connector:
     name: Connector CLI
     runs-on: ubuntu-latest
