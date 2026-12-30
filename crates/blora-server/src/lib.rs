@@ -36,14 +36,14 @@ mod session_json;
 mod session_lifecycle_api;
 mod session_runs;
 mod system_api;
-mod update_api;
-mod update_scheduler;
 mod tasks_api;
 mod teams_api;
 #[cfg(unix)]
 mod terminal_api;
 #[cfg(unix)]
 mod terminal_core;
+mod update_api;
+mod update_scheduler;
 pub(crate) use session_collection::CreateBody;
 use session_collection::{create_session, list_sessions};
 use session_events::session_event_history;

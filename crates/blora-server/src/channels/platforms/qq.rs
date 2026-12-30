@@ -2007,7 +2007,10 @@ impl QqPermissionTracker {
             let (status, detail) = if group.join_request_seen || is_admin {
                 (
                     ChannelPermissionStatus::Available,
-                    Some(format!("机器人角色：{}", role_label(group.member_role.as_deref()))),
+                    Some(format!(
+                        "机器人角色：{}",
+                        role_label(group.member_role.as_deref())
+                    )),
                 )
             } else if group.member_role.is_some() {
                 (
@@ -2209,10 +2212,7 @@ impl QqShared {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let (platform, groups) = {
-            let tracker = self
-                .permissions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let tracker = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
             (tracker.snapshot(&neg), tracker.group_snapshot())
         };
         cb(platform, groups);
@@ -2220,10 +2220,7 @@ impl QqShared {
 
     fn update_permissions(&self, f: impl FnOnce(&mut QqPermissionTracker)) {
         {
-            let mut tracker = self
-                .permissions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut tracker);
         }
         self.publish_permissions();
@@ -2802,8 +2799,8 @@ fn run_ws_session_blocking(
                             "GROUP_BOT_RECV_SCOPE_CHANGE" => {
                                 let group_openid =
                                     nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
-                                let recv_msg_setting = nonempty_str(&d, "recv_msg_setting")
-                                    .map(str::to_owned);
+                                let recv_msg_setting =
+                                    nonempty_str(&d, "recv_msg_setting").map(str::to_owned);
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
@@ -2891,8 +2888,7 @@ fn run_ws_session_blocking(
                                     nonempty_str(&d, "group_openid").unwrap_or("").to_owned();
                                 let member_role =
                                     nonempty_str(&d, "member_role").map(str::to_owned);
-                                let admin_permissions =
-                                    parse_admin_permissions_snapshot(&d);
+                                let admin_permissions = parse_admin_permissions_snapshot(&d);
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
@@ -3883,12 +3879,13 @@ fn post_message_rich(
                         } else {
                             name.clone()
                         };
-                        let sent = upload_qq_media(api, shared, kind, path, 4, &bytes, &resolved_name)
-                            .and_then(|file_info| {
-                                send_media_message(
-                                    api, shared, kind, path, &file_info, anchor, limit,
-                                )
-                            });
+                        let sent =
+                            upload_qq_media(api, shared, kind, path, 4, &bytes, &resolved_name)
+                                .and_then(|file_info| {
+                                    send_media_message(
+                                        api, shared, kind, path, &file_info, anchor, limit,
+                                    )
+                                });
                         match sent {
                             Ok(source) => {
                                 merge_receipt(&mut receipt, source);
@@ -4791,10 +4788,15 @@ mod tests {
 
         let groups = tracker.group_snapshot();
         let g1 = &groups["G1"];
-        assert!(g1.iter().any(|p| p.label == "移除群成员"
-            && p.status == ChannelPermissionStatus::Available));
-        assert!(g1.iter().any(|p| p.label == "撤回他人消息"
-            && p.status == ChannelPermissionStatus::Unavailable));
+        assert!(
+            g1.iter()
+                .any(|p| p.label == "移除群成员" && p.status == ChannelPermissionStatus::Available)
+        );
+        assert!(
+            g1.iter()
+                .any(|p| p.label == "撤回他人消息"
+                    && p.status == ChannelPermissionStatus::Unavailable)
+        );
     }
 
     #[test]
@@ -4811,6 +4813,9 @@ mod tests {
         assert_eq!(state.allow_proactive_msg, Some(true));
         assert_eq!(state.member_role.as_deref(), Some("owner"));
         assert!(state.admin_permissions_known);
-        assert_eq!(state.admin_permissions[0], ("at_all_members".to_owned(), true));
+        assert_eq!(
+            state.admin_permissions[0],
+            ("at_all_members".to_owned(), true)
+        );
     }
 }

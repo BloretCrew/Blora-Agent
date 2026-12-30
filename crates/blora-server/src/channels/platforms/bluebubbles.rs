@@ -16,8 +16,8 @@ use axum::{Json, Router};
 use blora_types::channels::ChannelConfig;
 use ring::hmac;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 
 pub(crate) fn webhook_token(password: &str) -> String {
@@ -77,7 +77,11 @@ pub(crate) fn parse_webhook(
         return None;
     }
     let data = body.get("data")?;
-    if data.get("isFromMe").and_then(Value::as_bool).unwrap_or(false) {
+    if data
+        .get("isFromMe")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return None;
     }
     let assoc = data.get("associatedMessageType").and_then(Value::as_i64);
@@ -93,7 +97,10 @@ pub(crate) fn parse_webhook(
     if text.is_empty() {
         return None;
     }
-    let chat = data.get("chats").and_then(Value::as_array).and_then(|c| c.first());
+    let chat = data
+        .get("chats")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first());
     let chat_guid = chat
         .and_then(|c| c.get("guid"))
         .and_then(Value::as_str)
@@ -112,7 +119,11 @@ pub(crate) fn parse_webhook(
             .and_then(|c| c.get("style"))
             .and_then(Value::as_i64)
             .is_some_and(|style| style == 43);
-    let chat_type = if is_group { ChatType::Group } else { ChatType::Dm };
+    let chat_type = if is_group {
+        ChatType::Group
+    } else {
+        ChatType::Dm
+    };
     let mentioned_bot = if is_group {
         let lower = text.to_lowercase();
         if mention_patterns.is_empty() {
@@ -189,7 +200,10 @@ pub(crate) fn strip_markdown(text: &str) -> String {
             rest = &rest[open + 1..];
         }
         converted.push_str(rest);
-        let cleaned = converted.replace("**", "").replace("__", "").replace('`', "");
+        let cleaned = converted
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
         out_lines.push(cleaned);
     }
     out_lines.join("\n").trim().to_owned()
@@ -237,12 +251,7 @@ pub(crate) fn format_bubbles(text: &str, max_len: usize) -> Vec<String> {
     bubbles
 }
 
-fn bb_post(
-    server_url: &str,
-    password: &str,
-    path: &str,
-    body: &Value,
-) -> Result<Value, String> {
+fn bb_post(server_url: &str, password: &str, path: &str, body: &Value) -> Result<Value, String> {
     let url = format!(
         "{}{}?password={}",
         server_url.trim_end_matches('/'),
@@ -253,12 +262,7 @@ fn bb_post(
     parse_bb_response(resp, &url)
 }
 
-fn bb_request(
-    method: &str,
-    server_url: &str,
-    password: &str,
-    path: &str,
-) -> Result<Value, String> {
+fn bb_request(method: &str, server_url: &str, password: &str, path: &str) -> Result<Value, String> {
     let url = format!(
         "{}{}?password={}",
         server_url.trim_end_matches('/'),
@@ -354,7 +358,11 @@ fn ensure_webhook_registered(
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or_else(|| item.get("id").and_then(Value::as_i64).map(|n| n.to_string()));
+                .or_else(|| {
+                    item.get("id")
+                        .and_then(Value::as_i64)
+                        .map(|n| n.to_string())
+                });
             if let Some(id) = id {
                 if url == callback_url {
                     found_id = Some(id);
@@ -422,12 +430,7 @@ impl BlueBubblesAdapter {
         {
             Some(base) => base.trim_end_matches('/').to_owned(),
             None => {
-                if let Some(listen) = self
-                    .cfg
-                    .webhook_listen
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(listen) = self.cfg.webhook_listen.as_deref().filter(|s| !s.is_empty()) {
                     let port = listen
                         .rsplit(':')
                         .next()
@@ -439,10 +442,7 @@ impl BlueBubblesAdapter {
                 }
             }
         };
-        format!(
-            "{base}/webhooks/bluebubbles/{}/{}",
-            self.channel_id, token
-        )
+        format!("{base}/webhooks/bluebubbles/{}/{}", self.channel_id, token)
     }
 }
 
@@ -513,7 +513,9 @@ impl ChannelAdapter for BlueBubblesAdapter {
             ctx.set_status(ChannelState::Starting, None);
             if self.server_url.trim().is_empty() || self.password.trim().is_empty() {
                 ctx.set_status(ChannelState::Error, Some("BlueBubbles 配置不完整".into()));
-                return Err(AdapterError::fatal("BlueBubbles server_url / password 为空"));
+                return Err(AdapterError::fatal(
+                    "BlueBubbles server_url / password 为空",
+                ));
             }
             let server = self.server_url.clone();
             let password = self.password.clone();
@@ -526,7 +528,8 @@ impl ChannelAdapter for BlueBubblesAdapter {
             match reg {
                 Ok(Ok((id, private_api, helper))) => {
                     *self.webhook_id.lock().unwrap_or_else(|e| e.into_inner()) = id;
-                    self.private_api.store(private_api && helper, Ordering::Relaxed);
+                    self.private_api
+                        .store(private_api && helper, Ordering::Relaxed);
                     ctx.set_status(ChannelState::Online, None);
                 }
                 Ok(Err(err)) => {
@@ -627,11 +630,13 @@ impl ChannelAdapter for BlueBubblesAdapter {
                 );
                 let existing_guid = query.ok().and_then(|v| {
                     let arr = v.get("data").and_then(Value::as_array)?;
-                    let found = arr.iter().find(|c| {
-                        c.get("chatIdentifier").and_then(Value::as_str)
-                            == Some(chat_guid.as_str())
-                    })
-                    .or_else(|| arr.first())?;
+                    let found = arr
+                        .iter()
+                        .find(|c| {
+                            c.get("chatIdentifier").and_then(Value::as_str)
+                                == Some(chat_guid.as_str())
+                        })
+                        .or_else(|| arr.first())?;
                     found.get("guid").and_then(Value::as_str).map(str::to_owned)
                 });
                 if let Some(guid) = existing_guid {
@@ -678,10 +683,9 @@ impl ChannelAdapter for BlueBubblesAdapter {
             }
             let method = if typing { "POST" } else { "DELETE" };
             let path = format!("/api/v1/chat/{guid}/typing");
-            let _ = tokio::task::spawn_blocking(move || {
-                bb_request(method, &server, &password, &path)
-            })
-            .await;
+            let _ =
+                tokio::task::spawn_blocking(move || bb_request(method, &server, &password, &path))
+                    .await;
         })
     }
 

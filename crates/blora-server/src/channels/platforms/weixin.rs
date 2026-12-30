@@ -47,27 +47,30 @@ impl ILinkRespError {
         }
         if self.code() == Some(-2) {
             let lower = self.errmsg.to_ascii_lowercase();
-            return lower.contains("context") || lower.contains("prepare") || lower.contains("token");
+            return lower.contains("context")
+                || lower.contains("prepare")
+                || lower.contains("token");
         }
         false
     }
 
     fn is_prepare_not_ready(&self) -> bool {
-        self.code() == Some(-2)
-            && self.errmsg.to_ascii_lowercase().contains("prepare failed")
+        self.code() == Some(-2) && self.errmsg.to_ascii_lowercase().contains("prepare failed")
     }
 }
 
-fn ilink_headers(
-    req: ureq::Request,
-    token: &str,
-) -> ureq::Request {
+fn ilink_headers(req: ureq::Request, token: &str) -> ureq::Request {
     let mut builder = req
         .set("Content-Type", "application/json")
         .set("iLink-App-Id", "bot")
         .set("iLink-App-ClientVersion", CLIENT_VERSION);
     if !token.is_empty() {
-        let uin_num = u32::from_le_bytes(*uuid::Uuid::new_v4().as_bytes().first_chunk::<4>().unwrap_or(&[1, 2, 3, 4]));
+        let uin_num = u32::from_le_bytes(
+            *uuid::Uuid::new_v4()
+                .as_bytes()
+                .first_chunk::<4>()
+                .unwrap_or(&[1, 2, 3, 4]),
+        );
         let uin_b64 = base64::engine::general_purpose::STANDARD.encode(uin_num.to_string());
         builder = builder
             .set("AuthorizationType", "ilink_bot_token")
@@ -88,7 +91,11 @@ fn post_ilink(
         obj.entry("base_info".to_owned())
             .or_insert_with(|| json!({"channel_version": "2.2.0"}));
     }
-    let url = format!("{}/{}", base_url.trim_end_matches('/'), endpoint.trim_start_matches('/'));
+    let url = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        endpoint.trim_start_matches('/')
+    );
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
@@ -223,7 +230,10 @@ pub(crate) fn poll_qr_status(
     let value: Value = resp
         .into_json()
         .map_err(|e| format!("解析扫码状态失败: {e}"))?;
-    let status = value.get("status").and_then(Value::as_str).unwrap_or("wait");
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("wait");
     let next_base = current_base.to_owned();
     match status {
         "scaned" => Ok((QrPoll::Scanned, next_base)),
@@ -343,7 +353,10 @@ impl WeixinAdapter {
     }
 
     fn parse_inbound_msg(&self, msg: &Value) -> Option<InboundMessage> {
-        let from_user = msg.get("from_user_id").and_then(Value::as_str).unwrap_or("");
+        let from_user = msg
+            .get("from_user_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if from_user.is_empty() || from_user == self.account_id {
             return None;
         }
@@ -485,12 +498,7 @@ impl WeixinAdapter {
 
             // Dispatch BEFORE advancing and persisting cursor so messages are never lost on shutdown.
             for msg in inbound_batch {
-                if ctx
-                    .inbound
-                    .send(ChannelEvent::Message(msg))
-                    .await
-                    .is_err()
-                {
+                if ctx.inbound.send(ChannelEvent::Message(msg)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -643,7 +651,10 @@ impl ChannelAdapter for WeixinAdapter {
     fn run<'a>(&'a self, ctx: AdapterRunContext) -> BoxFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             if self.token.is_empty() || self.account_id.is_empty() {
-                ctx.set_status(ChannelState::Error, Some("缺少 token 或 accountId".to_owned()));
+                ctx.set_status(
+                    ChannelState::Error,
+                    Some("缺少 token 或 accountId".to_owned()),
+                );
                 return Err(AdapterError::fatal("微信凭据为空，请先扫码登录"));
             }
             ctx.set_status(ChannelState::Starting, None);
@@ -678,7 +689,11 @@ impl ChannelAdapter for WeixinAdapter {
             }
             *self.last_send_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             if self.split_multiline {
-                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
                 if lines.len() > 1 {
                     for (idx, line) in lines.iter().enumerate() {
                         if idx > 0 {

@@ -2276,7 +2276,8 @@ async fn qq_platform_permissions_surface_via_channel_manager_and_api() {
     assert!(
         wait_until(Duration::from_secs(10), || async {
             let info = mgr.status_info("qq-perm").await;
-            info.map(|i| !i.platform_permissions.is_empty()).unwrap_or(false)
+            info.map(|i| !i.platform_permissions.is_empty())
+                .unwrap_or(false)
         })
         .await,
         "expected platform permissions to populate"
@@ -2320,8 +2321,7 @@ async fn qq_platform_permissions_surface_via_channel_manager_and_api() {
                             && p.status == blora_types::channels::ChannelPermissionStatus::Available
                     }) && list.iter().any(|p| {
                         p.id == "qq.group.admin.remove_member"
-                            && p.status
-                                == blora_types::channels::ChannelPermissionStatus::Available
+                            && p.status == blora_types::channels::ChannelPermissionStatus::Available
                     })
                 })
                 .unwrap_or(false);
@@ -2346,12 +2346,16 @@ async fn qq_platform_permissions_surface_via_channel_manager_and_api() {
     assert_eq!(find("qq.group_member_events").status, PStatus::Available);
     assert_eq!(find("qq.interaction_events").status, PStatus::Unavailable);
     assert_eq!(find("qq.proactive_messages").status, PStatus::Available);
-    assert!(info.group_permissions["G_NOACT"].iter().any(|p| {
-        p.id == "qq.group.proactive" && p.status == PStatus::Unavailable
-    }));
-    assert!(info.group_permissions["G_NOMEM"].iter().any(|p| {
-        p.id == "qq.group.join_request_approval" && p.status == PStatus::Unknown
-    }));
+    assert!(
+        info.group_permissions["G_NOACT"]
+            .iter()
+            .any(|p| { p.id == "qq.group.proactive" && p.status == PStatus::Unavailable })
+    );
+    assert!(
+        info.group_permissions["G_NOMEM"]
+            .iter()
+            .any(|p| { p.id == "qq.group.join_request_approval" && p.status == PStatus::Unknown })
+    );
 
     mgr.stop_channel("qq-perm").await;
     let _ = ws_mock.stop.store(true, Ordering::SeqCst);
@@ -3398,7 +3402,11 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
             .unwrap_or("")
             .contains("GROUP_MESSAGE_CREATE")
     );
-    assert!(status_body["channels"][0].get("platformPermissions").is_some());
+    assert!(
+        status_body["channels"][0]
+            .get("platformPermissions")
+            .is_some()
+    );
     assert!(status_body["channels"][0].get("groupPermissions").is_some());
 
     let resp = app
