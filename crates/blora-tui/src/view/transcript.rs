@@ -2115,6 +2115,7 @@ fn push_chip_line(
     out: &mut Vec<Line<'static>>,
     marks: &mut Vec<ToolSummaryMark>,
     chips: Vec<ActivityChip>,
+    width: usize,
     theme: &Theme,
 ) {
     let mut spans = Vec::new();
@@ -2123,11 +2124,23 @@ fn push_chip_line(
     let cap = if theme.painted() { "▐" } else { " " };
     let end_cap = if theme.painted() { "▌" } else { " " };
     for (position, item) in chips.into_iter().enumerate() {
+        let separator = usize::from(position > 0);
+        if column + separator >= width {
+            break;
+        }
+        let available = width - column - separator;
+        let text = if item.text.width() + 5 <= available {
+            item.text
+        } else if available >= 6 {
+            ellipsize(&item.text, available - 5)
+        } else {
+            break;
+        };
         if position > 0 {
             spans.push(Span::raw(" "));
             column += 1;
         }
-        let text_width = item.text.width();
+        let text_width = text.width();
         marks.push(ToolSummaryMark {
             line: out.len(),
             column: column + 3,
@@ -2139,10 +2152,13 @@ fn push_chip_line(
             format!("{} ", item.icon),
             theme.fg(item.icon_color).bg(chip),
         ));
-        spans.push(Span::styled(item.text, item.text_style.bg(chip)));
+        spans.push(Span::styled(text, item.text_style.bg(chip)));
         spans.push(Span::styled(" ", theme.fg(theme.text).bg(chip)));
         spans.push(Span::styled(end_cap, theme.fg(chip)));
         column += 5 + text_width;
+        if column >= width {
+            break;
+        }
     }
     out.push(Line::from(spans));
 }
@@ -2263,7 +2279,7 @@ fn push_activity_group(
             if !reasoning.is_empty() && !out.is_empty() {
                 out.push(Line::default());
             }
-            push_chip_line(out, marks, chips, theme);
+            push_chip_line(out, marks, chips, width, theme);
         }
         return;
     }
@@ -2278,7 +2294,7 @@ fn push_activity_group(
     if let Some(chip) = reasoning_chip(&reasoning, words, theme) {
         chips.push(chip);
     }
-    push_chip_line(out, marks, chips, theme);
+    push_chip_line(out, marks, chips, width, theme);
 }
 
 fn push_expanded_reasoning(out: &mut Vec<Line<'static>>, text: &str, width: usize, theme: &Theme) {
@@ -3834,6 +3850,46 @@ pub(super) fn highlight_spans(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_activity_chip_lines_stay_within_width() {
+        use blora_session::{SessionProjection, TranscriptItem};
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "shell".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"command\":\"git log\"}".to_owned()),
+            output: Some(
+                "[main 2147483647] a\n[main 4028236692] b\n[main 1000000007] c\n\
+                 [main 0023334455] d\n[main 0020123456] e"
+                    .to_owned(),
+            ),
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        let width = 40;
+        let rendered = super::transcript_lines(
+            &projection,
+            None,
+            false,
+            true,
+            width,
+            "you",
+            &crate::theme::Theme::dark(),
+        );
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered.lines.len(), 1, "{text}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(rendered.lines[0].to_string().as_str()) <= width,
+            "activity line overflows {width}: {text}"
+        );
+    }
+
     #[test]
     fn scrollbar_badge_is_clickable_and_only_visible_when_scrolled() {
         use crate::view::{Hit, HitMap};
