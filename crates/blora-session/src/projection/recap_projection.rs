@@ -13,12 +13,6 @@ pub(super) fn apply_recap_event(
 ) -> Result<()> {
     let event_id = event.event_id.clone();
     match payload {
-        KnownPayload::RecapStarted(started) => {
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("recap: 开始第 {} 次完成度复核", started.cycle.max(1)),
-                event_id,
-            });
-        }
         KnownPayload::RecapCompleted(completed) => {
             let label = recap_status_label(&completed.status).to_owned();
             let summary = completed.summary.clone();
