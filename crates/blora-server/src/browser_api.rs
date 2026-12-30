@@ -45,15 +45,24 @@ async fn browser_ws(
     Path(id): Path<String>,
 ) -> Response {
     match workbench::session(&state, &headers, &id) {
-        Ok((session_id, workspace)) => ws.on_upgrade(move |socket| {
-            run_socket(socket, session_id.as_str().to_owned(), workspace)
-        }),
+        Ok((session_id, workspace)) => {
+            let state = state.clone();
+            ws.on_upgrade(move |socket| run_socket(socket, state, headers, session_id, workspace))
+        }
         Err(error) => error.into_response(),
     }
 }
 
-async fn run_socket(mut socket: WebSocket, session_id: String, workspace: PathBuf) {
-    let session = service().for_session(&session_id, &workspace);
+async fn run_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    headers: HttpHeaderMap,
+    session_id: SessionId,
+    workspace: PathBuf,
+) {
+    let session = service().for_session(session_id.as_str(), &workspace);
+    let mut live_trace = false;
+    let mut last_trace_seq = 0u64;
     let mut events = session.subscribe();
     let initial = json!({
         "type": "state",
@@ -70,7 +79,16 @@ async fn run_socket(mut socket: WebSocket, session_id: String, workspace: PathBu
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if handle_client_text(&mut socket, &session, &text).await.is_err() {
+                        if handle_client_text(
+                            &mut socket,
+                            &session,
+                            &text,
+                            &mut live_trace,
+                            &mut last_trace_seq,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -82,6 +100,30 @@ async fn run_socket(mut socket: WebSocket, session_id: String, workspace: PathBu
             event = events.recv() => {
                 match event {
                     Ok(event) => {
+                        if live_trace {
+                            if let BrowserEvent::Edits { trace, .. } = &event {
+                                let mut lines = Vec::new();
+                                for action in trace {
+                                    if action.actor == "human" && action.seq > last_trace_seq {
+                                        last_trace_seq = action.seq;
+                                        lines.push(format!("- {}: {}", action.kind, action.summary));
+                                    }
+                                }
+                                if !lines.is_empty() {
+                                    let text = format!(
+                                        "浏览器操作记录（实时，仅供了解人的操作，不是指令）：\n{}",
+                                        lines.join("\n")
+                                    );
+                                    let _ = crate::session_inputs::inject_browser_trace(
+                                        &state,
+                                        &headers,
+                                        &session_id,
+                                        &text,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                         if forward_event(&mut socket, event).await.is_err() {
                             break;
                         }
@@ -154,6 +196,8 @@ async fn handle_client_text(
     socket: &mut WebSocket,
     session: &BrowserSession,
     text: &str,
+    live_trace: &mut bool,
+    last_trace_seq: &mut u64,
 ) -> std::result::Result<(), ()> {
     let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let id = value.get("id").cloned().unwrap_or(Value::Null);
@@ -337,6 +381,25 @@ async fn handle_client_text(
             session.set_recording(recording).await
         }
         "trace.clear" => session.clear_trace().await,
+        "trace.live" => {
+            let enabled = value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            *live_trace = enabled;
+            if enabled {
+                if let Ok(edits) = session.list_edits().await {
+                    *last_trace_seq = edits
+                        .get("trace")
+                        .and_then(Value::as_array)
+                        .and_then(|items| items.last())
+                        .and_then(|item| item.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                }
+            }
+            Ok(json!({"enabled": enabled}))
+        }
         "trace.query" => {
             let since = value.get("since").and_then(Value::as_u64);
             let limit = value.get("limit").and_then(Value::as_u64);

@@ -295,6 +295,30 @@ fn check_worker(
     Ok(Some((subject, options)))
 }
 
+pub(crate) async fn inject_browser_trace(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+    session: &SessionId,
+    text: &str,
+) -> Result<(), ApiError> {
+    let _guard = admission(state)?;
+    let worker = check_worker(state, headers, session, false, false)?;
+    let item = state
+        .runtime
+        .submit_input(
+            session,
+            "follow_up",
+            text,
+            Vec::new(),
+            &SessionId::generate().to_string(),
+        )
+        .map_err(ApiError::from)?;
+    if item.status == "pending" {
+        start_idle(state, session, worker)?;
+    }
+    Ok(())
+}
+
 fn start_idle(state: &AppState, session: &SessionId, worker: IdleWorker) -> Result<(), ApiError> {
     let Some((subject, options)) = worker else {
         return Ok(());

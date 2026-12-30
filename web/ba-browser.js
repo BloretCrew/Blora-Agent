@@ -55,6 +55,7 @@
   let showAgentPointer = true;
   let autoSend = false;
   let recording = true;
+  let liveTrace = false;
   let busy = false;
   let resizeObserver = null;
   let lastMouseSend = 0;
@@ -283,11 +284,24 @@
     el.clearTrace = button('清空', '清空操作记录', () => {
       if (confirm(tr('清空操作记录？'))) send('trace.clear').catch(showError);
     });
+    el.liveToggle = button('实时注入', '把新的操作实时发送给 Agent', () => {
+      liveTrace = !liveTrace;
+      send('trace.live', { enabled: liveTrace }).then(() => {
+        el.liveToggle.textContent = liveTrace ? '实时注入：开' : '实时注入';
+        el.liveToggle.classList.toggle('is-active', liveTrace);
+        el.liveToggle.setAttribute('aria-pressed', String(liveTrace));
+      }).catch(error => {
+        liveTrace = false;
+        showError(error.message || '无法切换实时注入');
+      });
+    });
+    el.liveToggle.hidden = true;
+    el.liveToggle.setAttribute('aria-pressed', 'false');
     el.refreshDiag = button('刷新', '刷新诊断信息', () => refreshDiagnostics());
     el.refreshDiag.hidden = true;
     el.dockCount = h('span', 'ba-br-dock-count');
     const dockRight = h('div', 'ba-br-dock-right');
-    dockRight.append(el.dockCount, el.refreshDiag, el.recordToggle, el.clearTrace);
+    dockRight.append(el.dockCount, el.refreshDiag, el.liveToggle, el.recordToggle, el.clearTrace);
     dockTabs.append(dockRight);
     el.dockBody = h('div', 'ba-br-dock-body');
     dock.append(dockTabs, el.dockBody);
@@ -1065,6 +1079,7 @@
       : (ops.length ? `${ops.filter(op => op.status === 'draft').length} 待发送` : '');
     el.recordToggle.hidden = dockTab !== 'trace';
     el.clearTrace.hidden = dockTab !== 'trace';
+    el.liveToggle.hidden = dockTab !== 'trace';
     el.refreshDiag.hidden = dockTab !== 'console';
     el.dockBody.replaceChildren();
     if (dockTab === 'console') { renderConsoleDock(); return; }
@@ -1624,6 +1639,7 @@
     ops = [];
     trace = [];
     diagnostics = { logs: [], network: [], failures: [], performance: null, epoch: 0 };
+    liveTrace = false;
     consoleFilter = 'all';
     editScope = 'all';
     lastDiagUrl = '';

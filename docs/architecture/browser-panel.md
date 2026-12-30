@@ -40,7 +40,7 @@ flowchart LR
 
 ## 操作轨迹与 Agent 指针
 
-- 人点击/输入/滚动/选择/编辑通过运行时与面板命令记录为 `HumanAction`，敏感输入脱敏，轨迹写入 `.blora/browser/traces/`。
+- 人点击/输入/滚动/选择/编辑通过运行时与面板命令记录为 `HumanAction`，敏感输入脱敏，轨迹写入 `.blora/browser/traces/`。面板可选择把新操作实时注入当前会话，默认关闭。
 - Agent 用 `browser action=console` / `diagnostics` / `performance` 读取页面控制台、未捕获异常、浏览器日志、HTTP 失败、iframe/Worker 日志和性能数据；面板“控制台”页签显示同一份实时数据、性能摘要、LCP/CLS/长任务、网络请求列表和 JSON 导出。
 - 发送 bundle 时附带最近 30 条轨迹；Agent 也可用 `browser action=trace` 查询。
 - Agent 每次工具动作广播 `activity` 事件。面板据此显示活动横幅、目标高亮、Agent 指针（移动、点击涟漪、停留淡出）和“接管”按钮。接管后 Agent 的下一步返回 `preempted`。

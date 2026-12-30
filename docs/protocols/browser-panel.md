@@ -35,7 +35,7 @@
 - `edit.commit {op}`、`edit.undo {op_id}`、`edit.discard {op_id}`、`edit.redo {op_id}`、`edit.reapply`（视口变化后重新应用待处理补丁）
 - `tab.new {url?}`、`tab.switch {tab_id}`、`tab.close {tab_id}`、`tab.list`
 - `edits.send {op_ids, instruction}`、`edits.retract {op_ids}`
-- `trace.set {recording}`、`trace.clear`、`trace.query {since, limit, kinds}`
+- `trace.set {recording}`、`trace.clear`、`trace.query {since, limit, kinds}`、`trace.live {enabled}`（把之后的新人类操作实时注入当前会话）
 - `diagnostics {since?, limit?, kinds?}`（`kinds`: `logs`/`console`/`errors`/`network`/`performance`/`all`）、`console`、`performance`
 - `control.takeover`、`interaction.begin`、`interaction.end`、`dialog {accept, prompt_text}`
 
@@ -85,6 +85,7 @@ HumanAction {
 - 点击按 down/up 合并；输入在 450ms 空闲或下一个动作前合并；滚动在 500ms 空闲后合并。
 - 密码框输入只记录 `[redacted]`，值不进入轨迹、JSONL 或 bundle。
 - 轨迹保存在内存最近 200 条，并追加到 `.blora/browser/traces/<session>.jsonl`。
+- 面板“操作记录”页签可开启“实时注入”：之后产生的人类操作摘要通过会话输入链路以 `follow_up` 消息发送给 Agent，默认关闭。
 
 ## 发送给 Agent
 
