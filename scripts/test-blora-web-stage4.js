@@ -131,6 +131,24 @@ function testStageFourStatic() {
   assert.match(host, /const WATCHER_IDLE_INTERVAL: Duration = Duration::from_secs\(12\)/);
   assert.match(host, /const WATCHER_OFFLINE_INTERVAL: Duration = Duration::from_secs\(20\)/);
   assert.match(host, /watcher_backs_off_when_idle_or_offline/);
+
+  // Static delivery: one bundled design stylesheet, deferred scripts, gzip.
+  const html = read('web/index.html');
+  assert.match(html, /href="\/vendor\/blora\.bundle\.css"/);
+  assert.doesNotMatch(html, /href="\/vendor\/blora\.css"/);
+  const scriptTags = html.match(/<script src="[^"]+"[^>]*><\/script>/g) || [];
+  assert.ok(scriptTags.length >= 20, 'expected the web runtime scripts');
+  assert.equal(scriptTags.filter(tag => !/ defer[ >]/.test(tag)).length, 0, 'external scripts must be deferred for parallel loading');
+  assert.match(read('crates/blora-server/build.rs'), /fn bundle_entry_css/);
+  assert.match(read('crates/blora-server/src/assets.rs'), /fn accepts_gzip/);
+  assert.match(read('crates/blora-server/src/assets.rs'), /fn cached_gzip/);
+
+  // Transcript rendering caches per-unit output and counts live graphemes incrementally.
+  const transcript = read('crates/blora-tui/src/view/transcript.rs');
+  assert.match(transcript, /struct UnitRenderCache/);
+  assert.match(transcript, /fn unit_for/);
+  assert.match(transcript, /fingerprints: &\[u64\]/);
+  assert.match(transcript, /live_grapheme_count/);
 }
 
 (async () => {

@@ -1552,30 +1552,33 @@
     return null;
   }
 
+  const MARKDOWN_ALLOWED_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'CODE', 'PRE', 'BLOCKQUOTE', 'STRONG', 'EM', 'DEL', 'S', 'A', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'BR', 'HR', 'SPAN']);
+  const MARKDOWN_DANGEROUS_TAGS = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'STYLE', 'LINK', 'META', 'BASE', 'SVG', 'MATH', 'VIDEO', 'AUDIO', 'SOURCE', 'CANVAS']);
+  const MARKDOWN_ALLOWED_ATTRS = new Set(['href', 'title', 'target', 'rel']);
+  const escapeMarkdownHtml = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
   function safeMarkdown(text) {
     const input = String(text ?? '');
-    const escape = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     let raw = '';
     try {
       if (window.marked?.parse) raw = window.marked.parse(input, { mangle: false, headerIds: false });
     } catch (_) {}
-    if (!raw) return escape(input).replace(/\n/g, '<br>');
+    if (!raw) return escapeMarkdownHtml(input).replace(/\n/g, '<br>');
     if (typeof document === 'undefined' || !document.createElement) {
-      return escape(input).replace(/\n/g, '<br>');
+      return escapeMarkdownHtml(input).replace(/\n/g, '<br>');
     }
     const template = document.createElement('template');
     template.innerHTML = raw;
-    const allowed = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'CODE', 'PRE', 'BLOCKQUOTE', 'STRONG', 'EM', 'DEL', 'S', 'A', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'BR', 'HR', 'SPAN']);
-    const dangerous = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'STYLE', 'LINK', 'META', 'BASE', 'SVG', 'MATH', 'VIDEO', 'AUDIO', 'SOURCE', 'CANVAS']);
-    const allowedAttrs = new Set(['href', 'title', 'target', 'rel']);
     const walk = node => {
-      [...node.children].forEach(child => {
-        if (dangerous.has(child.tagName)) { child.remove(); return; }
-        if (!allowed.has(child.tagName)) { child.remove(); return; }
-        [...child.attributes].forEach(attr => {
+      for (const child of Array.from(node.children)) {
+        if (MARKDOWN_DANGEROUS_TAGS.has(child.tagName) || !MARKDOWN_ALLOWED_TAGS.has(child.tagName)) {
+          child.remove();
+          continue;
+        }
+        for (const attr of Array.from(child.attributes)) {
           const name = attr.name.toLowerCase();
-          if (!allowedAttrs.has(name) || name.startsWith('on')) child.removeAttribute(attr.name);
-        });
+          if (!MARKDOWN_ALLOWED_ATTRS.has(name) || name.startsWith('on')) child.removeAttribute(attr.name);
+        }
         if (child.tagName === 'A') {
           const href = String(child.getAttribute('href') || '').trim();
           if (!/^(https?:\/\/|\/(?!\/)|#|\.\.?\/)/i.test(href)) child.removeAttribute('href');
@@ -1583,7 +1586,7 @@
           child.setAttribute('rel', 'noopener noreferrer');
         }
         walk(child);
-      });
+      }
     };
     walk(template.content);
     return template.innerHTML;

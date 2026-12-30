@@ -805,10 +805,18 @@ fn render_inlines(
             }
         }
         let first_end = rest.chars().next().map_or(0, char::len_utf8);
-        let end = rest[first_end..]
-            .char_indices()
-            .find(|(_, ch)| matches!(ch, '`' | '*' | '_' | '~' | '['))
-            .map_or(rest.len(), |(index, _)| first_end + index);
+        let tail = rest[first_end..].as_bytes();
+        let next_marker = [
+            memchr::memchr(b'`', tail),
+            memchr::memchr(b'*', tail),
+            memchr::memchr(b'_', tail),
+            memchr::memchr(b'~', tail),
+            memchr::memchr(b'[', tail),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let end = next_marker.map_or(rest.len(), |index| first_end + index);
         let chunk = &rest[..end];
         out.extend(highlight(chunk.to_owned(), base, needle, theme));
         prev = chunk.chars().last().or(prev);
@@ -905,25 +913,32 @@ fn wrap_spans(spans: Vec<Span<'static>>, width: usize, _theme: &Theme) -> Vec<Ve
     let mut w = 0usize;
     for span in spans {
         let style = span.style;
-        let mut run = String::new();
-        for ch in span.content.chars() {
-            let cw = ch.width().unwrap_or(0);
+        let content: &str = &span.content;
+        let mut start = 0usize;
+        for (index, ch) in content.char_indices() {
+            let cw = if ch.is_ascii() {
+                1
+            } else {
+                ch.width().unwrap_or(0)
+            };
             if w + cw > width && w > 0 {
-                let line = lines.last_mut().expect("line");
-                if !run.is_empty() {
-                    line.push(Span::styled(std::mem::take(&mut run), style));
+                if index > start {
+                    lines
+                        .last_mut()
+                        .expect("line")
+                        .push(Span::styled(content[start..index].to_owned(), style));
                 }
                 lines.push(Vec::new());
                 w = 0;
+                start = index;
             }
-            run.push(ch);
             w += cw;
         }
-        if !run.is_empty() {
+        if start < content.len() {
             lines
                 .last_mut()
                 .expect("line")
-                .push(Span::styled(run, style));
+                .push(Span::styled(content[start..].to_owned(), style));
         }
     }
     lines

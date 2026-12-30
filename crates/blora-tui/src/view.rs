@@ -74,6 +74,8 @@ pub(crate) use session_dialogs::{
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
+#[cfg(test)]
+mod perf_probe;
 mod text_helpers;
 mod tool_dialog;
 mod transcript;

@@ -9,7 +9,7 @@ use blora_session::{SessionProjection, TranscriptItem};
 use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
@@ -135,6 +135,40 @@ fn hash_attachments(attachments: &[AttachmentRef], hasher: &mut impl std::hash::
     }
 }
 
+const FINGERPRINT_FULL_LIMIT: usize = 512;
+const FINGERPRINT_SAMPLE_BYTES: usize = 64;
+const FINGERPRINT_SAMPLES: usize = 4;
+
+/// Hash large payloads with a bounded sample so cache validation stays O(1)
+/// for multi-megabyte tool outputs while still noticing content edits.
+fn hash_bounded_str(text: &str, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    text.len().hash(hasher);
+    if text.len() <= FINGERPRINT_FULL_LIMIT {
+        text.hash(hasher);
+        return;
+    }
+    let bytes = text.as_bytes();
+    bytes[..FINGERPRINT_SAMPLE_BYTES].hash(hasher);
+    bytes[bytes.len() - FINGERPRINT_SAMPLE_BYTES..].hash(hasher);
+    let span = bytes.len() - FINGERPRINT_SAMPLE_BYTES * 2;
+    for index in 1..=FINGERPRINT_SAMPLES {
+        let start = FINGERPRINT_SAMPLE_BYTES + span * index / (FINGERPRINT_SAMPLES + 1);
+        bytes[start..start + FINGERPRINT_SAMPLE_BYTES].hash(hasher);
+    }
+}
+
+fn hash_bounded_opt(text: &Option<String>, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match text {
+        Some(text) => {
+            1u8.hash(hasher);
+            hash_bounded_str(text, hasher);
+        }
+        None => 0u8.hash(hasher),
+    }
+}
+
 fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -147,7 +181,7 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
             origin,
         } => {
             1u8.hash(&mut hasher);
-            text.hash(&mut hasher);
+            hash_bounded_str(text, &mut hasher);
             attachments.len().hash(&mut hasher);
             hash_attachments(attachments, &mut hasher);
             event_id.hash(&mut hasher);
@@ -155,7 +189,7 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
         }
         TranscriptItem::Assistant { text, event_id } => {
             2u8.hash(&mut hasher);
-            text.hash(&mut hasher);
+            hash_bounded_str(text, &mut hasher);
             event_id.hash(&mut hasher);
         }
         TranscriptItem::Tool {
@@ -171,15 +205,15 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
             name.hash(&mut hasher);
             status.hash(&mut hasher);
             event_id.hash(&mut hasher);
-            arguments.hash(&mut hasher);
-            output.hash(&mut hasher);
+            hash_bounded_opt(arguments, &mut hasher);
+            hash_bounded_opt(output, &mut hasher);
             call_id.hash(&mut hasher);
             attachments.len().hash(&mut hasher);
             hash_attachments(attachments, &mut hasher);
         }
         TranscriptItem::System { summary, event_id } => {
             4u8.hash(&mut hasher);
-            summary.hash(&mut hasher);
+            hash_bounded_str(summary, &mut hasher);
             event_id.hash(&mut hasher);
         }
         TranscriptItem::Routing {
@@ -199,7 +233,7 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
         }
         TranscriptItem::Reasoning { text, event_id } => {
             6u8.hash(&mut hasher);
-            text.hash(&mut hasher);
+            hash_bounded_str(text, &mut hasher);
             event_id.hash(&mut hasher);
         }
         TranscriptItem::Question {
@@ -213,7 +247,7 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
         } => {
             7u8.hash(&mut hasher);
             request_id.hash(&mut hasher);
-            question.hash(&mut hasher);
+            hash_bounded_str(question, &mut hasher);
             options.hash(&mut hasher);
             answer.hash(&mut hasher);
             status.hash(&mut hasher);
@@ -259,6 +293,8 @@ pub(crate) struct TranscriptCache {
     live_render_state: crate::markdown::RenderState,
     live_text: String,
     live_key: String,
+    live_grapheme_count: usize,
+    unit_cache: UnitRenderCache,
     last_sequence: u64,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) marks: Vec<ToolSummaryMark>,
@@ -278,6 +314,12 @@ impl TranscriptCache {
     #[cfg(test)]
     pub(super) fn rebuilds(&self) -> u64 {
         self.rebuilds
+    }
+
+    #[cfg(test)]
+    pub(super) fn unit_cache_stats(&self) -> (u64, u64, u64) {
+        let (hits, misses) = self.unit_cache.stats();
+        (hits, misses, self.unit_cache.clears())
     }
 
     pub(crate) fn ensure(
@@ -395,7 +437,7 @@ impl TranscriptCache {
         if hit {
             return;
         }
-        let rendered = transcript_lines_with_options(
+        let rendered = transcript_lines_cached(
             projection,
             search,
             hide_tools,
@@ -405,6 +447,7 @@ impl TranscriptCache {
             theme,
             workspace,
             protocol,
+            Some(&mut self.unit_cache),
         );
         let live_visible = rendered.live_visible;
         let mut lines = rendered.lines;
@@ -419,12 +462,14 @@ impl TranscriptCache {
             }
             let live_text = last.text.clone();
             let live_key = last.key.clone();
+            self.live_grapheme_count = last.grapheme_count;
             blocks.pop();
             self.live_text = live_text;
             self.live_key = live_key;
         } else {
             self.live_text.clear();
             self.live_key.clear();
+            self.live_grapheme_count = 0;
         }
         self.ui_spinner_lines = rendered.ui_spinner_lines;
         let image_lines = rendered.image_lines;
@@ -488,11 +533,31 @@ impl TranscriptCache {
         search: Option<&str>,
         theme: &Theme,
     ) {
+        let previous_graphemes = self.live_grapheme_count;
+        let extends_previous = live.starts_with(&self.live_text);
+        let grapheme_count = if live.is_empty() {
+            0
+        } else if extends_previous {
+            let previous_text = self.live_text.as_str();
+            let suffix = &live[previous_text.len()..];
+            if suffix.is_empty() {
+                previous_graphemes
+            } else if previous_graphemes == 0 {
+                suffix.graphemes(true).count()
+            } else {
+                let last = previous_text.graphemes(true).next_back().unwrap_or("");
+                let boundary = &live[previous_text.len() - last.len()..];
+                previous_graphemes - 1 + boundary.graphemes(true).count()
+            }
+        } else {
+            live.graphemes(true).count()
+        };
+        self.live_grapheme_count = grapheme_count;
         self.lines.truncate(self.base_lines.len());
         self.marks.truncate(self.base_marks.len());
         self.assistant_blocks.truncate(self.base_blocks.len());
         self.image_lines.clone_from(&self.base_image_lines);
-        if !live.starts_with(&self.live_text) {
+        if !extends_previous {
             self.live_render_state = crate::markdown::RenderState::default();
         }
         self.live_text.clear();
@@ -531,7 +596,7 @@ impl TranscriptCache {
             body_start_line: assistant_body_start_line(start_line, message_roles),
             end_line: self.lines.len(),
             text: live.to_owned(),
-            grapheme_count: live.graphemes(true).count(),
+            grapheme_count,
             key: live_key.to_owned(),
             live: true,
             body_column: assistant_body_column(width),
@@ -2452,81 +2517,170 @@ pub(super) fn transcript_lines(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn transcript_lines_with_options(
-    projection: &SessionProjection,
-    search: Option<&str>,
+#[derive(Debug, PartialEq, Eq)]
+struct UnitCacheSettings {
+    width: usize,
+    search: String,
     hide_tools: bool,
     message_roles: bool,
+    show_reasoning: bool,
+    user_message_tint: bool,
+    markdown_block_spacing: bool,
+    user_label: String,
+    theme: Theme,
+    workspace: PathBuf,
+    protocol: crate::terminal_image::ImageProtocol,
+    inline_video: crate::video::InlineVideoMode,
+}
+
+impl UnitCacheSettings {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: usize,
+        search: Option<&str>,
+        hide_tools: bool,
+        message_roles: bool,
+        show_reasoning: bool,
+        user_label: &str,
+        theme: &Theme,
+        workspace: &Path,
+        protocol: crate::terminal_image::ImageProtocol,
+    ) -> Self {
+        Self {
+            width,
+            search: search.unwrap_or("").to_owned(),
+            hide_tools,
+            message_roles,
+            show_reasoning,
+            user_message_tint: crate::settings::user_message_tint(),
+            markdown_block_spacing: crate::settings::markdown_block_spacing(),
+            user_label: user_label.to_owned(),
+            theme: *theme,
+            workspace: workspace.to_path_buf(),
+            protocol,
+            inline_video: crate::settings::inline_video_mode(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UnitRender {
+    lines: Vec<Line<'static>>,
+    marks: Vec<ToolSummaryMark>,
+    blocks: Vec<AssistantBlock>,
+    image_lines: Vec<ImagePlacement>,
+    ui_spinner_lines: Vec<usize>,
+}
+
+struct CachedUnit {
+    fingerprints: Vec<u64>,
+    render: UnitRender,
+}
+
+const MAX_CACHED_UNITS: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct UnitRenderCache {
+    settings: Option<UnitCacheSettings>,
+    entries: HashMap<u64, CachedUnit>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    clears: u64,
+}
+
+impl UnitRenderCache {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clears(&self) -> u64 {
+        self.clears
+    }
+
+    fn sync_settings(&mut self, settings: UnitCacheSettings) {
+        if self.settings.as_ref() != Some(&settings) {
+            #[cfg(test)]
+            {
+                self.clears += 1;
+            }
+            self.entries.clear();
+            self.settings = Some(settings);
+        }
+    }
+
+    fn unit_for(
+        &mut self,
+        fingerprints: &[u64],
+        render: impl FnOnce() -> UnitRender,
+    ) -> UnitRender {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        fingerprints.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(entry) = self.entries.get(&key)
+            && entry.fingerprints == fingerprints
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return entry.render.clone();
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let rendered = render();
+        if self.entries.len() >= MAX_CACHED_UNITS {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key,
+            CachedUnit {
+                fingerprints: fingerprints.to_vec(),
+                render: rendered.clone(),
+            },
+        );
+        rendered
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_visible_unit(
+    visible: &[(usize, &TranscriptItem)],
+    activity: bool,
+    show_reasoning: bool,
     width: usize,
-    user_label: &str,
     theme: &Theme,
     workspace: &Path,
     protocol: crate::terminal_image::ImageProtocol,
-) -> RenderedTranscript {
-    let mut image_lines = Vec::new();
-    if projection
-        .session
-        .as_ref()
-        .is_some_and(|session| session.mode == Mode::Imagine)
-    {
-        return imagine_lines(
-            projection,
+    needle: Option<&str>,
+    message_roles: bool,
+    user_label: &str,
+) -> UnitRender {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut marks: Vec<ToolSummaryMark> = Vec::new();
+    let mut assistant_blocks: Vec<AssistantBlock> = Vec::new();
+    let mut image_lines: Vec<ImagePlacement> = Vec::new();
+    let mut ui_spinner_lines: Vec<usize> = Vec::new();
+    if activity {
+        push_activity_group(&mut out, &mut marks, visible, show_reasoning, width, theme);
+        push_tool_images(
+            &mut out,
+            &mut image_lines,
+            visible,
             width,
-            theme,
             workspace,
             protocol,
-            &mut image_lines,
+            theme,
         );
-    }
-    let needle = search.map(str::to_lowercase);
-    let show_reasoning = show_reasoning();
-    let mut out = Vec::new();
-    let mut marks = Vec::new();
-    let mut assistant_blocks = Vec::new();
-    let mut ui_spinner_lines = Vec::new();
-    let visible: Vec<(usize, &TranscriptItem)> = projection
-        .transcript
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            !(hide_tools && matches!(item, TranscriptItem::Tool { .. }))
-                && item_matches(item, needle.as_deref())
-        })
-        .collect();
-    let mut index = 0usize;
-    while index < visible.len() {
-        if !out.is_empty() {
-            out.push(Line::default());
-        }
-        if is_activity(visible[index].1) {
-            let start = index;
-            index += 1;
-            while index < visible.len() && is_activity(visible[index].1) {
-                index += 1;
-            }
-            push_activity_group(
-                &mut out,
-                &mut marks,
-                &visible[start..index],
-                show_reasoning,
-                width,
-                theme,
-            );
-            push_tool_images(
-                &mut out,
-                &mut image_lines,
-                &visible[start..index],
-                width,
-                workspace,
-                protocol,
-                theme,
-            );
-
-            continue;
-        }
-        let item = visible[index].1;
-        index += 1;
+    } else if let Some((_, item)) = visible.first() {
+        let item = *item;
         match item {
             TranscriptItem::User {
                 text,
@@ -2819,6 +2973,177 @@ fn transcript_lines_with_options(
                 }
             }
         }
+    }
+    UnitRender {
+        lines: out,
+        marks,
+        blocks: assistant_blocks,
+        image_lines,
+        ui_spinner_lines,
+    }
+}
+
+fn append_unit(
+    out: &mut Vec<Line<'static>>,
+    marks: &mut Vec<ToolSummaryMark>,
+    blocks: &mut Vec<AssistantBlock>,
+    image_lines: &mut Vec<ImagePlacement>,
+    ui_spinner_lines: &mut Vec<usize>,
+    unit: UnitRender,
+) {
+    let base = out.len();
+    out.extend(unit.lines);
+    for mut mark in unit.marks {
+        mark.line += base;
+        marks.push(mark);
+    }
+    for mut block in unit.blocks {
+        block.start_line += base;
+        block.body_start_line += base;
+        block.end_line += base;
+        blocks.push(block);
+    }
+    for mut placement in unit.image_lines {
+        placement.start_line += base;
+        placement.end_line += base;
+        image_lines.push(placement);
+    }
+    for line in unit.ui_spinner_lines {
+        ui_spinner_lines.push(base + line);
+    }
+}
+
+#[cfg(test)]
+fn transcript_lines_with_options(
+    projection: &SessionProjection,
+    search: Option<&str>,
+    hide_tools: bool,
+    message_roles: bool,
+    width: usize,
+    user_label: &str,
+    theme: &Theme,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+) -> RenderedTranscript {
+    transcript_lines_cached(
+        projection,
+        search,
+        hide_tools,
+        message_roles,
+        width,
+        user_label,
+        theme,
+        workspace,
+        protocol,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcript_lines_cached(
+    projection: &SessionProjection,
+    search: Option<&str>,
+    hide_tools: bool,
+    message_roles: bool,
+    width: usize,
+    user_label: &str,
+    theme: &Theme,
+    workspace: &Path,
+    protocol: crate::terminal_image::ImageProtocol,
+    mut cache: Option<&mut UnitRenderCache>,
+) -> RenderedTranscript {
+    let mut image_lines = Vec::new();
+    if projection
+        .session
+        .as_ref()
+        .is_some_and(|session| session.mode == Mode::Imagine)
+    {
+        return imagine_lines(
+            projection,
+            width,
+            theme,
+            workspace,
+            protocol,
+            &mut image_lines,
+        );
+    }
+    let needle = search.map(str::to_lowercase);
+    let show_reasoning = show_reasoning();
+    let mut out = Vec::new();
+    let mut marks = Vec::new();
+    let mut assistant_blocks = Vec::new();
+    let mut ui_spinner_lines = Vec::new();
+    let visible: Vec<(usize, &TranscriptItem)> = projection
+        .transcript
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            !(hide_tools && matches!(item, TranscriptItem::Tool { .. }))
+                && item_matches(item, needle.as_deref())
+        })
+        .collect();
+    let mut index = 0usize;
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.sync_settings(UnitCacheSettings::new(
+            width,
+            needle.as_deref(),
+            hide_tools,
+            message_roles,
+            show_reasoning,
+            user_label,
+            theme,
+            workspace,
+            protocol,
+        ));
+    }
+    while index < visible.len() {
+        let activity = is_activity(visible[index].1);
+        let start = index;
+        if activity {
+            while index < visible.len() && is_activity(visible[index].1) {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+        let end = index;
+        let mut fingerprints: Vec<u64> = visible[start..end]
+            .iter()
+            .map(|(_, item)| transcript_item_fingerprint(item, 0x243f_6a88_85a3_08d3))
+            .collect();
+        // Include the transcript index so a cached unit never reuses marks or
+        // block ranges pointing at a shifted position after an insertion.
+        fingerprints.push(visible[start].0 as u64);
+        let render_unit = || {
+            render_visible_unit(
+                &visible[start..end],
+                activity,
+                show_reasoning,
+                width,
+                theme,
+                workspace,
+                protocol,
+                needle.as_deref(),
+                message_roles,
+                user_label,
+            )
+        };
+        let unit = if let Some(cache) = cache.as_deref_mut() {
+            cache.unit_for(&fingerprints, render_unit)
+        } else {
+            render_unit()
+        };
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        append_unit(
+            &mut out,
+            &mut marks,
+            &mut assistant_blocks,
+            &mut image_lines,
+            &mut ui_spinner_lines,
+            unit,
+        );
     }
     let mut live_visible = false;
     let session_key = projection
@@ -4469,6 +4794,390 @@ mod tests {
                 .iter()
                 .any(|span| span.content.contains("\u{10eeee}"))
         }));
+    }
+
+    fn plain_text(lines: &[ratatui::text::Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn transcript_unit_cache_reuses_unchanged_items_and_matches_full_render() {
+        use blora_session::{SessionProjection, TranscriptItem};
+        use std::path::Path;
+        let mut projection = SessionProjection::new();
+        for index in 0..6 {
+            projection.transcript.push(TranscriptItem::User {
+                text: format!("question {index}"),
+                attachments: Vec::new(),
+                event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
+            });
+            projection.transcript.push(TranscriptItem::Assistant {
+                text: format!("answer {index} with **bold** and `code`"),
+                event_id: blora_types::EventId::generate(),
+            });
+        }
+        let theme = Theme::current();
+        let width = 72;
+        let mut cache = TranscriptCache::default();
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            width,
+            "you",
+            &theme,
+        );
+        let expected = plain_text(
+            &super::transcript_lines_with_options(
+                &projection,
+                None,
+                false,
+                true,
+                width,
+                "you",
+                &theme,
+                Path::new("."),
+                crate::terminal_image::ImageProtocol::Off,
+            )
+            .lines,
+        );
+        assert_eq!(plain_text(&cache.lines), expected);
+        let (hits_before, misses_before, clears_before) = cache.unit_cache_stats();
+        assert_eq!(hits_before, 0);
+        assert!(misses_before > 0);
+        assert_eq!(clears_before, 1);
+
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "fresh appended answer".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            width,
+            "you",
+            &theme,
+        );
+        let expected = plain_text(
+            &super::transcript_lines_with_options(
+                &projection,
+                None,
+                false,
+                true,
+                width,
+                "you",
+                &theme,
+                Path::new("."),
+                crate::terminal_image::ImageProtocol::Off,
+            )
+            .lines,
+        );
+        assert_eq!(plain_text(&cache.lines), expected);
+        let (hits_after, misses_after, clears_after) = cache.unit_cache_stats();
+        assert!(hits_after > hits_before, "unchanged items must be reused");
+        assert!(misses_after - misses_before <= 2, "only new units render");
+        assert_eq!(clears_after, clears_before);
+
+        // In-place edits to an earlier item must invalidate that unit when the
+        // projection advances (sequence change bypasses the outer cache).
+        if let Some(TranscriptItem::Assistant { text, .. }) = projection.transcript.get_mut(3) {
+            *text = "edited earlier answer".to_owned();
+        }
+        projection.last_sequence += 1;
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            width,
+            "you",
+            &theme,
+        );
+        let expected = plain_text(
+            &super::transcript_lines_with_options(
+                &projection,
+                None,
+                false,
+                true,
+                width,
+                "you",
+                &theme,
+                Path::new("."),
+                crate::terminal_image::ImageProtocol::Off,
+            )
+            .lines,
+        );
+        assert_eq!(plain_text(&cache.lines), expected);
+        assert!(plain_text(&cache.lines).contains("edited earlier answer"));
+
+        // Width changes clear the unit cache and still match a full render.
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            width + 13,
+            "you",
+            &theme,
+        );
+        let expected = plain_text(
+            &super::transcript_lines_with_options(
+                &projection,
+                None,
+                false,
+                true,
+                width + 13,
+                "you",
+                &theme,
+                Path::new("."),
+                crate::terminal_image::ImageProtocol::Off,
+            )
+            .lines,
+        );
+        assert_eq!(plain_text(&cache.lines), expected);
+        assert!(cache.unit_cache_stats().2 > clears_after);
+    }
+
+    #[test]
+    fn transcript_unit_cache_matches_full_render_for_activity_groups_and_search() {
+        use blora_session::{SessionProjection, TranscriptItem};
+        use std::path::Path;
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::User {
+            text: "run the tests".to_owned(),
+            attachments: Vec::new(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        projection.transcript.push(TranscriptItem::Reasoning {
+            text: "checking the test suite".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        for index in 0..2 {
+            projection.transcript.push(TranscriptItem::Tool {
+                name: "shell".to_owned(),
+                status: "completed".to_owned(),
+                event_id: blora_types::EventId::generate(),
+                arguments: Some(format!("{{\"command\":\"cargo test {index}\"}}")),
+                output: Some(format!("ok {index}")),
+                call_id: Some(format!("call-{index}")),
+                attachments: Vec::new(),
+            });
+        }
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "Tests answer is ready".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::System {
+            summary: "run failed: boom".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        let theme = Theme::current();
+        let mut cache = TranscriptCache::default();
+        let compare = |cache: &TranscriptCache,
+                       projection: &SessionProjection,
+                       search: Option<&str>,
+                       hide_tools: bool,
+                       width: usize| {
+            let fresh = super::transcript_lines_with_options(
+                projection,
+                search,
+                hide_tools,
+                true,
+                width,
+                "you",
+                &theme,
+                Path::new("."),
+                crate::terminal_image::ImageProtocol::Off,
+            );
+            assert_eq!(plain_text(&cache.lines), plain_text(&fresh.lines));
+            assert_eq!(cache.marks.len(), fresh.marks.len());
+            for (cached, expected) in cache.marks.iter().zip(&fresh.marks) {
+                assert_eq!(cached.line, expected.line);
+                assert_eq!(cached.column, expected.column);
+                assert_eq!(cached.width, expected.width);
+                assert_eq!(cached.indices, expected.indices);
+            }
+            assert_eq!(cache.assistant_blocks.len(), fresh.assistant_blocks.len());
+            for (cached, expected) in cache.assistant_blocks.iter().zip(&fresh.assistant_blocks) {
+                assert_eq!(cached.start_line, expected.start_line);
+                assert_eq!(cached.body_start_line, expected.body_start_line);
+                assert_eq!(cached.end_line, expected.end_line);
+                assert_eq!(cached.key, expected.key);
+            }
+        };
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &theme,
+        );
+        compare(&cache, &projection, None, false, 80);
+
+        // Appending another tool joins the trailing activity group; the cached
+        // group must be invalidated and re-rendered as one combined unit.
+        projection.transcript.insert(
+            4,
+            TranscriptItem::Tool {
+                name: "shell".to_owned(),
+                status: "completed".to_owned(),
+                event_id: blora_types::EventId::generate(),
+                arguments: Some("{\"command\":\"cargo clippy\"}".to_owned()),
+                output: Some("ok clippy".to_owned()),
+                call_id: Some("call-2".to_owned()),
+                attachments: Vec::new(),
+            },
+        );
+        projection.last_sequence += 1;
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            false,
+            true,
+            80,
+            "you",
+            &theme,
+        );
+        compare(&cache, &projection, None, false, 80);
+
+        // Search and hide_tools settings each invalidate the cached units.
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            Some("answer"),
+            false,
+            true,
+            80,
+            "you",
+            &theme,
+        );
+        compare(&cache, &projection, Some("answer"), false, 80);
+        cache.ensure_with_workspace(
+            &projection,
+            Path::new("."),
+            "ses",
+            None,
+            true,
+            true,
+            80,
+            "you",
+            &theme,
+        );
+        compare(&cache, &projection, None, true, 80);
+    }
+
+    #[test]
+    fn live_tail_incremental_grapheme_count_matches_full_segmentation() {
+        use blora_events::{EventEnvelope, KnownPayload, NewEvent};
+        use blora_session::SessionProjection;
+        use std::path::Path;
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let session_id = blora_types::SessionId::generate();
+        let run_id = blora_types::RunId::generate();
+        let mut projection = SessionProjection::new();
+        let created = EventEnvelope::stamped(
+            NewEvent::new(
+                session_id.clone(),
+                KnownPayload::SessionCreated(blora_events::SessionCreated {
+                    title: None,
+                    workspace_path: "/tmp".to_owned(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: None,
+                }),
+            ),
+            1,
+        )
+        .unwrap();
+        projection.apply(&created).unwrap();
+        let mut run = EventEnvelope::stamped(
+            NewEvent::new(
+                session_id.clone(),
+                KnownPayload::RunCreated(blora_events::RunCreated {
+                    mode: blora_types::Mode::Code,
+                    model: Some("m".to_owned()),
+                    permission_mode: None,
+                }),
+            ),
+            2,
+        )
+        .unwrap();
+        run.run_id = Some(run_id.clone());
+        projection.apply(&run).unwrap();
+
+        let theme = Theme::current();
+        let mut cache = TranscriptCache::default();
+        let mut sequence = 2u64;
+        let mut live = String::new();
+        let deltas = [
+            "a",
+            "\u{301}",
+            "bc",
+            "👩",
+            "\u{200d}",
+            "👩",
+            "\u{200d}💻",
+            " \u{4e2d}\u{6587}",
+            "\nnext line",
+        ];
+        for delta in deltas {
+            live.push_str(delta);
+            sequence += 1;
+            let mut event = EventEnvelope::stamped(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::AssistantDelta(blora_events::AssistantDelta {
+                        text: delta.to_owned(),
+                    }),
+                ),
+                sequence,
+            )
+            .unwrap();
+            event.run_id = Some(run_id.clone());
+            projection.apply(&event).unwrap();
+            cache.ensure_with_workspace(
+                &projection,
+                Path::new("."),
+                session_id.as_str(),
+                None,
+                false,
+                true,
+                60,
+                "you",
+                &theme,
+            );
+            let expected = live.graphemes(true).count();
+            assert_eq!(
+                cache.live_grapheme_count, expected,
+                "live text {live:?} must report the exact grapheme count"
+            );
+            let block = cache.assistant_blocks.last().expect("live assistant block");
+            assert_eq!(block.grapheme_count, expected);
+        }
     }
 
     #[test]

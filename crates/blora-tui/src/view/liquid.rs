@@ -90,37 +90,74 @@ pub(crate) fn mix(a: Color, b: Color, t: f64) -> Color {
     Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
 }
 
+struct WallpaperCache {
+    theme: Theme,
+    area: Rect,
+    colors: Vec<Color>,
+}
+
+std::thread_local! {
+    static WALLPAPER_CACHE: std::cell::RefCell<Option<WallpaperCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Paint the desktop wallpaper: a soft base with two diagonal light bands,
 /// echoing the Liquid skin's layered wave wallpaper.
+///
+/// The per-cell trig/mix result depends only on the theme and canvas size, so
+/// it is cached across frames; idle redraws just copy the stored colors.
 pub(crate) fn paint_wallpaper(buf: &mut Buffer, area: Rect, theme: &Theme) {
     let area = area.intersection(buf.area);
     if area.is_empty() {
         return;
     }
-    let width = f64::from(area.width.max(1));
-    let height = f64::from(area.height.max(1));
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            let u = f64::from(x - area.x) / width;
-            let v = f64::from(y - area.y) / height;
-            let color = if theme.painted() {
-                // Two long waves sweeping from the top right to the bottom left.
-                let d = u * 1.1 - v * 0.9;
-                let wave = (d * 4.6 + (v * 3.1).sin() * 0.8).sin() * 0.5 + 0.5;
-                let band = wave.powf(1.6);
-                let glow = (-((u - 0.82).powi(2) * 3.2 + (v - 0.95).powi(2) * 5.0)).exp();
-                let base = mix(theme.wallpaper, theme.wallpaper_band, band);
-                mix(base, theme.wallpaper_glow, glow * 0.8)
-            } else {
-                Color::Reset
-            };
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.reset();
-                cell.set_bg(color);
-                cell.set_fg(theme.text);
+    WALLPAPER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let reuse = cache
+            .as_ref()
+            .is_some_and(|entry| entry.theme == *theme && entry.area == area);
+        if !reuse {
+            let width = f64::from(area.width.max(1));
+            let height = f64::from(area.height.max(1));
+            let mut colors = Vec::with_capacity(area.width as usize * area.height as usize);
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    let u = f64::from(x - area.x) / width;
+                    let v = f64::from(y - area.y) / height;
+                    let color = if theme.painted() {
+                        // Two long waves sweeping from the top right to the bottom left.
+                        let d = u * 1.1 - v * 0.9;
+                        let wave = (d * 4.6 + (v * 3.1).sin() * 0.8).sin() * 0.5 + 0.5;
+                        let band = wave.powf(1.6);
+                        let glow = (-((u - 0.82).powi(2) * 3.2 + (v - 0.95).powi(2) * 5.0)).exp();
+                        let base = mix(theme.wallpaper, theme.wallpaper_band, band);
+                        mix(base, theme.wallpaper_glow, glow * 0.8)
+                    } else {
+                        Color::Reset
+                    };
+                    colors.push(color);
+                }
+            }
+            *cache = Some(WallpaperCache {
+                theme: *theme,
+                area,
+                colors,
+            });
+        }
+        let colors = &cache.as_ref().expect("wallpaper cache").colors;
+        let mut index = 0usize;
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let color = colors[index];
+                index += 1;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.reset();
+                    cell.set_bg(color);
+                    cell.set_fg(theme.text);
+                }
             }
         }
-    }
+    });
 }
 
 /// Darken the wallpaper right of and below `rect`, like the window's soft shadow.

@@ -5277,6 +5277,15 @@ fn blora_css_imports_are_embedded() {
             "missing vendor file for @import {href}"
         );
     }
+    let bundle = resolve_vendor("blora.bundle.css").expect("bundled design stylesheet");
+    assert!(
+        !bundle
+            .lines()
+            .any(|line| line.trim().starts_with("@import "))
+    );
+    assert!(bundle.contains(".blora-button"));
+    assert!(bundle.contains("@layer blora.components"));
+    assert!(bundle.contains("--blora-color-coral-background"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

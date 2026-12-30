@@ -53,6 +53,8 @@ pub(super) struct HighlightCache {
     checkpoints: BTreeMap<usize, (HighlightState, ParseState)>,
     valid_until: usize,
     max_width: Option<usize>,
+    #[cfg(test)]
+    width_scans: usize,
 }
 
 impl HighlightCache {
@@ -67,6 +69,8 @@ impl HighlightCache {
             checkpoints: BTreeMap::new(),
             valid_until: 0,
             max_width: None,
+            #[cfg(test)]
+            width_scans: 0,
         };
         cache.reset(path, syntax, dark);
         cache
@@ -272,17 +276,23 @@ impl HighlightCache {
     }
 
     pub(super) fn max_width(&mut self, text: &str, line_starts: &[usize]) -> usize {
-        if let Some(width) = self.max_width {
-            return width;
-        }
         let total = line_starts.len();
         if self.line_widths.len() > total {
             self.line_widths.truncate(total);
+        }
+        if let Some(width) = self.max_width
+            && self.line_widths.len() == total
+        {
+            return width;
         }
         for line in self.line_widths.len()..total {
             let start = line_starts[line];
             let end = line_starts.get(line + 1).copied().unwrap_or(text.len());
             let w = super::document::display_width(text[start..end].trim_end_matches(['\r', '\n']));
+            #[cfg(test)]
+            {
+                self.width_scans += 1;
+            }
             self.line_widths.push(w.min(u32::MAX as usize) as u32);
         }
         let width = self.line_widths.iter().copied().max().unwrap_or(0) as usize;
@@ -453,5 +463,24 @@ mod tests {
         cache.invalidate_from(10);
         assert!(cache.lines.len() <= 10);
         assert!(cache.checkpoints.keys().all(|key| *key <= 10));
+    }
+
+    #[test]
+    fn max_width_reuses_cached_line_widths_after_tail_edits() {
+        let mut text: String = (0..1000).map(|line| format!("let x = {line};\n")).collect();
+        text.insert_str(0, &format!("let long = \"{}\";\n", "x".repeat(200)));
+        let starts = starts(&text);
+        let mut cache = HighlightCache::new(Path::new("test.rs"), &text, true);
+        let first = cache.max_width(&text, &starts);
+        assert!(first >= 200);
+        assert_eq!(cache.width_scans, starts.len());
+
+        cache.invalidate_from(starts.len() - 5);
+        let second = cache.max_width(&text, &starts);
+        assert_eq!(
+            second, first,
+            "cached earlier line widths still set the max"
+        );
+        assert_eq!(cache.width_scans, starts.len() + 5);
     }
 }

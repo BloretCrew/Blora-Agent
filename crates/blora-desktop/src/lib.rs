@@ -324,6 +324,13 @@ pub fn service_ready(service: &LocalService) -> Result<(), DesktopError> {
     Ok(())
 }
 
+const READY_POLL_MIN: Duration = Duration::from_millis(10);
+const READY_POLL_MAX: Duration = Duration::from_millis(100);
+
+fn next_ready_poll_delay(current: Duration) -> Duration {
+    (current * 2).min(READY_POLL_MAX)
+}
+
 /// Poll discovery and health until a daemon accepts the expected protocol. This
 /// is shared by the desktop launcher and installer/recovery paths so every
 /// caller applies the same readiness deadline and identity check.
@@ -333,6 +340,7 @@ pub fn wait_for_ready(
     mut probe: impl FnMut(&LocalService) -> Result<(), DesktopError>,
 ) -> Result<LocalService, DesktopError> {
     let deadline = Instant::now() + timeout;
+    let mut delay = READY_POLL_MIN;
     let mut last_error;
     loop {
         match discover(home) {
@@ -342,10 +350,12 @@ pub fn wait_for_ready(
             },
             Err(error) => last_error = error,
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(last_error);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(now)));
+        delay = next_ready_poll_delay(delay);
     }
 }
 
@@ -469,5 +479,28 @@ mod tests {
             Some("http://127.0.0.1:8787"),
             &launch
         ));
+    }
+
+    #[test]
+    fn ready_polling_ramps_from_fast_start_to_steady_interval() {
+        let mut delay = READY_POLL_MIN;
+        let mut delays = Vec::new();
+        for _ in 0..8 {
+            delays.push(delay);
+            delay = next_ready_poll_delay(delay);
+        }
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            ]
+        );
     }
 }

@@ -268,12 +268,73 @@ fn cached_etag(body: &'static str) -> HeaderValue {
     value
 }
 
+const GZIP_MIN_BYTES: usize = 512;
+
+fn accepts_gzip(request_headers: &HeaderMap) -> bool {
+    request_headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let mut pieces = part.split(';');
+                let coding = pieces.next().unwrap_or("").trim();
+                let rejected = pieces.any(|param| {
+                    param
+                        .trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                });
+                coding.eq_ignore_ascii_case("gzip") && !rejected
+            })
+        })
+}
+
+fn gzip_etag(base: &HeaderValue) -> HeaderValue {
+    let raw = base.to_str().unwrap_or("\"\"");
+    let trimmed = raw.trim_matches('"');
+    HeaderValue::from_str(&format!("\"{trimmed}-gzip\"")).unwrap_or_else(|_| base.clone())
+}
+
+fn cached_gzip(body: &'static str) -> Vec<u8> {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    static CACHE: OnceLock<RwLock<HashMap<usize, Arc<[u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = body.as_ptr() as usize;
+    if let Ok(guard) = cache.read()
+        && let Some(bytes) = guard.get(&key)
+    {
+        return bytes.to_vec();
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let compressed: Arc<[u8]> = if encoder.write_all(body.as_bytes()).is_ok() {
+        encoder.finish().unwrap_or_default().into()
+    } else {
+        Arc::from(&[][..])
+    };
+    if !compressed.is_empty()
+        && let Ok(mut guard) = cache.write()
+    {
+        guard.insert(key, Arc::clone(&compressed));
+    }
+    compressed.to_vec()
+}
+
 fn static_response(
     request_headers: &HeaderMap,
     content_type: &'static str,
     body: &'static str,
 ) -> Response {
-    let etag_header = cached_etag(body);
+    let base_etag = cached_etag(body);
+    let compress = accepts_gzip(request_headers) && body.len() >= GZIP_MIN_BYTES;
+    let etag_header = if compress {
+        gzip_etag(&base_etag)
+    } else {
+        base_etag
+    };
     let etag = etag_header.to_str().unwrap_or("");
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -281,6 +342,9 @@ fn static_response(
         HeaderValue::from_static("no-cache, must-revalidate"),
     );
     headers.insert(header::ETAG, etag_header.clone());
+    if compress {
+        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
     if request_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -292,6 +356,10 @@ fn static_response(
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if compress {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        return (headers, cached_gzip(body)).into_response();
+    }
     (headers, body).into_response()
 }
 
@@ -431,6 +499,79 @@ mod tests {
         let mut req_headers = HeaderMap::new();
         req_headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
         let cached = js_with_headers(&req_headers, body);
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn index_uses_bundled_design_css_and_deferred_scripts() {
+        let html = super::INDEX_HTML;
+        assert!(html.contains("href=\"/vendor/blora.bundle.css\""));
+        assert!(!html.contains("href=\"/vendor/blora.css\""));
+        let scripts: Vec<&str> = html
+            .match_indices("<script src=\"")
+            .map(|(index, _)| {
+                let rest = &html[index..];
+                rest.split('>').next().unwrap_or("")
+            })
+            .collect();
+        assert!(scripts.len() >= 20);
+        for tag in scripts {
+            assert!(
+                tag.contains(" defer"),
+                "external script should be deferred: {tag}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_assets_negotiate_gzip_with_distinct_etag() {
+        let body = super::BLORA_AGENT_JS;
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+        let response = js_with_headers(&req_headers, body);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("accept-encoding")
+        );
+        let gzip_etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(gzip_etag.ends_with("-gzip\""), "{gzip_etag}");
+        let plain_etag = asset_etag(body);
+        assert_ne!(gzip_etag, plain_etag);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut decoded = String::new();
+        use std::io::Read;
+        decoder.read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, body);
+
+        let mut revalidate = HeaderMap::new();
+        revalidate.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        revalidate.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&gzip_etag).unwrap(),
+        );
+        let cached = js_with_headers(&revalidate, body);
         assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
     }
 }
