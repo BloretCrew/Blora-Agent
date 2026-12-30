@@ -13,9 +13,9 @@
     const invoke = window.__TAURI_INTERNALS__?.invoke;
     return typeof invoke === 'function' ? invoke(command, args) : null;
   };
-  const panes = { files: $('Files'), terminal: $('Terminal'), chat: $('Chat') };
-  const names = { files: '文件', terminal: '终端', chat: '侧边对话' };
-  const icons = { files: 'folder-16-regular', terminal: 'code-20-regular', chat: 'chat-16-regular' };
+  const panes = { files: $('Files'), terminal: $('Terminal'), chat: $('Chat'), browser: $('Browser') };
+  const names = { files: '文件', terminal: '终端', chat: '侧边对话', browser: '浏览器' };
+  const icons = { files: 'folder-16-regular', terminal: 'code-20-regular', chat: 'chat-16-regular', browser: 'globe-16-regular' };
   if (hasDesktopBridge()) {
     panes.artifacts = $('Artifacts');
     names.artifacts = '产物';
@@ -176,14 +176,15 @@
       button.tabIndex = tab === active ? 0 : -1;
       $('Tabs').append(button);
     }
-    $('Title').textContent = t({ files: '工作区文件', terminal: '终端', artifacts: '产物', chat: '侧边对话' }[active]);
+    $('Title').textContent = t({ files: '工作区文件', terminal: '终端', artifacts: '产物', chat: '侧边对话', browser: '内置浏览器' }[active]);
   }
   function refresh() {
     if (panel.hidden) return;
+    if (active !== 'browser') window.BaBrowser?.unmount?.();
     stop();
     for (const pane of Object.values(panes)) pane.hidden = true;
     $('Refresh').disabled = true;
-    const required = { files: 'files.read', terminal: 'processes.read', artifacts: 'files.read', chat: 'sessions.read' }[active];
+    const required = { files: 'files.read', terminal: 'processes.read', artifacts: 'files.read', chat: 'sessions.read', browser: null }[active];
     if (required && !supports(required)) return hint(t('连接器版本过旧，请升级本机 Blora 后重试。'));
     if (!session?.threadId || !session.daemonSessionId) return hint(t('请先打开本机会话或发送首条消息。'));
     if (active === 'chat' && !session.workspaceId) return hint(t('未获取当前会话工作区，请重新打开会话。'));
@@ -198,6 +199,11 @@
       approvals: [],
       inputs: [],
     };
+    if (active === 'browser') {
+      $('Refresh').disabled = true;
+      window.BaBrowser?.mount({ page, session, panel: panes.browser, connector, hint });
+      return;
+    }
     if (active === 'files') { editor(); return task(v => list(v, directory)); }
     if (active === 'terminal') {
       const pty = supports('terminal.pty') && !!window.BaPty;
@@ -241,6 +247,7 @@
   }
   function hide() {
     stop();
+    window.BaBrowser?.unmount?.();
     panel.hidden = true;
     toggleButton.setAttribute('aria-expanded', 'false');
     layout();
@@ -307,6 +314,7 @@
       noticeTimer = setTimeout(() => { $('Notice').hidden = true; }, 5000);
     } else $('Notice').hidden = true;
     if (key && dirty()) drafts.set(key, file);
+    window.BaBrowser?.unmount?.();
     hide();
     connector = online;
     session = online && context;

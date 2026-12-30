@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Blora Browser Fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
+    .card { width: 320px; padding: 20px; border-radius: 12px; background: #ffffff; box-shadow: 0 4px 16px rgba(15, 23, 42, .12); }
+    .btn-primary { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 12px 20px; font-size: 14px; }
+    .muted { color: #64748b; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Welcome</h1>
+    <p class="muted">A small fixture for visual editing and agent control.</p>
+    <section class="card" data-testid="hero-card">
+      <h2>Hero card</h2>
+      <p id="status">Ready</p>
+      <button class="btn-primary" id="login" type="button">Log in</button>
+      <button type="button" id="cancel">Cancel</button>
+    </section>
+    <form id="form" style="margin-top: 24px; width: 320px;">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" placeholder="you@example.com" style="display:block;width:100%;padding:8px;margin:4px 0 12px;" />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" style="display:block;width:100%;padding:8px;margin:4px 0 12px;" />
+      <button type="submit" id="submit">Submit</button>
+    </form>
+    <div id="output" aria-live="polite"></div>
+  </main>
+  <script>
+    const status = document.getElementById('status');
+    document.getElementById('login').addEventListener('click', () => { status.textContent = 'Logged in'; });
+    document.getElementById('form').addEventListener('submit', event => {
+      event.preventDefault();
+      document.getElementById('output').textContent = 'Submitted ' + document.getElementById('email').value;
+    });
+  </script>
+</body>
+</html>

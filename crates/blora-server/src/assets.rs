@@ -27,6 +27,9 @@ const BA_GROUP_JS: &str = include_str!("../../../web/ba-group.js");
 const BA_SNOWLUMA_JS: &str = include_str!("../../../web/ba-snowluma.js");
 const BA_GROUP_CSS: &str = include_str!("../../../web/ba-group.css");
 const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
+const BA_BROWSER_JS: &str = include_str!("../../../web/ba-browser.js");
+const BA_BROWSER_GEOMETRY_JS: &str = include_str!("../../../web/ba-browser-geometry.js");
+const BA_BROWSER_CSS: &str = include_str!("../../../web/ba-browser.css");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
 const DOM_JS: &str = include_str!("../../../web/dom.js");
 const I18N_JS: &str = include_str!("../../../web/i18n.js");
@@ -114,6 +117,18 @@ pub(super) async fn ba_group_css(headers: HeaderMap) -> Response {
 
 pub(super) async fn ba_pty_js(headers: HeaderMap) -> Response {
     js_with_headers(&headers, BA_PTY_JS)
+}
+
+pub(super) async fn ba_browser_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_BROWSER_JS)
+}
+
+pub(super) async fn ba_browser_geometry_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_BROWSER_GEOMETRY_JS)
+}
+
+pub(super) async fn ba_browser_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, BA_BROWSER_CSS)
 }
 
 pub(super) async fn blora_local_adapter_js(headers: HeaderMap) -> Response {

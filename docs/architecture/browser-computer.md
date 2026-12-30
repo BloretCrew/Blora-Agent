@@ -2,7 +2,7 @@
 
 ## Browser
 
-`browser` 工具通过 Chrome DevTools Protocol 驱动本机 headless Chrome/Chromium，不依赖外部 MCP 或 Node 包。
+`browser` 工具通过 Chrome DevTools Protocol 驱动本机 headless Chrome/Chromium，不依赖外部 MCP 或 Node 包。工具现在按 Blora 会话使用共享浏览器：同一个页面也由 Web UI 的内置浏览器面板展示和编辑，详见 [Web 内置可视化浏览器](browser-panel.md)。
 
 ### 动作
 
@@ -18,7 +18,10 @@
 | `evaluate` | `expression` | 执行任意 JS 并返回结果 |
 | `console` | | 返回页面捕获的 console 消息 |
 | `dialog` | `accept?`, `prompt_text?` | 处理 alert/confirm/prompt 并返回内容 |
-| `cdp` | `method`, `params?` | 发送原始 CDP 命令 |
+| `edits` / `ack_edits` | `ids?`, `status?`, `note?` | 读取人的视觉修改并确认落地或拒绝 |
+| `edit` | `op` | Agent 通过同一补丁管道做视觉预览修改 |
+| `trace` | `since?`, `limit?`, `kinds?` | 读取人类在共享浏览器中的操作轨迹 |
+| `point` | `ref`/`selector`/`x,y`, `label?` | 在面板中显式指向元素 |
 | `wait_for` | `selector`/`ref`, `timeout_seconds` | 轮询元素出现 |
 | `back` / `forward` | | history 导航 |
 | `list` | | 当前标题、URL、正文摘要 |

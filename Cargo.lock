@@ -489,11 +489,28 @@ name = "blora-automation"
 version = "27.0.0-beta.5"
 dependencies = [
  "base64 0.22.1",
+ "blora-browser",
  "blora-types",
  "serde_json",
  "tempfile",
  "tungstenite",
  "url",
+]
+
+[[package]]
+name = "blora-browser"
+version = "27.0.0-beta.5"
+dependencies = [
+ "base64 0.22.1",
+ "blora-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tungstenite",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -809,6 +826,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blora-auth",
+ "blora-browser",
  "blora-catalog",
  "blora-content",
  "blora-crewrouter",

@@ -29,11 +29,11 @@ pub(super) fn computer() -> ToolSpec {
 pub(super) fn browser() -> ToolSpec {
     ToolSpec {
         name: "browser",
-        description: "Drive a headless Chrome/Chromium via CDP. Actions: open/navigate, snapshot, click, type, press, scroll, screenshot, evaluate, console, dialog, cdp, wait_for, back, forward, list, close. Use snapshot to get element refs, then click/type with ref.",
+        description: "Drive the session's shared Chrome/Chromium through CDP. Actions: open/navigate, snapshot, click, dblclick, hover, drag, type, press, scroll, screenshot, evaluate, console, dialog, wait_for, back, forward, reload, list, close, set_viewport, point, edits, ack_edits, edit, trace. Use snapshot to get element refs, then click/type with ref. edits/trace expose the human's visual edits and recorded actions in the same browser.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "type", "press", "scroll", "screenshot", "evaluate", "console", "dialog", "cdp", "wait_for", "back", "forward", "list", "close"]},
+                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "dblclick", "hover", "drag", "type", "press", "scroll", "screenshot", "evaluate", "console", "dialog", "wait_for", "back", "forward", "reload", "list", "close", "set_viewport", "point", "edits", "ack_edits", "edit", "trace"]},
                 "url": {"type": "string"},
                 "selector": {"type": "string"},
                 "ref": {"type": "string"},
@@ -45,8 +45,17 @@ pub(super) fn browser() -> ToolSpec {
                 "expression": {"type": "string"},
                 "accept": {"type": "boolean"},
                 "prompt_text": {"type": "string"},
-                "method": {"type": "string"},
                 "params": {"type": "object"},
+                "width": {"type": "integer", "minimum": 200, "maximum": 4000},
+                "height": {"type": "integer", "minimum": 200, "maximum": 4000},
+                "label": {"type": "string"},
+                "op": {"type": "object"},
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "status": {"type": "string", "enum": ["applied", "rejected"]},
+                "note": {"type": "string"},
+                "since": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "kinds": {"type": "array", "items": {"type": "string"}},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
             },
             "required": ["action"]

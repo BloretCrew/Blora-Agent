@@ -10,6 +10,7 @@ mod assets;
 mod attachments;
 mod auth_api;
 mod auth_policy;
+mod browser_api;
 mod channels;
 mod client_state_api;
 mod connector;

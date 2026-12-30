@@ -10,6 +10,7 @@ description = "Browser and desktop automation for Blora Agent."
 [dependencies]
 base64.workspace = true
 blora-types.workspace = true
+blora-browser.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
 url.workspace = true
