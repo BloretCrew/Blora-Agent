@@ -5464,11 +5464,7 @@ impl Ui {
                         ))
                     }
                 }
-                (_, Some(Hit::ContextUsage)) => {
-                    let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
-                    right.toggle_info_in(sidebar, w, h);
-                    None
-                }
+                (_, Some(Hit::ContextUsage)) => id.clone().map(Command::Usage),
                 (_, Some(Hit::Mode)) => {
                     dialogs
                         .dialog_stack

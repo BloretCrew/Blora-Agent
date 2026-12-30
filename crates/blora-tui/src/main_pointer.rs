@@ -439,9 +439,12 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         .dialog_presence
         .with_question(context.question.is_some())
         .blocks_transcript_selection_with_question();
-    if matches!(context.hit.as_ref(), Some(view::Hit::ContextUsage)) {
-        let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
-        context.right_panel.toggle_info_in(context.sidebar, w, h);
+    if input_routing::open_context_from_pointer(
+        context.hit.as_ref(),
+        context.dialog_stack,
+        context.context_dialog,
+        context.runtime,
+    ) {
         return PointerOutcome::Consumed;
     }
     if input_routing::open_provider_from_pointer(
