@@ -70,5 +70,5 @@ flowchart LR
 - 响应式补丁作用域当前以视口宽度精确匹配，不是 CSS 媒体查询断点表达式。
 - 多标签页 UI 已开放新建/切换/关闭，但标签页的独立历史、会话恢复和跨标签页编辑作用域仍有限。
 - 支持开放 Shadow DOM（open shadow root）内的探测、定位、文本/属性编辑和样式补丁；closed shadow root、跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改仍由 Agent 改源码。
-- 伪元素（::before/::after）内容仍通过源码编辑。
+- 伪元素（::before/::after）内容在检查器中只读展示，仍需通过源码编辑。
 - 复制元素使用 `cloneNode(true)`，不复制事件监听。

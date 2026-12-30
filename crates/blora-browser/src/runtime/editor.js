@@ -361,6 +361,16 @@
         zIndex: style.zIndex,
       },
     };
+    try {
+      const before = getComputedStyle(el, '::before').content;
+      const after = getComputedStyle(el, '::after').content;
+      result.pseudo = {
+        before: before && before !== 'none' && before !== 'normal' ? before : null,
+        after: after && after !== 'none' && after !== 'normal' ? after : null,
+      };
+    } catch (_) {
+      result.pseudo = { before: null, after: null };
+    }
     return result;
   }
 

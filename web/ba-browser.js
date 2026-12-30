@@ -1321,6 +1321,8 @@
       ['可编辑', selection.editable ? '是' : '否'],
       ['源码提示', selection.source_hint ? `${selection.source_hint.framework || ''} ${selection.source_hint.file || ''}${selection.source_hint.line ? ':' + selection.source_hint.line : ''}`.trim() : '—'],
     ];
+    if (selection.pseudo?.before) rows.push(['::before', `${selection.pseudo.before}（需源码编辑）`]);
+    if (selection.pseudo?.after) rows.push(['::after', `${selection.pseudo.after}（需源码编辑）`]);
     for (const [label, value] of rows) {
       const row = h('div', 'ba-br-info-row');
       row.append(h('span', '', label), h('code', '', String(value)));
