@@ -1781,3 +1781,245 @@ fn daemon_blur_only_clears_focus_outside_the_panel() {
     panel.blur_if_outside(0, 0);
     assert!(!panel.focused);
 }
+
+fn media_frame_model<'a>(
+    panel: &'a RightPanel,
+    sidebar: &'a crate::view::SidebarState,
+    workspace: &'a Path,
+) -> FrameModel<'a> {
+    FrameModel {
+        suppress_cursor: false,
+        dialog_stack: &[],
+        workspace,
+        sessions: &[],
+        index: 0,
+        sidebar,
+        right_panel: Some(panel),
+        mobile_drawer: crate::view::MobileDrawer::None,
+        drawer_progress: 0.0,
+        projection: None,
+        pending: &[],
+        input: "",
+        status: "ready",
+        notice: None,
+        paste_preview: None,
+        image_attachments: &[],
+        image_zoom: None,
+        passport_dialog: None,
+        provider_dialog: None,
+        add_provider_dialog: None,
+        theme_dialog: None,
+        connect_dialog: None,
+        context_dialog: None,
+        settings_dialog: None,
+        harness_dialog: None,
+        mcp_dialog: None,
+        permission_dialog: None,
+        tool_dialog: None,
+        tool_detail_dialog: None,
+        slash_hits: &[],
+        slash_selected: 0,
+        mentions: None,
+        search: None,
+        hide_tools: false,
+        message_roles: true,
+        scroll: 0,
+        permission_mode: blora_policy::PermissionMode::Ask,
+        model: "",
+        provider: "",
+        mode_menu: None,
+        project_picker: None,
+        folder_picker: None,
+        question_dialog: None,
+        session_picker: None,
+        git_dialog: None,
+        git_status: None,
+        user_label: "you",
+        running: false,
+        tick: 0,
+        pointer: None,
+        reduce_motion: false,
+        text_selection: None,
+    }
+}
+
+fn write_test_png(path: &Path) {
+    let image = image::RgbaImage::from_pixel(32, 16, image::Rgba([200, 40, 80, 255]));
+    let mut file = fs::File::create(path).unwrap();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut file, image::ImageFormat::Png)
+        .unwrap();
+}
+
+#[test]
+fn media_worker_classifies_images_videos_and_rejects_oversized() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let png = root.join("photo.png");
+    write_test_png(&png);
+    match read_file_data(root, &png, true).unwrap() {
+        FileData::Media(media) => {
+            assert_eq!(media.kind, MediaKind::Image);
+            assert_eq!(media.dimensions, Some((32, 16)));
+            assert!(media.size > 0);
+        }
+        _ => panic!("expected image media"),
+    }
+    let video = root.join("clip.mp4");
+    fs::write(&video, b"fake video").unwrap();
+    match read_file_data(root, &video, true).unwrap() {
+        FileData::Media(media) => {
+            assert_eq!(media.kind, MediaKind::Video);
+            assert_eq!(media.size, 10);
+        }
+        _ => panic!("expected video media"),
+    }
+    let oversized = root.join("huge.png");
+    let file = fs::File::create(&oversized).unwrap();
+    file.set_len(20 * 1024 * 1024 + 1).unwrap();
+    assert!(read_file_data(root, &oversized, true).is_err());
+}
+
+#[test]
+fn right_panel_image_preview_registers_zoom_hit_and_request() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("photo.png");
+    write_test_png(&path);
+    for width in [24u16, 36, 72] {
+        let mut panel = RightPanel::default();
+        panel.tabs.push(Tab::Files);
+        panel.active = Tab::Files;
+        panel.focused = true;
+        panel.area.set(Some(Rect::new(0, 0, width, 20)));
+        panel.files.root = directory.path().to_path_buf();
+        panel.files.directory = directory.path().to_path_buf();
+        panel.files.preview_path = Some(path.clone());
+        panel.files.media = Some(MediaData {
+            kind: MediaKind::Image,
+            path: path.clone(),
+            size: fs::metadata(&path).unwrap().len(),
+            dimensions: Some((32, 16)),
+            info: None,
+        });
+        let sidebar = crate::view::SidebarState::default();
+        let model = media_frame_model(&panel, &sidebar, directory.path());
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        terminal
+            .draw(|frame| panel.draw(frame, &model, Rect::new(0, 0, width, 20)))
+            .unwrap();
+        let zoom = panel
+            .hits
+            .borrow()
+            .iter()
+            .find_map(|(rect, action)| match action {
+                Action::MediaZoom { path: hit, .. } if *hit == path => Some(*rect),
+                _ => None,
+            })
+            .expect("image zoom hit");
+        assert!(zoom.width > 0 && zoom.height > 0);
+        assert!(zoom.right() <= width && zoom.bottom() <= 20);
+        panel.event(
+            &Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: zoom.x + zoom.width / 2,
+                row: zoom.y + zoom.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &runtime,
+            directory.path(),
+        );
+        match panel.take_media_request() {
+            Some(MediaRequest::Zoom { path: hit, label }) => {
+                assert_eq!(hit, path);
+                assert_eq!(label, "photo.png");
+            }
+            other => panic!("expected zoom request, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn daemon_media_preview_uses_local_cache_and_reuses_tab() {
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("photo.png");
+    write_test_png(&source);
+    let bytes = fs::read(&source).unwrap();
+    assert!(panel.open_daemon_media(PathBuf::from("assets/photo.png"), bytes.clone()));
+    assert_eq!(
+        panel.files.preview_path.as_deref(),
+        Some(Path::new("assets/photo.png"))
+    );
+    let cached = panel.files.media.as_ref().unwrap().path.clone();
+    assert!(cached.is_file());
+    assert_ne!(cached, Path::new("assets/photo.png"));
+    assert_eq!(panel.files.documents.len(), 1);
+    let cache_dir = cached.parent().unwrap().to_path_buf();
+    assert!(panel.open_daemon_media(PathBuf::from("assets/photo.png"), bytes));
+    assert_eq!(panel.files.documents.len(), 1);
+    drop(panel);
+    assert!(!cache_dir.exists());
+}
+
+#[test]
+fn right_panel_video_preview_registers_toggle_hit_and_handles_missing_ffmpeg() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let _lock = crate::video::test_tool_lock();
+    crate::video::set_test_tools(Some("/nonexistent/blora-ffmpeg".into()), None);
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.mp4");
+    fs::write(&path, b"fake").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.active = Tab::Files;
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    panel.files.root = directory.path().to_path_buf();
+    panel.files.directory = directory.path().to_path_buf();
+    panel.files.preview_path = Some(path.clone());
+    let info = crate::video::VideoInfo {
+        width: 160,
+        height: 160,
+        duration_ms: 12_000,
+        fps_x100: 800,
+    };
+    panel.files.media = Some(MediaData {
+        kind: MediaKind::Video,
+        path: path.clone(),
+        size: 4,
+        dimensions: None,
+        info: Some(info.clone()),
+    });
+    panel.files.video = Some(files::MediaVideo::new(&path, Some(info), 30, 12));
+    let sidebar = crate::view::SidebarState::default();
+    let model = media_frame_model(&panel, &sidebar, directory.path());
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    terminal
+        .draw(|frame| panel.draw(frame, &model, Rect::new(0, 0, 40, 20)))
+        .unwrap();
+    let toggle = panel
+        .hits
+        .borrow()
+        .iter()
+        .find_map(|(rect, action)| matches!(action, Action::MediaToggle).then_some(*rect))
+        .expect("video toggle hit");
+    panel.event(
+        &Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &runtime,
+        directory.path(),
+    );
+    let video = panel.files.video.as_ref().unwrap();
+    assert!(video.error.is_some());
+    assert!(!video.is_playing());
+    crate::video::clear_test_tools();
+}

@@ -632,6 +632,20 @@ fn run_main(
             if right_panel.take_redraw_request() {
                 needs_redraw = true;
             }
+            if right_panel.poll_media(dialog_stack.top().is_some()) {
+                needs_redraw = true;
+            }
+            if let Some(request) = right_panel.take_media_request() {
+                match request {
+                    right_panel::MediaRequest::Zoom { path, label } => {
+                        image_zoom = Some(view::ImageZoomDialog::new(view::ImageTarget::image(
+                            path, label,
+                        )));
+                        dialog_stack.activate(crate::dialogs::DialogId::ImageZoom);
+                        needs_redraw = true;
+                    }
+                }
+            }
             let session_id = selected_session_id.clone();
             if mcp_session.as_ref() != session_id.as_ref() {
                 mcp_session = session_id.clone();
@@ -1093,7 +1107,8 @@ fn run_main(
             let media_playing = video_playback
                 .as_ref()
                 .is_some_and(video::VideoPlayback::is_playing)
-                || !gif_playback.is_empty();
+                || !gif_playback.is_empty()
+                || right_panel.media_playing();
             let _ = window_title.update_terminal(
                 &mut io::stdout(),
                 presentation.running,

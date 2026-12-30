@@ -150,6 +150,7 @@ pub(super) fn build(
             "/api/workspace/file",
             get(workbench::workspace_file).put(workbench::write_workspace_file),
         )
+        .route("/api/workspace/media", get(workbench::workspace_media))
         .route("/api/settings", get(system_api::settings))
         .route(
             "/api/web-access",

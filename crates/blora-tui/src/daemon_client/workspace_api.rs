@@ -51,6 +51,18 @@ impl DaemonClient {
         ))
     }
 
+    pub(crate) fn workspace_media(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, DaemonClientError> {
+        self.get_bytes(&format!(
+            "/api/workspace/media?session={}&path={}",
+            encode_query_component(session_id),
+            encode_query_component(path)
+        ))
+    }
+
     pub(crate) fn editable_workspace_file(
         &self,
         session_id: &str,

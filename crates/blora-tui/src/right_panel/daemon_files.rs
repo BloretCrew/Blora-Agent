@@ -17,6 +17,7 @@ impl RightPanel {
             return false;
         } else {
             self.files.capture_active_document();
+            self.files.stop_media();
             self.files.active_document = None;
             self.files.preview_path = Some(path.clone());
             self.files.preview = None;
@@ -35,11 +36,71 @@ impl RightPanel {
         true
     }
 
+    pub(crate) fn open_daemon_media(&mut self, path: PathBuf, bytes: Vec<u8>) -> bool {
+        if self.files.activate_path(&path) {
+            self.active = Tab::Files;
+            self.editor_focus = false;
+            self.focused = true;
+            return true;
+        }
+        if self.files.documents.len() >= 64 {
+            return false;
+        }
+        let Some(kind) = files::media_kind_for_path(&path) else {
+            return false;
+        };
+        let cached = match self.files.media_cache.store(&path, &bytes) {
+            Ok(path) => path,
+            Err(error) => {
+                self.files.message = error;
+                return false;
+            }
+        };
+        let size = bytes.len() as u64;
+        let dimensions = if kind == files::MediaKind::Image {
+            image::image_dimensions(&cached).ok()
+        } else {
+            None
+        };
+        let info = if kind == files::MediaKind::Video {
+            crate::video::probe_cached(&cached)
+        } else {
+            None
+        };
+        self.files.capture_active_document();
+        self.files.stop_media();
+        self.files.active_document = None;
+        self.files.preview_path = Some(path.clone());
+        self.files.preview = None;
+        self.files.editor = None;
+        self.files.media = Some(files::MediaData {
+            kind,
+            path: cached,
+            size,
+            dimensions,
+            info,
+        });
+        self.files.message.clear();
+        self.files.scroll = 0;
+        self.files.horizontal = 0;
+        self.files.reduce_motion = self.reduce_motion;
+        self.files.ensure_media_video();
+        self.files.register_active_document(path);
+        if !self.tabs.contains(&Tab::Files) {
+            self.tabs.push(Tab::Files);
+        }
+        self.active = Tab::Files;
+        self.editor_focus = false;
+        self.focused = true;
+        true
+    }
+
     pub(crate) fn show_daemon_directory(
         &mut self,
         listing: crate::daemon_client::DirectoryListing,
     ) {
         self.files.capture_active_document();
+        self.files.stop_media();
         self.files.active_document = None;
         self.files.editor = None;
         self.files.preview = None;
@@ -78,6 +139,8 @@ impl RightPanel {
             let entry = self.files.entries.get(index)?;
             Some(if entry.directory {
                 File::Browse(entry.path.clone())
+            } else if files::media_kind_for_path(&entry.path).is_some() {
+                File::OpenMedia(entry.path.clone())
             } else {
                 File::Open(entry.path.clone())
             })
@@ -115,6 +178,14 @@ impl RightPanel {
                     }
                     Some(File::Handled)
                 }
+                Some(Action::MediaZoom { path, label }) if self.active == Tab::Files => {
+                    self.pending_media_request = Some(MediaRequest::Zoom { path, label });
+                    Some(File::Handled)
+                }
+                Some(Action::MediaToggle) if self.active == Tab::Files => {
+                    self.toggle_media_playback();
+                    Some(File::Handled)
+                }
                 _ => None,
             };
         }
@@ -131,6 +202,9 @@ impl RightPanel {
         }
         if key.code == KeyCode::BackTab {
             return None;
+        }
+        if self.files.media.is_some() {
+            return self.media_key_event(*key).then_some(File::Handled);
         }
         if self.files.preview_path.is_some() {
             return None;

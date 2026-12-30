@@ -3,8 +3,10 @@
 
 //! Keyboard routing for the right-panel file workspace.
 
+use super::files::{MediaKind, SEEK_STEP_MS};
 use super::{
-    Action, DocumentPicker, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, RightPanel, Tab,
+    Action, DocumentPicker, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaRequest,
+    RightPanel, Tab,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
@@ -44,6 +46,12 @@ impl RightPanel {
                     return true;
                 }
                 return false;
+            }
+            if self.files.media.is_some()
+                && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                && self.media_key_event(*key)
+            {
+                return true;
             }
         }
         if self.files.editor.is_none() {
@@ -162,10 +170,114 @@ impl RightPanel {
             if editor_hit {
                 self.files.scroll_at(delta, true, false);
             }
+        } else if self.files.media.is_some() {
+            if let Some(video) = self.files.video.as_mut() {
+                video.seek(delta as i64 * 1000);
+                self.redraw_requested.set(true);
+            }
         } else {
             self.files.scroll_at(delta, false, false);
         }
         true
+    }
+
+    pub(super) fn toggle_media_playback(&mut self) {
+        if self.files.media.is_none() {
+            return;
+        }
+        if self.files.video.is_none() {
+            self.files.ensure_media_video();
+        }
+        if let Some(video) = self.files.video.as_mut() {
+            video.toggle_pause();
+            self.redraw_requested.set(true);
+        }
+    }
+
+    pub(super) fn request_media_zoom(&mut self) {
+        let Some(media) = self.files.media.as_ref() else {
+            return;
+        };
+        if media.kind != MediaKind::Image {
+            return;
+        }
+        let label = self
+            .files
+            .preview_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .or_else(|| media.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.pending_media_request = Some(MediaRequest::Zoom {
+            path: media.path.clone(),
+            label,
+        });
+    }
+
+    pub(super) fn open_media_external(&mut self) {
+        let Some(media) = self.files.media.as_ref() else {
+            return;
+        };
+        let path = media.path.clone();
+        match crate::video::open_external(&path) {
+            Ok(()) => self.files.message = "正在外部播放器中打开视频".to_owned(),
+            Err(error) => self.files.message = error,
+        }
+        self.redraw_requested.set(true);
+    }
+
+    pub(super) fn media_key_event(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let Some(media) = self.files.media.as_ref() else {
+            return false;
+        };
+        let kind = media.kind;
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => {
+                self.files.back();
+                true
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if kind == MediaKind::Video {
+                    self.toggle_media_playback();
+                    true
+                } else if key.code == KeyCode::Enter {
+                    self.request_media_zoom();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Left | KeyCode::Right if kind == MediaKind::Video => {
+                let delta = if key.code == KeyCode::Left {
+                    -SEEK_STEP_MS
+                } else {
+                    SEEK_STEP_MS
+                };
+                if let Some(video) = self.files.video.as_mut() {
+                    video.seek(delta);
+                    self.redraw_requested.set(true);
+                }
+                true
+            }
+            KeyCode::Char('r') if kind == MediaKind::Video => {
+                if let Some(video) = self.files.video.as_mut() {
+                    video.replay();
+                    self.redraw_requested.set(true);
+                }
+                true
+            }
+            KeyCode::Char('o') if kind == MediaKind::Video => {
+                self.open_media_external();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn file_modal_key_event(&mut self, event: &Event) -> bool {

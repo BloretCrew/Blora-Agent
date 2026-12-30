@@ -222,7 +222,7 @@ fn ffprobe_program() -> String {
         .unwrap_or_else(|| "ffprobe".to_owned())
 }
 
-fn ffmpeg_program() -> String {
+pub(crate) fn ffmpeg_program() -> String {
     #[cfg(test)]
     if let Some(program) = test_tool(true) {
         return program;

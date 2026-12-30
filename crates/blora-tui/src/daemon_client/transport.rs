@@ -57,6 +57,44 @@ impl DaemonClient {
         })
     }
 
+    pub(super) fn get_bytes(&self, path: &str) -> Result<Vec<u8>, DaemonClientError> {
+        let send = |connection: &Connection| -> Result<ureq::Response, ureq::Error> {
+            let mut request = self.agent.get(&format!("{}{path}", connection.base_url));
+            if let Some(token) = &connection.bearer_token {
+                request = request.set("Authorization", &format!("Bearer {token}"));
+            }
+            request.call()
+        };
+        let response = match send(&self.connection_snapshot()) {
+            Ok(response) => Ok(response),
+            Err(error) if self.should_reconnect(&error, true) => {
+                if self.refresh_connection().is_ok() {
+                    send(&self.connection_snapshot())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                return Err(DaemonClientError::Http {
+                    status,
+                    message: response.into_string().unwrap_or_default(),
+                });
+            }
+            Err(error) => return Err(DaemonClientError::Transport(error.to_string())),
+        };
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
+        Ok(bytes)
+    }
+
     pub(super) fn post_json<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,

@@ -83,6 +83,7 @@ pub(crate) enum Command {
     Review(SessionId),
     Acknowledge(SessionId, String),
     Open(SessionId, String),
+    OpenMedia(SessionId, String),
     Browse(SessionId, String),
     Save(SessionId, String, String, String),
     GitPanel(SessionId, git::Request),
@@ -123,6 +124,7 @@ pub(crate) enum Reply {
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
     Document(SessionId, String, String, String),
+    Media(SessionId, String, Vec<u8>),
     Directory(
         SessionId,
         Result<crate::daemon_client::DirectoryListing, String>,
@@ -1584,6 +1586,14 @@ impl Worker {
                         .ok_or("缺少文件 revision")?
                         .to_owned();
                     self.send(Reply::Document(id, path, contents, revision));
+                }
+                Command::OpenMedia(id, path) => {
+                    self.active(&id)?;
+                    let bytes = self
+                        .client
+                        .workspace_media(id.as_str(), &path)
+                        .map_err(text)?;
+                    self.send(Reply::Media(id, path, bytes));
                 }
                 Command::Save(id, path, contents, revision) => {
                     self.active(&id)?;
@@ -3220,6 +3230,17 @@ impl Ui {
                         }
                     }
                 }
+                Ok(Reply::Media(id, path, bytes)) => {
+                    changed = true;
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        if right.open_daemon_media(std::path::PathBuf::from(&path), bytes) {
+                            sidebar.set_drawer(crate::view::MobileDrawer::Right);
+                            *status = format!("预览 {path} · 点击放大 / Space 播放 · Esc 返回");
+                        } else {
+                            *status = format!("无法打开媒体文件：{path}");
+                        }
+                    }
+                }
                 Ok(Reply::Saved(id, path, contents, revision)) => {
                     changed = true;
                     if self.active.as_ref() == Some(&id) {
@@ -4657,6 +4678,11 @@ impl Ui {
                         .clone()
                         .zip(path.to_str())
                         .map(|(id, path)| Command::Open(id, path.into())),
+                    DaemonFileAction::OpenMedia(path) => self
+                        .active
+                        .clone()
+                        .zip(path.to_str())
+                        .map(|(id, path)| Command::OpenMedia(id, path.into())),
                     DaemonFileAction::Save => {
                         self.active.clone().zip(right.daemon_document()).and_then(
                             |(id, (path, contents))| {

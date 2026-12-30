@@ -5,6 +5,8 @@
 
 use crate::right_panel::editor::Editor;
 use crate::right_panel::{Action, RightPanel, layout};
+use crate::terminal_image::{self, RenderedImage};
+use crate::video::{format_duration, video_info_label};
 use crate::{i18n, theme::Theme};
 use ratatui::{
     Frame,
@@ -13,6 +15,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
+use super::MediaKind;
 use crate::right_panel::document_picker::draw_search_field;
 
 impl RightPanel {
@@ -29,7 +32,6 @@ impl RightPanel {
         if body.height == 0 || body.width == 0 {
             return None;
         }
-        let initial_hits = hits.len();
         let mut ordered_hits = Vec::new();
         let files = &self.files;
         self.explorer_area.set(None);
@@ -487,6 +489,112 @@ impl RightPanel {
             if !files.message.is_empty() {
                 position = format!("{} · {position}", files.message);
             }
+        } else if let Some(media) = files.media.as_ref() {
+            files
+                .media_viewport
+                .set((content.width as usize, content.height as usize));
+            files.max_scroll.set(0);
+            files.max_horizontal.set(0);
+            match media.kind {
+                MediaKind::Image => {
+                    let rendered = terminal_image::render_preview_image(
+                        &media.path,
+                        content.width as usize,
+                        content.height as usize,
+                    );
+                    let mut parts = vec!["图片".to_owned()];
+                    if let Some((width, height)) = media.dimensions {
+                        parts.push(format!("{width}x{height}"));
+                    }
+                    parts.push(format_media_size(media.size));
+                    if rendered.is_some() {
+                        parts.push("点击放大".to_owned());
+                    }
+                    if let Some(image) = rendered.as_ref() {
+                        let area = draw_rendered_media(frame, content, image);
+                        if !area.is_empty() {
+                            let label = files
+                                .preview_path
+                                .as_ref()
+                                .and_then(|path| path.file_name())
+                                .or_else(|| media.path.file_name())
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            ordered_hits.push((
+                                area,
+                                Action::MediaZoom {
+                                    path: media.path.clone(),
+                                    label,
+                                },
+                            ));
+                        }
+                    } else {
+                        draw_media_message(frame, content, "无法读取图片预览", &theme);
+                    }
+                    position = parts.join(" · ");
+                }
+                MediaKind::Video => {
+                    if let Some(rendered) =
+                        files.video.as_ref().and_then(|video| video.frame.as_ref())
+                    {
+                        let _ = draw_rendered_media(frame, content, rendered);
+                    } else {
+                        let hint = files
+                            .video
+                            .as_ref()
+                            .and_then(|video| video.error.clone())
+                            .unwrap_or_else(|| {
+                                if files.video.as_ref().is_some_and(|video| !video.paused) {
+                                    "正在加载视频…".to_owned()
+                                } else {
+                                    "按 Space 播放".to_owned()
+                                }
+                            });
+                        draw_media_message(frame, content, &hint, &theme);
+                    }
+                    if !content.is_empty() {
+                        ordered_hits.push((content, Action::MediaToggle));
+                    }
+                    let (position_ms, finished, playing) =
+                        files.video.as_ref().map_or((0, false, false), |video| {
+                            (video.position_ms, video.finished, video.is_playing())
+                        });
+                    let duration_ms = media.info.as_ref().map_or(0, |info| info.duration_ms);
+                    let time = if duration_ms > 0 {
+                        format!(
+                            "{}/{}",
+                            format_duration(position_ms),
+                            format_duration(duration_ms)
+                        )
+                    } else {
+                        format_duration(position_ms)
+                    };
+                    let action = if playing {
+                        "Space 暂停"
+                    } else if finished {
+                        "Space 重播"
+                    } else {
+                        "Space 播放"
+                    };
+                    let info_label = media
+                        .info
+                        .as_ref()
+                        .map(video_info_label)
+                        .filter(|label| !label.is_empty())
+                        .map(|label| format!(" · {label}"))
+                        .unwrap_or_default();
+                    let mut status =
+                        format!("视频 {time}{info_label} · {action} · ←→ 5s · r 重播 · o 外部");
+                    if let Some(error) = files.video.as_ref().and_then(|video| video.error.as_ref())
+                    {
+                        status = format!("{error} · {status}");
+                    }
+                    position = status;
+                }
+            }
+            if !files.message.is_empty() {
+                position = format!("{} · {position}", files.message);
+            }
         } else if let Some(preview_text) = files.preview.as_deref() {
             let dark = theme.is_dark();
             let preview_path = files.preview_path.as_deref().unwrap_or(&files.directory);
@@ -733,7 +841,7 @@ impl RightPanel {
                     frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), area);
                     ordered_hits.push((area, action));
                 }
-                prepend_file_hits(hits, initial_hits, &ordered_hits);
+                prepend_file_hits(hits, &ordered_hits);
                 return None;
             }
             for (index, (label, action)) in labels.into_iter().enumerate() {
@@ -751,21 +859,49 @@ impl RightPanel {
                 );
             }
         }
-        prepend_file_hits(hits, initial_hits, &ordered_hits);
+        prepend_file_hits(hits, &ordered_hits);
         files.editor.as_ref().map(|_| content)
     }
 }
 
-fn prepend_file_hits(
-    hits: &mut Vec<(Rect, Action)>,
-    initial_hits: usize,
-    ordered_hits: &[(Rect, Action)],
-) {
+fn draw_rendered_media(frame: &mut Frame<'_>, content: Rect, rendered: &RenderedImage) -> Rect {
+    let cols = rendered.cols.min(usize::from(content.width)) as u16;
+    let rows = rendered.rows.min(usize::from(content.height)) as u16;
+    if cols == 0 || rows == 0 {
+        return Rect::default();
+    }
+    let x = content.x + (content.width - cols) / 2;
+    let y = content.y + (content.height - rows) / 2;
+    for (row, line) in rendered.lines().into_iter().take(rows as usize).enumerate() {
+        frame.render_widget(Paragraph::new(line), Rect::new(x, y + row as u16, cols, 1));
+    }
+    Rect::new(x, y, cols, rows)
+}
+
+fn draw_media_message(frame: &mut Frame<'_>, content: Rect, message: &str, theme: &Theme) {
+    let y = content.y + content.height.saturating_sub(1) / 2;
+    frame.render_widget(
+        Paragraph::new(message.to_owned()).style(theme.fg(theme.text_dim)),
+        Rect::new(content.x, y, content.width, 1),
+    );
+}
+
+fn format_media_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn prepend_file_hits(hits: &mut Vec<(Rect, Action)>, ordered_hits: &[(Rect, Action)]) {
     if ordered_hits.is_empty() {
         return;
     }
-    let mut merged = Vec::with_capacity(ordered_hits.len() + hits.len() - initial_hits);
+    let mut merged = Vec::with_capacity(ordered_hits.len() + hits.len());
     merged.extend(ordered_hits.iter().rev().cloned());
-    merged.extend(hits.drain(initial_hits..));
-    hits.extend(merged);
+    merged.extend(hits.drain(..));
+    *hits = merged;
 }

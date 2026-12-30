@@ -305,6 +305,7 @@ impl RightPanel {
         {
             self.set_chat_wake(wake.clone());
         }
+        self.files.reduce_motion = self.reduce_motion;
         if let Some(terminal) = self.terminal.as_mut() {
             if self.active == Tab::Terminal {
                 terminal.poll();

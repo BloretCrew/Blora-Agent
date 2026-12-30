@@ -56,11 +56,19 @@ pub(crate) enum Action {
     Bottom,
     ExpandId,
     Agent(usize),
+    MediaZoom { path: PathBuf, label: String },
+    MediaToggle,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MediaRequest {
+    Zoom { path: PathBuf, label: String },
 }
 
 pub(crate) enum DaemonFileAction {
     Browse(PathBuf),
     Open(PathBuf),
+    OpenMedia(PathBuf),
     Save,
     Hide,
     Handled,
@@ -152,6 +160,30 @@ impl super::RightPanel {
                     chat.unread.set(0);
                 }
             }
+            Action::MediaZoom { path, label } => {
+                self.pending_media_request = Some(MediaRequest::Zoom { path, label });
+            }
+            Action::MediaToggle => {
+                self.toggle_media_playback();
+            }
         }
+    }
+
+    pub(crate) fn take_media_request(&mut self) -> Option<MediaRequest> {
+        self.pending_media_request.take()
+    }
+
+    pub(crate) fn poll_media(&mut self, modal_open: bool) -> bool {
+        if self.active != Tab::Files || self.area.get().is_none() || modal_open {
+            if let Some(video) = self.files.video.as_mut() {
+                video.pause();
+            }
+            return false;
+        }
+        self.files.poll_media()
+    }
+
+    pub(crate) fn media_playing(&self) -> bool {
+        self.active == Tab::Files && self.area.get().is_some() && self.files.media_playing()
     }
 }

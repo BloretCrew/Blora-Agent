@@ -33,7 +33,9 @@ mod tabs;
 mod terminal;
 mod terminal_events;
 pub use action::Tab;
-pub(crate) use action::{Action, Control, ControlOwner, DaemonFileAction, VisibilityAction};
+pub(crate) use action::{
+    Action, Control, ControlOwner, DaemonFileAction, MediaRequest, VisibilityAction,
+};
 pub(crate) use agents::AgentControl;
 use files::*;
 
@@ -97,6 +99,7 @@ pub struct RightPanel {
     mobile_drawer: std::cell::Cell<bool>,
     agents_drawer_requested: bool,
     hits: std::cell::RefCell<Vec<(Rect, Action)>>,
+    pending_media_request: Option<MediaRequest>,
     text_selection: std::cell::RefCell<panel_selection::State>,
     files: Files,
     transitions: animation::TransitionState,
@@ -149,6 +152,7 @@ impl Default for RightPanel {
             mobile_drawer: false.into(),
             agents_drawer_requested: false,
             hits: std::cell::RefCell::new(vec![]),
+            pending_media_request: None,
             text_selection: std::cell::RefCell::new(panel_selection::State::default()),
             files: Files::new(),
             transitions: animation::TransitionState::default(),

@@ -752,6 +752,57 @@ mod tests {
     }
 
     #[test]
+    fn workspace_media_client_reads_raw_bytes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let payload = b"\x89PNG\r\n\x1a\nbinary".to_vec();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                (
+                    "GET /health",
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                (
+                    "GET /api/workspace/media?session=ses_media&path=assets%2Fphoto.png",
+                    payload.clone(),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                assert!(
+                    request.starts_with(&format!("{expected} HTTP/1.1")),
+                    "{request}"
+                );
+                if expected != "GET /health" {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer")
+                    );
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let client =
+            DaemonClient::connect_with_token(endpoint, Some("media-token".to_owned())).unwrap();
+        let bytes = client
+            .workspace_media("ses_media", "assets/photo.png")
+            .unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\nbinary");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn workspace_put_client_sends_session_path_and_expected_revision() {
         use std::io::Write;
         use std::net::TcpListener;

@@ -57,6 +57,80 @@ pub(crate) fn workspace_file_target(
     Ok(target)
 }
 
+const MAX_WORKSPACE_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn media_mime(path: &FsPath) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "avif" => Some("image/avif"),
+        "qoi" => Some("image/qoi"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        _ => None,
+    }
+}
+
+pub(crate) fn read_workspace_media(
+    workspace: &FsPath,
+    path: &str,
+) -> Result<(Vec<u8>, &'static str), ApiError> {
+    if process_log_path(&workspace.join(path)) {
+        return Err(ApiError::forbidden());
+    }
+    let mime = media_mime(FsPath::new(path)).ok_or_else(ApiError::forbidden)?;
+    let target = workspace_file_target(workspace, path)?;
+    let metadata = std::fs::symlink_metadata(&target).map_err(|_| ApiError::forbidden())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ApiError::forbidden());
+    }
+    if metadata.len() > MAX_WORKSPACE_MEDIA_BYTES {
+        return Err(ApiError::conflict(
+            "workspace media exceeds the 64 MiB limit",
+        ));
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&target)
+        .and_then(|file| {
+            file.take(MAX_WORKSPACE_MEDIA_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| ApiError("cannot read workspace media".to_owned()))?;
+    if bytes.len() as u64 > MAX_WORKSPACE_MEDIA_BYTES {
+        return Err(ApiError::conflict(
+            "workspace media exceeds the 64 MiB limit",
+        ));
+    }
+    Ok((bytes, mime))
+}
+
+pub(crate) async fn workspace_media(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let workspace = query_workspace(&state, &headers, query.session.as_deref())?;
+    let path = query.path.clone();
+    let (bytes, mime) =
+        tokio::task::spawn_blocking(move || read_workspace_media(&workspace, &path))
+            .await
+            .map_err(|_| ApiError("workspace read failed".to_owned()))??;
+    let mut response_headers = HttpHeaderMap::new();
+    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((response_headers, bytes).into_response())
+}
+
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceWriteBody {
     session: String,
@@ -233,4 +307,32 @@ pub(crate) async fn workspace_file(
         "contents": contents,
         "revision": revision,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_media_reads_images_and_rejects_guarded_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("photo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(root.join("notes.txt"), b"text").unwrap();
+        std::fs::create_dir(root.join("folder.png")).unwrap();
+        std::fs::create_dir_all(root.join(".blora/processes")).unwrap();
+        std::fs::write(root.join(".blora/processes/log.png"), b"log").unwrap();
+
+        let (bytes, mime) = read_workspace_media(root, "photo.png").unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(mime, "image/png");
+        assert!(read_workspace_media(root, "notes.txt").is_err());
+        assert!(read_workspace_media(root, "folder.png").is_err());
+        assert!(read_workspace_media(root, "../photo.png").is_err());
+        assert!(read_workspace_media(root, ".blora/processes/log.png").is_err());
+
+        let oversized = std::fs::File::create(root.join("huge.mp4")).unwrap();
+        oversized.set_len(64 * 1024 * 1024 + 1).unwrap();
+        assert!(read_workspace_media(root, "huge.mp4").is_err());
+    }
 }

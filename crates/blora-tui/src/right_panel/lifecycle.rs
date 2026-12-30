@@ -190,6 +190,7 @@ impl RightPanel {
     }
 
     pub(super) fn sync_files(&mut self, runtime: &Runtime, workspace: &Path) {
+        self.files.reduce_motion = self.reduce_motion;
         self.files.sync(workspace);
         self.workspace_state
             .restore_if_changed(&mut self.files, runtime);

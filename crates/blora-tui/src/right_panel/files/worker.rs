@@ -12,6 +12,38 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "qoi",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::right_panel) enum MediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::right_panel) struct MediaData {
+    pub(in crate::right_panel) kind: MediaKind,
+    pub(in crate::right_panel) path: PathBuf,
+    pub(in crate::right_panel) size: u64,
+    pub(in crate::right_panel) dimensions: Option<(u32, u32)>,
+    pub(in crate::right_panel) info: Option<crate::video::VideoInfo>,
+}
+
+pub(in crate::right_panel) fn media_kind_for_path(path: &Path) -> Option<MediaKind> {
+    if crate::video::is_video_path(path) {
+        return Some(MediaKind::Video);
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|candidate| *candidate == extension)
+        .then_some(MediaKind::Image)
+}
+
 pub(in crate::right_panel) struct FileResult {
     pub(in crate::right_panel) generation: u64,
     pub(in crate::right_panel) result: Result<FileData, String>,
@@ -19,6 +51,7 @@ pub(in crate::right_panel) struct FileResult {
 pub(in crate::right_panel) enum FileData {
     List(Vec<FileEntry>),
     Preview(String),
+    Media(MediaData),
     Document {
         preview: String,
         editor: Option<Editor>,
@@ -181,6 +214,42 @@ pub(in crate::right_panel) fn read_file_data_cancelled(
             return Err(i18n::tr("right.special", "仅支持预览普通文件"));
         }
         file_cancelled(cancel)?;
+        if let Some(kind) = media_kind_for_path(&path) {
+            let metadata = fs::metadata(&path).map_err(|e| file_read_error(&path, e))?;
+            let limit = match kind {
+                MediaKind::Image => MAX_IMAGE_BYTES,
+                MediaKind::Video => MAX_VIDEO_BYTES,
+            };
+            if metadata.len() > limit {
+                let limit_label = match kind {
+                    MediaKind::Image => "20 MiB",
+                    MediaKind::Video => "64 MiB",
+                };
+                return Err(format!(
+                    "{}（{limit_label}）",
+                    i18n::tr("right.media_too_large", "媒体文件超过预览大小上限")
+                ));
+            }
+            file_cancelled(cancel)?;
+            let dimensions = if kind == MediaKind::Image {
+                image::image_dimensions(&path).ok()
+            } else {
+                None
+            };
+            let info = if kind == MediaKind::Video {
+                crate::video::probe_cached(&path)
+            } else {
+                None
+            };
+            file_cancelled(cancel)?;
+            return Ok(FileData::Media(MediaData {
+                kind,
+                path,
+                size: metadata.len(),
+                dimensions,
+                info,
+            }));
+        }
         let mut file = fs::File::open(&path).map_err(|e| file_read_error(&path, e))?;
         let metadata = file.metadata().map_err(|e| file_read_error(&path, e))?;
         let truncated = metadata.len() > 65536;

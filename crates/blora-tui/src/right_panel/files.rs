@@ -2,6 +2,8 @@
 use super::editor::Editor;
 use super::*;
 mod interaction;
+mod media_cache;
+mod video;
 
 #[derive(Clone, Debug)]
 pub(super) enum Leave {
@@ -18,6 +20,7 @@ pub(super) struct OpenDocument {
     pub(super) editor: Option<Editor>,
     pub(super) preview: String,
     pub(super) reason: String,
+    pub(super) media: Option<MediaData>,
     pub(super) scroll: usize,
     pub(super) horizontal: usize,
 }
@@ -39,6 +42,8 @@ mod render;
 mod worker;
 mod workspace_state;
 
+pub(super) use video::MediaVideo;
+pub(in crate::right_panel) use video::SEEK_STEP_MS;
 pub(super) use worker::*;
 pub(in crate::right_panel) use workspace_state::WorkspaceState;
 pub(super) struct Files {
@@ -59,6 +64,11 @@ pub(super) struct Files {
     pub(super) preview: Option<String>,
     pub(super) preview_path: Option<PathBuf>,
     pub(super) preview_cache: std::cell::RefCell<Option<super::editor::Preview>>,
+    pub(super) media: Option<MediaData>,
+    pub(super) video: Option<MediaVideo>,
+    pub(super) media_viewport: std::cell::Cell<(usize, usize)>,
+    pub(super) media_cache: media_cache::MediaCache,
+    pub(super) reduce_motion: bool,
     pub(super) horizontal: usize,
     pub(super) max_scroll: std::cell::Cell<usize>,
     pub(super) max_horizontal: std::cell::Cell<usize>,
@@ -76,6 +86,7 @@ pub(super) struct Files {
 }
 impl Drop for Files {
     fn drop(&mut self) {
+        self.stop_media();
         self.cancel();
         self.worker.stop_and_join(&mut self.handle);
     }
@@ -210,6 +221,11 @@ impl Files {
             preview: None,
             preview_path: None,
             preview_cache: std::cell::RefCell::new(None),
+            media: None,
+            video: None,
+            media_viewport: std::cell::Cell::new((0, 0)),
+            media_cache: media_cache::MediaCache::default(),
+            reduce_motion: false,
             horizontal: 0,
             max_scroll: 0.into(),
             max_horizontal: 0.into(),
@@ -234,9 +250,12 @@ impl Files {
         self.capture_active_document();
         self.active_document = None;
         self.cancel();
+        self.stop_media();
         self.message = i18n::tr("right.loading", "加载中…");
         self.preview = None;
         self.editor = None;
+        self.max_scroll.set(0);
+        self.max_horizontal.set(0);
         if !preview && !self.directory.as_os_str().is_empty() {
             self.positions
                 .insert(self.directory.clone(), (self.selected, self.scroll));
@@ -299,9 +318,74 @@ impl Files {
         self.expanded.clear();
         self.preview = None;
         self.preview_path = None;
+        self.stop_media();
+        self.media_cache.clear();
         self.positions.clear();
         self.restore = None;
         self.message.clear();
+    }
+
+    pub(super) fn stop_media(&mut self) {
+        self.media = None;
+        self.video = None;
+        self.max_scroll.set(0);
+        self.max_horizontal.set(0);
+    }
+
+    pub(super) fn stop_video(&mut self) {
+        self.video = None;
+    }
+
+    pub(super) fn ensure_media_video(&mut self) {
+        let Some(media) = self.media.as_ref() else {
+            self.video = None;
+            return;
+        };
+        if media.kind != MediaKind::Video {
+            self.video = None;
+            return;
+        }
+        if self.video.is_some() {
+            return;
+        }
+        let (cols, rows) = self.media_viewport.get();
+        let (cols, rows) = if cols == 0 || rows == 0 {
+            (36, 12)
+        } else {
+            (cols, rows)
+        };
+        let mut video = MediaVideo::new(&media.path, media.info.clone(), cols, rows);
+        if !self.reduce_motion {
+            video.play();
+        }
+        self.video = Some(video);
+    }
+
+    pub(in crate::right_panel) fn poll_media(&mut self) -> bool {
+        let Some(media) = self.media.as_ref() else {
+            return false;
+        };
+        if media.kind != MediaKind::Video {
+            return false;
+        }
+        if self.video.is_none() {
+            self.ensure_media_video();
+        }
+        let (cols, rows) = self.media_viewport.get();
+        let mut changed = false;
+        if let Some(video) = self.video.as_mut() {
+            if cols > 0 && rows > 0 && video.resize(cols, rows) {
+                changed = true;
+            }
+            if video.drain_latest() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(in crate::right_panel) fn media_playing(&self) -> bool {
+        self.video.as_ref().is_some_and(MediaVideo::is_playing)
     }
 
     pub(super) fn sync(&mut self, root: &Path) {
@@ -323,6 +407,7 @@ impl Files {
             self.active_document = None;
             self.restore = None;
             self.directory.clear();
+            self.stop_media();
             self.root = root.to_path_buf();
             self.load(root.to_path_buf(), false);
         }
@@ -445,10 +530,24 @@ impl Files {
                         self.register_active_document(path);
                     }
                 }
+                Ok(FileData::Media(media)) => {
+                    self.restore_position = None;
+                    self.pending_line = None;
+                    self.preview = None;
+                    self.editor = None;
+                    self.stop_video();
+                    self.media = Some(media);
+                    self.message = String::new();
+                    self.ensure_media_video();
+                    if let Some(path) = self.preview_path.clone() {
+                        self.register_active_document(path);
+                    }
+                }
                 Err(error) => {
                     self.restore_position = None;
                     self.pending_line = None;
                     self.preview = None;
+                    self.stop_media();
                     self.entries.clear();
                     self.selected = 0;
                     self.message = error;
@@ -574,6 +673,7 @@ impl Files {
             document.editor = snapshot;
             document.preview = self.preview.clone().unwrap_or_default();
             document.reason = self.message.clone();
+            document.media = self.media.clone();
             document.scroll = self.scroll;
             document.horizontal = self.horizontal;
         }
@@ -584,14 +684,29 @@ impl Files {
         }
         self.capture_active_document();
         self.cancel();
-        let document = &mut self.documents[index];
-        self.root = document.root.clone();
-        self.preview_path = Some(document.path.clone());
-        self.editor = document.editor.as_ref().map(Editor::clone_state);
-        self.preview = Some(document.preview.clone());
-        self.message = document.reason.clone();
-        self.scroll = document.scroll;
-        self.horizontal = document.horizontal;
+        self.stop_media();
+        let (root, path, editor, preview, reason, media, scroll, horizontal) = {
+            let document = &self.documents[index];
+            (
+                document.root.clone(),
+                document.path.clone(),
+                document.editor.as_ref().map(Editor::clone_state),
+                document.preview.clone(),
+                document.reason.clone(),
+                document.media.clone(),
+                document.scroll,
+                document.horizontal,
+            )
+        };
+        self.root = root;
+        self.preview_path = Some(path);
+        self.editor = editor;
+        self.preview = Some(preview);
+        self.message = reason;
+        self.media = media;
+        self.ensure_media_video();
+        self.scroll = scroll;
+        self.horizontal = horizontal;
         self.active_document = Some(index);
     }
     pub(super) fn register_active_document(&mut self, path: PathBuf) {
@@ -622,6 +737,7 @@ impl Files {
                 editor,
                 preview: self.preview.clone().unwrap_or_default(),
                 reason: self.message.clone(),
+                media: self.media.clone(),
                 scroll: self.scroll,
                 horizontal: self.horizontal,
             });
@@ -648,6 +764,7 @@ impl Files {
         }
         self.capture_active_document();
         self.cancel();
+        self.stop_media();
         self.active_document = None;
         self.preview_path = Some(path.clone());
         self.preview = None;
@@ -722,15 +839,13 @@ impl Files {
             other => other,
         };
         if active {
+            self.stop_media();
             self.editor = None;
             self.preview = None;
             self.preview_path = None;
-            self.active_document = if self.documents.is_empty() {
-                None
-            } else {
-                Some(index.min(self.documents.len() - 1))
-            };
-            if let Some(next) = self.active_document {
+            self.active_document = None;
+            if !self.documents.is_empty() {
+                let next = index.min(self.documents.len() - 1);
                 self.activate_document(next);
             }
         }
@@ -850,6 +965,7 @@ impl Files {
                 self.documents.clear();
                 self.active_document = None;
                 self.editor = None;
+                self.stop_media();
             }
             _ => {
                 self.capture_active_document();
@@ -887,6 +1003,7 @@ impl Files {
         self.capture_active_document();
         self.active_document = None;
         self.editor = None;
+        self.stop_media();
         self.cancel();
         self.message.clear();
         if self.preview_path.take().is_some() {
@@ -908,6 +1025,7 @@ impl Files {
         self.capture_active_document();
         self.active_document = None;
         self.editor = None;
+        self.stop_media();
         self.preview = None;
         self.preview_path = None;
         self.scroll = 0;

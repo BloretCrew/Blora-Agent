@@ -18,7 +18,7 @@ mod session_policy;
 mod workspace;
 mod workspace_directory;
 pub(crate) use files::{
-    REVISION_CONFLICT, read_editable_file, workspace_file, workspace_file_target,
+    REVISION_CONFLICT, read_editable_file, workspace_file, workspace_file_target, workspace_media,
     write_workspace_file, write_workspace_file_inner,
 };
 pub(crate) use path_policy::bounded_path;
