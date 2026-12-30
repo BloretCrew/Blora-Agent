@@ -38,6 +38,7 @@ mod main_daemon_git;
 mod main_keyboard;
 mod main_pointer;
 mod mcp_dialog_actions;
+mod media;
 mod traffic_controls;
 pub(crate) use interaction_state::TOOL_SUMMARY_DOUBLE_CLICK;
 pub(crate) use interaction_state::global_quit;

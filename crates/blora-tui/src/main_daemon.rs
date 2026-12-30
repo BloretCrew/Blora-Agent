@@ -1612,25 +1612,33 @@ impl Worker {
                 }
                 Command::Open(id, path) => {
                     self.active(&id)?;
-                    let body = self
-                        .client
-                        .editable_workspace_file(id.as_str(), &path)
-                        .map_err(|error| {
-                            if path == crate::view::MCP_CONFIG_PATH {
-                                format!("无法打开 {path}：{}", text(error))
-                            } else {
-                                text(error)
-                            }
-                        })?;
-                    if body["path"] != path {
-                        return Err("daemon returned a different file".into());
+                    if crate::media::media_kind_for_path(std::path::Path::new(&path)).is_some() {
+                        let bytes = self
+                            .client
+                            .workspace_media(id.as_str(), &path)
+                            .map_err(text)?;
+                        self.send(Reply::Media(id, path, bytes));
+                    } else {
+                        let body = self
+                            .client
+                            .editable_workspace_file(id.as_str(), &path)
+                            .map_err(|error| {
+                                if path == crate::view::MCP_CONFIG_PATH {
+                                    format!("无法打开 {path}：{}", text(error))
+                                } else {
+                                    text(error)
+                                }
+                            })?;
+                        if body["path"] != path {
+                            return Err("daemon returned a different file".into());
+                        }
+                        let contents = body["contents"].as_str().ok_or("缺少文件内容")?.to_owned();
+                        let revision = body["revision"]
+                            .as_str()
+                            .ok_or("缺少文件 revision")?
+                            .to_owned();
+                        self.send(Reply::Document(id, path, contents, revision));
                     }
-                    let contents = body["contents"].as_str().ok_or("缺少文件内容")?.to_owned();
-                    let revision = body["revision"]
-                        .as_str()
-                        .ok_or("缺少文件 revision")?
-                        .to_owned();
-                    self.send(Reply::Document(id, path, contents, revision));
                 }
                 Command::OpenMedia(id, path) => {
                     self.active(&id)?;

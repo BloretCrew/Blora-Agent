@@ -58,6 +58,7 @@ pub(crate) enum Action {
     Agent(usize),
     MediaZoom { path: PathBuf, label: String },
     MediaToggle,
+    MediaExternal,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +166,9 @@ impl super::RightPanel {
             }
             Action::MediaToggle => {
                 self.toggle_media_playback();
+            }
+            Action::MediaExternal => {
+                self.open_media_external();
             }
         }
     }

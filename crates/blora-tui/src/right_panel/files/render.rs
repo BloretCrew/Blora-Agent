@@ -591,6 +591,18 @@ impl RightPanel {
                     }
                     position = status;
                 }
+                MediaKind::Audio => {
+                    draw_media_message(
+                        frame,
+                        content,
+                        "音频文件 · 按 o 或点击使用外部播放器",
+                        &theme,
+                    );
+                    if !content.is_empty() {
+                        ordered_hits.push((content, Action::MediaExternal));
+                    }
+                    position = format!("音频 · {} · o 外部播放", format_media_size(media.size));
+                }
             }
             if !files.message.is_empty() {
                 position = format!("{} · {position}", files.message);

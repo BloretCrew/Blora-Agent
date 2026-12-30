@@ -14,15 +14,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
-const IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "qoi",
-];
+const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::right_panel) enum MediaKind {
-    Image,
-    Video,
-}
+pub(in crate::right_panel) use crate::media::{MediaKind, media_kind_for_path};
 
 #[derive(Clone, Debug)]
 pub(in crate::right_panel) struct MediaData {
@@ -31,17 +25,6 @@ pub(in crate::right_panel) struct MediaData {
     pub(in crate::right_panel) size: u64,
     pub(in crate::right_panel) dimensions: Option<(u32, u32)>,
     pub(in crate::right_panel) info: Option<crate::video::VideoInfo>,
-}
-
-pub(in crate::right_panel) fn media_kind_for_path(path: &Path) -> Option<MediaKind> {
-    if crate::video::is_video_path(path) {
-        return Some(MediaKind::Video);
-    }
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|candidate| *candidate == extension)
-        .then_some(MediaKind::Image)
 }
 
 pub(in crate::right_panel) struct FileResult {
@@ -219,11 +202,12 @@ pub(in crate::right_panel) fn read_file_data_cancelled(
             let limit = match kind {
                 MediaKind::Image => MAX_IMAGE_BYTES,
                 MediaKind::Video => MAX_VIDEO_BYTES,
+                MediaKind::Audio => MAX_AUDIO_BYTES,
             };
             if metadata.len() > limit {
                 let limit_label = match kind {
                     MediaKind::Image => "20 MiB",
-                    MediaKind::Video => "64 MiB",
+                    MediaKind::Video | MediaKind::Audio => "64 MiB",
                 };
                 return Err(format!(
                     "{}（{limit_label}）",

@@ -1874,6 +1874,15 @@ fn media_worker_classifies_images_videos_and_rejects_oversized() {
         }
         _ => panic!("expected video media"),
     }
+    let audio = root.join("song.mp3");
+    fs::write(&audio, b"fake audio").unwrap();
+    match read_file_data(root, &audio, true).unwrap() {
+        FileData::Media(media) => {
+            assert_eq!(media.kind, MediaKind::Audio);
+            assert_eq!(media.size, 10);
+        }
+        _ => panic!("expected audio media"),
+    }
     let oversized = root.join("huge.png");
     let file = fs::File::create(&oversized).unwrap();
     file.set_len(20 * 1024 * 1024 + 1).unwrap();
@@ -1941,6 +1950,35 @@ fn right_panel_image_preview_registers_zoom_hit_and_request() {
 }
 
 #[test]
+fn daemon_file_browser_routes_media_to_open_media() {
+    let mut panel = RightPanel::default();
+    let listing: crate::daemon_client::DirectoryListing =
+        serde_json::from_value(serde_json::json!({"path":"", "entries":[
+            {"name":"clip.mp4","directory":false},
+            {"name":"song.mp3","directory":false},
+            {"name":"notes.txt","directory":false}
+        ]}))
+        .unwrap();
+    panel.show_daemon_directory(listing);
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    panel.files.selected = 0;
+    assert!(matches!(
+        panel.daemon_file_action(&enter),
+        Some(DaemonFileAction::OpenMedia(path)) if path == Path::new("clip.mp4")
+    ));
+    panel.files.selected = 1;
+    assert!(matches!(
+        panel.daemon_file_action(&enter),
+        Some(DaemonFileAction::OpenMedia(path)) if path == Path::new("song.mp3")
+    ));
+    panel.files.selected = 2;
+    assert!(matches!(
+        panel.daemon_file_action(&enter),
+        Some(DaemonFileAction::Open(path)) if path == Path::new("notes.txt")
+    ));
+}
+
+#[test]
 fn daemon_media_preview_uses_local_cache_and_reuses_tab() {
     let mut panel = RightPanel::default();
     panel.tabs.push(Tab::Files);
@@ -1963,6 +2001,42 @@ fn daemon_media_preview_uses_local_cache_and_reuses_tab() {
     assert_eq!(panel.files.documents.len(), 1);
     drop(panel);
     assert!(!cache_dir.exists());
+}
+
+#[test]
+fn right_panel_audio_preview_registers_external_hit() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("song.mp3");
+    fs::write(&path, b"fake audio").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.active = Tab::Files;
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    panel.files.root = directory.path().to_path_buf();
+    panel.files.directory = directory.path().to_path_buf();
+    panel.files.preview_path = Some(path.clone());
+    panel.files.media = Some(MediaData {
+        kind: MediaKind::Audio,
+        path,
+        size: 10,
+        dimensions: None,
+        info: None,
+    });
+    let sidebar = crate::view::SidebarState::default();
+    let model = media_frame_model(&panel, &sidebar, directory.path());
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    terminal
+        .draw(|frame| panel.draw(frame, &model, Rect::new(0, 0, 40, 20)))
+        .unwrap();
+    assert!(
+        panel
+            .hits
+            .borrow()
+            .iter()
+            .any(|(_, action)| matches!(action, Action::MediaExternal))
+    );
 }
 
 #[test]

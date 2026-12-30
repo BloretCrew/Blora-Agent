@@ -220,8 +220,13 @@ impl RightPanel {
             return;
         };
         let path = media.path.clone();
+        let label = match media.kind {
+            MediaKind::Image => "图片",
+            MediaKind::Video => "视频",
+            MediaKind::Audio => "音频",
+        };
         match crate::video::open_external(&path) {
-            Ok(()) => self.files.message = "正在外部播放器中打开视频".to_owned(),
+            Ok(()) => self.files.message = format!("正在外部播放器中打开{label}"),
             Err(error) => self.files.message = error,
         }
         self.redraw_requested.set(true);
@@ -242,17 +247,21 @@ impl RightPanel {
                 self.files.back();
                 true
             }
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                if kind == MediaKind::Video {
+            KeyCode::Char(' ') | KeyCode::Enter => match kind {
+                MediaKind::Video => {
                     self.toggle_media_playback();
                     true
-                } else if key.code == KeyCode::Enter {
+                }
+                MediaKind::Audio => {
+                    self.open_media_external();
+                    true
+                }
+                MediaKind::Image if key.code == KeyCode::Enter => {
                     self.request_media_zoom();
                     true
-                } else {
-                    false
                 }
-            }
+                MediaKind::Image => false,
+            },
             KeyCode::Left | KeyCode::Right if kind == MediaKind::Video => {
                 let delta = if key.code == KeyCode::Left {
                     -SEEK_STEP_MS
@@ -272,7 +281,7 @@ impl RightPanel {
                 }
                 true
             }
-            KeyCode::Char('o') if kind == MediaKind::Video => {
+            KeyCode::Char('o') if kind != MediaKind::Image => {
                 self.open_media_external();
                 true
             }

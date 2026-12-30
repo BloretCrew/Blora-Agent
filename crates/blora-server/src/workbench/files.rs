@@ -76,6 +76,15 @@ fn media_mime(path: &FsPath) -> Option<&'static str> {
         "mov" => Some("video/quicktime"),
         "mkv" => Some("video/x-matroska"),
         "avi" => Some("video/x-msvideo"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "aac" => Some("audio/aac"),
+        "m4a" => Some("audio/mp4"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "wma" => Some("audio/x-ms-wma"),
+        "aiff" | "aif" => Some("audio/aiff"),
         _ => None,
     }
 }
@@ -326,6 +335,10 @@ mod tests {
         let (bytes, mime) = read_workspace_media(root, "photo.png").unwrap();
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
         assert_eq!(mime, "image/png");
+        std::fs::write(root.join("song.mp3"), b"ID3").unwrap();
+        let (bytes, mime) = read_workspace_media(root, "song.mp3").unwrap();
+        assert_eq!(bytes, b"ID3");
+        assert_eq!(mime, "audio/mpeg");
         assert!(read_workspace_media(root, "notes.txt").is_err());
         assert!(read_workspace_media(root, "folder.png").is_err());
         assert!(read_workspace_media(root, "../photo.png").is_err());

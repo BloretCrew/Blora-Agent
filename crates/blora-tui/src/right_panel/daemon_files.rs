@@ -186,6 +186,10 @@ impl RightPanel {
                     self.toggle_media_playback();
                     Some(File::Handled)
                 }
+                Some(Action::MediaExternal) if self.active == Tab::Files => {
+                    self.open_media_external();
+                    Some(File::Handled)
+                }
                 _ => None,
             };
         }
