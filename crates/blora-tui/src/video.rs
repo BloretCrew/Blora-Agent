@@ -225,10 +225,7 @@ fn ffprobe_program() -> String {
     if let Some(program) = test_tool(false) {
         return program;
     }
-    std::env::var("BLORA_FFPROBE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "ffprobe".to_owned())
+    resolve_program("BLORA_FFPROBE", "ffprobe")
 }
 
 pub(crate) fn ffmpeg_program() -> String {
@@ -236,10 +233,36 @@ pub(crate) fn ffmpeg_program() -> String {
     if let Some(program) = test_tool(true) {
         return program;
     }
-    std::env::var("BLORA_FFMPEG")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "ffmpeg".to_owned())
+    resolve_program("BLORA_FFMPEG", "ffmpeg")
+}
+
+fn resolve_program(env_key: &str, name: &str) -> String {
+    if let Ok(value) = std::env::var(env_key) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_owned();
+        }
+    }
+    if let Some(path) = fallback_program_path(name) {
+        return path;
+    }
+    name.to_owned()
+}
+
+fn fallback_program_path(name: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".local/bin").join(name));
+        candidates.push(home.join("bin").join(name));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    candidates.push(PathBuf::from("/usr/bin").join(name));
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 /// Probe video metadata with caching. Returns `None` when ffprobe is missing
