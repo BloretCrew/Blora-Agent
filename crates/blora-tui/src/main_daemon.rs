@@ -314,23 +314,26 @@ impl MainDaemon {
                 } else if poll_due {
                     poll_due = false;
                     checked = Instant::now();
-                    let mode =
-                        if worker.attached.as_ref().is_some_and(|active| {
-                            active.running && active.projection.session.is_some()
-                        }) {
-                            RefreshMode::State
-                        } else {
-                            RefreshMode::Projection
-                        };
+                    let mode = worker
+                        .attached
+                        .as_ref()
+                        .map_or(RefreshMode::Projection, |active| {
+                            poll_refresh_mode(
+                                active.running,
+                                active.pending_request.is_some(),
+                                active.projection.session.is_some(),
+                            )
+                        });
                     if !worker.refresh_for_mode(mode) {
                         break;
                     }
                 }
-                let poll_every = if worker.attached.as_ref().is_some_and(|a| a.running) {
-                    Duration::from_secs(1)
-                } else {
-                    Duration::from_secs(3)
-                };
+                let poll_every = worker
+                    .attached
+                    .as_ref()
+                    .map_or(Duration::from_secs(3), |active| {
+                        poll_interval(active.running, active.pending_request.is_some())
+                    });
                 let wait = poll_every.saturating_sub(checked.elapsed());
                 match inbox.recv_timeout(wait) {
                     InboxWake::Command(command) => {
@@ -445,6 +448,25 @@ enum RefreshMode {
     Projection,
     State,
     Full,
+}
+
+fn poll_refresh_mode(running: bool, pending_request: bool, has_session: bool) -> RefreshMode {
+    // A pending submission must keep reconciling against the run ledger even
+    // after `running` drops: the terminal event can arrive before the ledger
+    // records the final status.
+    if (running || pending_request) && has_session {
+        RefreshMode::State
+    } else {
+        RefreshMode::Projection
+    }
+}
+
+fn poll_interval(running: bool, pending_request: bool) -> Duration {
+    if running || pending_request {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(3)
+    }
 }
 
 struct EventSummary {
@@ -1050,40 +1072,9 @@ impl Worker {
             self.workspace_default = Some((workspace_key, default));
         }
         let interrupted = row.latest_run_status.as_deref() == Some("interrupted");
+        self.attached.as_mut().expect("attached").interrupted = interrupted;
+        let terminal_notice = self.reconcile_pending_request()?;
         let active = self.attached.as_mut().expect("attached");
-        active.interrupted = interrupted;
-        let mut terminal_notice = None;
-        if let Some(request) = &active.pending_request {
-            match self.client.run_status(active.id.as_str(), request) {
-                Ok(status)
-                    if status.session_id == active.id.as_str() && status.request_id == *request =>
-                {
-                    if matches!(
-                        status.status.as_str(),
-                        "succeeded" | "failed" | "cancelled" | "interrupted"
-                    ) {
-                        terminal_notice = Some(format!("Run {request}: {}", status.status));
-                        active.interrupted |= status.status == "interrupted";
-                        active.pending_request = None;
-                        active.replacement = None;
-                        active.recovery = None;
-                    }
-                }
-                Ok(_) => return Err("daemon returned mismatched run status".into()),
-                Err(DaemonClientError::Http { status: 404, .. }) => {
-                    // The run ledger has no row for this request, so the
-                    // submission never reached the daemon (for example the
-                    // connection dropped mid-restart). Nothing executed;
-                    // clearing the pending marker lets the user retry.
-                    terminal_notice = Some(format!(
-                        "请求 {request} 未被 daemon 记录（未提交），可重新发送"
-                    ));
-                    active.pending_request = None;
-                    active.replacement = None;
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        }
         let approvals =
             if active.interrupted || row.latest_run_status.as_deref() != Some("waiting_approval") {
                 Vec::new()
@@ -1203,6 +1194,53 @@ impl Worker {
             self.send(Reply::Status(notice));
         }
         Ok(())
+    }
+
+    /// Reconcile the pending request marker with the daemon's run ledger.
+    ///
+    /// The terminal event can reach the TUI before the ledger records the
+    /// final status, so a single check right after the event may still see
+    /// `running`. Callers reconcile again on the next poll and before
+    /// rejecting a new submission.
+    fn reconcile_pending_request(&mut self) -> Result<Option<String>, String> {
+        let Some(active) = self.attached.as_ref() else {
+            return Ok(None);
+        };
+        let Some(request) = active.pending_request.clone() else {
+            return Ok(None);
+        };
+        let session_id = active.id.as_str().to_owned();
+        match self.client.run_status(&session_id, &request) {
+            Ok(status) if status.session_id == session_id && status.request_id == request => {
+                if !matches!(
+                    status.status.as_str(),
+                    "succeeded" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    return Ok(None);
+                }
+                let notice = format!("Run {request}: {}", status.status);
+                let active = self.attached.as_mut().expect("attached");
+                active.interrupted |= status.status == "interrupted";
+                active.pending_request = None;
+                active.replacement = None;
+                active.recovery = None;
+                Ok(Some(notice))
+            }
+            Ok(_) => Err("daemon returned mismatched run status".into()),
+            Err(DaemonClientError::Http { status: 404, .. }) => {
+                // The run ledger has no row for this request, so the
+                // submission never reached the daemon (for example the
+                // connection dropped mid-restart). Nothing executed;
+                // clearing the pending marker lets the user retry.
+                let active = self.attached.as_mut().expect("attached");
+                active.pending_request = None;
+                active.replacement = None;
+                Ok(Some(format!(
+                    "请求 {request} 未被 daemon 记录（未提交），可重新发送"
+                )))
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn active(&self, id: &SessionId) -> Result<&Attached, String> {
@@ -1370,6 +1408,13 @@ impl Worker {
                     model,
                     attachments,
                 ) => {
+                    let active = self.active(&id)?;
+                    if active.pending_request.is_some()
+                        && !active.running
+                        && let Some(notice) = self.reconcile_pending_request()?
+                    {
+                        self.send(Reply::Status(notice));
+                    }
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -6507,6 +6552,21 @@ mod daemon_project_pointer_tests {
             last_sequence: 0,
             latest_run_status: None,
         }
+    }
+
+    #[test]
+    fn pending_submission_keeps_state_polling_until_ledger_confirms() {
+        assert_eq!(
+            poll_refresh_mode(false, true, true),
+            RefreshMode::State,
+            "a finished run whose ledger entry is not terminal yet must still poll run status"
+        );
+        assert_eq!(poll_interval(false, true), Duration::from_secs(1));
+        assert_eq!(
+            poll_refresh_mode(false, false, true),
+            RefreshMode::Projection
+        );
+        assert_eq!(poll_interval(false, false), Duration::from_secs(3));
     }
 
     #[test]
