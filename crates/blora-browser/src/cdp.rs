@@ -46,6 +46,7 @@ struct TabState {
     runtime_ctx: Option<i64>,
     url: String,
     title: String,
+    diagnostics: DiagnosticsState,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -389,6 +390,7 @@ impl CdpBrowser {
             runtime_ctx: self.runtime_ctx,
             url,
             title,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -480,6 +482,7 @@ impl CdpBrowser {
             ..TabState::default()
         });
         self.active_tab = self.tabs.len() - 1;
+        self.diagnostics = DiagnosticsState::default();
         self.enable_new_page_session()?;
         self.set_viewport(self.viewport.clone())?;
         self.start_screencast()?;
@@ -513,6 +516,7 @@ impl CdpBrowser {
         }
         let _ = self.command_browser("Target.activateTarget", json!({"targetId": tab.target_id}));
         self.active_tab = index;
+        self.diagnostics = self.tabs[index].diagnostics.clone();
         self.start_screencast()?;
         self.refresh_state("ready")?;
         Ok(json!({"tab_id": tab_id, "tabs": self.tabs_value()}))
@@ -852,6 +856,16 @@ impl CdpBrowser {
                 object.insert("url".to_owned(), json!(redacted));
             }
         }
+        let target_id = entry
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let background = target_id.as_deref().and_then(|id| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.target_id == id)
+                .filter(|index| *index != self.active_tab)
+        });
         let seq = self.next_diag_seq();
         let epoch = self.diagnostics.epoch;
         if let Some(object) = entry.as_object_mut() {
@@ -860,6 +874,15 @@ impl CdpBrowser {
             object
                 .entry("ts".to_owned())
                 .or_insert_with(|| json!(crate::types::now_ms()));
+        }
+        if let Some(index) = background {
+            let logs = &mut self.tabs[index].diagnostics.logs;
+            logs.push(entry);
+            if logs.len() > 300 {
+                let overflow = logs.len() - 300;
+                logs.drain(0..overflow);
+            }
+            return;
         }
         self.diagnostics.logs.push(entry.clone());
         if self.diagnostics.logs.len() > 300 {
@@ -870,6 +893,16 @@ impl CdpBrowser {
     }
 
     fn push_network(&mut self, mut entry: Value) {
+        let target_id = entry
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let background = target_id.as_deref().and_then(|id| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.target_id == id)
+                .filter(|index| *index != self.active_tab)
+        });
         let seq = self.next_diag_seq();
         let epoch = self.diagnostics.epoch;
         if let Some(object) = entry.as_object_mut() {
@@ -878,6 +911,15 @@ impl CdpBrowser {
             object
                 .entry("ts".to_owned())
                 .or_insert_with(|| json!(crate::types::now_ms()));
+        }
+        if let Some(index) = background {
+            let network = &mut self.tabs[index].diagnostics.network;
+            network.push(entry);
+            if network.len() > 300 {
+                let overflow = network.len() - 300;
+                network.drain(0..overflow);
+            }
+            return;
         }
         self.diagnostics.network.push(entry);
         if self.diagnostics.network.len() > 300 {

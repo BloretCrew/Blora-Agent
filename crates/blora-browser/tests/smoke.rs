@@ -128,6 +128,21 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     run_tool(
         &session,
         BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some("console.log('new-tab-only-log')".to_owned()),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("new tab log");
+    std::thread::sleep(Duration::from_millis(150));
+    let new_tab_diag = session
+        .diagnostics(None, Some(50), None)
+        .await
+        .expect("new tab diagnostics");
+    assert!(new_tab_diag.to_string().contains("new-tab-only-log"));
+    run_tool(
+        &session,
+        BrowserRequest {
             action: "tab".to_owned(),
             params: Some(json!({"op": "switch", "tab_id": original_tab})),
             ..BrowserRequest::default()
@@ -145,6 +160,11 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
     .expect("tab url")
     .text;
     assert!(switched.contains(&url), "{switched}");
+    let original_diag = session
+        .diagnostics(None, Some(50), None)
+        .await
+        .expect("original tab diagnostics");
+    assert!(!original_diag.to_string().contains("new-tab-only-log"));
     run_tool(
         &session,
         BrowserRequest {
