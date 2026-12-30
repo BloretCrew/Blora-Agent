@@ -232,6 +232,21 @@ impl RightPanel {
         if self.files.media.is_none() {
             return;
         }
+        if self
+            .files
+            .media
+            .as_ref()
+            .is_some_and(|media| media.kind == MediaKind::Image)
+        {
+            if self.files.gif.is_none() {
+                self.files.ensure_media_video();
+            }
+            if let Some(gif) = self.files.gif.as_mut() {
+                gif.toggle_pause(std::time::Instant::now());
+                self.redraw_requested.set(true);
+            }
+            return;
+        }
         if self.files.video.is_none() {
             self.files.ensure_media_video();
         }
@@ -285,6 +300,7 @@ impl RightPanel {
         };
         let path = media.path.clone();
         let label = match media.kind {
+            MediaKind::Image if crate::video::is_gif_path(&media.path) => "动图",
             MediaKind::Image => "图片",
             MediaKind::Video => "视频",
             MediaKind::Audio => "音频",
@@ -325,7 +341,22 @@ impl RightPanel {
                 self.files.back();
                 true
             }
-            KeyCode::Char(' ') | KeyCode::Enter => match kind {
+            KeyCode::Char(' ') => match kind {
+                MediaKind::Video => {
+                    self.toggle_media_playback();
+                    true
+                }
+                MediaKind::Image if self.files.gif.is_some() => {
+                    self.toggle_media_playback();
+                    true
+                }
+                MediaKind::Audio => {
+                    self.open_media_external();
+                    true
+                }
+                _ => false,
+            },
+            KeyCode::Enter => match kind {
                 MediaKind::Video => {
                     self.toggle_media_playback();
                     true
@@ -334,11 +365,10 @@ impl RightPanel {
                     self.open_media_external();
                     true
                 }
-                MediaKind::Image if key.code == KeyCode::Enter => {
+                MediaKind::Image => {
                     self.request_media_zoom();
                     true
                 }
-                MediaKind::Image => false,
             },
             KeyCode::Left | KeyCode::Right if kind == MediaKind::Video => {
                 let delta = if key.code == KeyCode::Left {

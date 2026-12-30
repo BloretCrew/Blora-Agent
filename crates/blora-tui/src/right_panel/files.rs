@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::editor::Editor;
 use super::*;
+mod gif;
 mod interaction;
 mod media_cache;
 mod video;
@@ -42,6 +43,7 @@ mod render;
 mod worker;
 mod workspace_state;
 
+pub(super) use gif::MediaGif;
 pub(super) use video::MediaVideo;
 pub(in crate::right_panel) use video::SEEK_STEP_MS;
 pub(super) use worker::*;
@@ -66,6 +68,8 @@ pub(super) struct Files {
     pub(super) preview_cache: std::cell::RefCell<Option<super::editor::Preview>>,
     pub(super) media: Option<MediaData>,
     pub(super) video: Option<MediaVideo>,
+    pub(super) gif: Option<MediaGif>,
+    gif_failed: bool,
     pub(super) media_viewport: std::cell::Cell<(usize, usize)>,
     pub(super) media_cache: media_cache::MediaCache,
     pub(super) video_fullscreen: bool,
@@ -224,6 +228,8 @@ impl Files {
             preview_cache: std::cell::RefCell::new(None),
             media: None,
             video: None,
+            gif: None,
+            gif_failed: false,
             media_viewport: std::cell::Cell::new((0, 0)),
             media_cache: media_cache::MediaCache::default(),
             video_fullscreen: false,
@@ -330,6 +336,8 @@ impl Files {
     pub(super) fn stop_media(&mut self) {
         self.media = None;
         self.video = None;
+        self.gif = None;
+        self.gif_failed = false;
         self.video_fullscreen = false;
         self.max_scroll.set(0);
         self.max_horizontal.set(0);
@@ -337,19 +345,43 @@ impl Files {
 
     pub(super) fn stop_video(&mut self) {
         self.video = None;
+        self.gif = None;
+        self.gif_failed = false;
         self.video_fullscreen = false;
     }
 
     pub(super) fn ensure_media_video(&mut self) {
         let Some(media) = self.media.as_ref() else {
             self.video = None;
+            self.gif = None;
             return;
         };
-        if media.kind != MediaKind::Video {
-            self.video = None;
+        let kind = media.kind;
+        let is_gif = kind == MediaKind::Image && crate::video::is_gif_path(&media.path);
+        if kind == MediaKind::Video {
+            self.gif = None;
+            if self.video.is_some() {
+                return;
+            }
+            let (cols, rows) = self.media_viewport.get();
+            let (cols, rows) = if cols == 0 || rows == 0 {
+                (36, 12)
+            } else {
+                (cols, rows)
+            };
+            let mut video = MediaVideo::new(&media.path, media.info.clone(), cols, rows);
+            if !self.reduce_motion {
+                video.play();
+            }
+            self.video = Some(video);
             return;
         }
-        if self.video.is_some() {
+        self.video = None;
+        if !is_gif {
+            self.gif = None;
+            return;
+        }
+        if self.gif.is_some() || self.gif_failed {
             return;
         }
         let (cols, rows) = self.media_viewport.get();
@@ -358,30 +390,49 @@ impl Files {
         } else {
             (cols, rows)
         };
-        let mut video = MediaVideo::new(&media.path, media.info.clone(), cols, rows);
-        if !self.reduce_motion {
-            video.play();
+        match MediaGif::load(
+            &media.path,
+            media.dimensions,
+            cols,
+            rows,
+            self.reduce_motion,
+        ) {
+            Some(gif) => self.gif = Some(gif),
+            None => self.gif_failed = true,
         }
-        self.video = Some(video);
     }
 
     pub(in crate::right_panel) fn poll_media(&mut self) -> bool {
         let Some(media) = self.media.as_ref() else {
             return false;
         };
-        if media.kind != MediaKind::Video {
+        let kind = media.kind;
+        let is_gif = kind == MediaKind::Image && crate::video::is_gif_path(&media.path);
+        if kind != MediaKind::Video && !is_gif {
             return false;
         }
-        if self.video.is_none() {
+        if kind == MediaKind::Video && self.video.is_none() {
+            self.ensure_media_video();
+        } else if is_gif && self.gif.is_none() && !self.gif_failed {
             self.ensure_media_video();
         }
         let (cols, rows) = self.media_viewport.get();
+        let now = std::time::Instant::now();
         let mut changed = false;
-        if let Some(video) = self.video.as_mut() {
-            if cols > 0 && rows > 0 && video.resize(cols, rows) {
+        if kind == MediaKind::Video {
+            if let Some(video) = self.video.as_mut() {
+                if cols > 0 && rows > 0 && video.resize(cols, rows) {
+                    changed = true;
+                }
+                if video.drain_latest() {
+                    changed = true;
+                }
+            }
+        } else if let Some(gif) = self.gif.as_mut() {
+            if cols > 0 && rows > 0 && gif.resize(cols, rows) {
                 changed = true;
             }
-            if video.drain_latest() {
+            if gif.poll(now) {
                 changed = true;
             }
         }
@@ -390,6 +441,7 @@ impl Files {
 
     pub(in crate::right_panel) fn media_playing(&self) -> bool {
         self.video.as_ref().is_some_and(MediaVideo::is_playing)
+            || self.gif.as_ref().is_some_and(MediaGif::is_playing)
     }
 
     pub(super) fn sync(&mut self, root: &Path) {

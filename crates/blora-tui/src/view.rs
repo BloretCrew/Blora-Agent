@@ -4489,6 +4489,60 @@ mod tests {
         assert!(text.contains("退出全屏"), "{text}");
         assert!(text.contains("关闭"), "{text}");
     }
+
+    #[test]
+    fn zoom_dialog_animates_gif_and_labels_it_as_animation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anim.gif");
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(
+                std::io::Cursor::new(&mut bytes),
+                10,
+            );
+            let frame1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            let frame2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            encoder.encode_frames([frame1, frame2]).unwrap();
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let target = ImageTarget::image(path, "anim.gif".into());
+        let mut zoom = ImageZoomDialog::new(target);
+        let area = Rect::new(0, 0, 100, 30);
+        let now = std::time::Instant::now();
+        assert!(zoom.poll_animation(area, now, false));
+        let first = zoom.frame.clone().expect("first gif frame");
+        assert!(zoom.is_animating());
+        assert!(zoom.poll_animation(area, now + std::time::Duration::from_millis(150), false));
+        let second = zoom.frame.clone().expect("second gif frame");
+        assert_ne!(first.cells, second.cells);
+
+        let sidebar = SidebarState::default();
+        let mut model = image_test_model(&sidebar);
+        let stack = [DialogId::ImageZoom];
+        model.image_zoom = Some(&zoom);
+        model.dialog_stack = &stack;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(hits.modal);
+        assert!(text.contains("动图预览 · anim.gif"), "{text}");
+    }
 }
 
 #[cfg(test)]

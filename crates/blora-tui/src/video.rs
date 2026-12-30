@@ -869,6 +869,17 @@ impl GifPlayback {
         Some(Arc::clone(&self.frames[self.index]))
     }
 
+    pub(crate) fn current_frame(&self) -> Option<Arc<RenderedImage>> {
+        self.frames.get(self.index).cloned()
+    }
+
+    /// Restart the delay for the current frame after a pause or reload.
+    pub(crate) fn resume(&mut self, now: Instant) {
+        if !self.frames.is_empty() {
+            self.next_at = now + self.delays[self.index];
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn frame_count(&self) -> usize {
         self.frames.len()

@@ -505,12 +505,21 @@ impl RightPanel {
                     files
                         .media_viewport
                         .set((content.width as usize, content.height as usize));
-                    let rendered = terminal_image::render_preview_image(
-                        &media.path,
-                        content.width as usize,
-                        content.height as usize,
-                    );
-                    let mut parts = vec!["图片".to_owned()];
+                    let gif = files.gif.as_ref();
+                    let rendered = if let Some(gif) = gif {
+                        gif.frame.clone()
+                    } else {
+                        terminal_image::render_preview_image(
+                            &media.path,
+                            content.width as usize,
+                            content.height as usize,
+                        )
+                    };
+                    let mut parts = vec![if gif.is_some() {
+                        "动图".to_owned()
+                    } else {
+                        "图片".to_owned()
+                    }];
                     if let Some((width, height)) = media.dimensions {
                         parts.push(format!("{width}x{height}"));
                     }
@@ -522,6 +531,16 @@ impl RightPanel {
                         path: media.path.clone(),
                         label: media_label,
                     };
+                    let mut buttons: Vec<(&str, Action)> = Vec::new();
+                    if let Some(gif) = gif {
+                        if gif.paused {
+                            parts.push("已暂停".to_owned());
+                            buttons.push(("[播放]", Action::MediaToggle));
+                        } else {
+                            buttons.push(("[暂停]", Action::MediaToggle));
+                        }
+                    }
+                    buttons.push(("[放大]", zoom_action.clone()));
                     if let Some(image) = rendered.as_ref() {
                         let area = draw_rendered_media(frame, content, image);
                         if !area.is_empty() {
@@ -539,7 +558,7 @@ impl RightPanel {
                             frame,
                             row,
                             &parts.join(" · "),
-                            &[("[放大]", zoom_action)],
+                            &buttons,
                             pointer,
                             &theme,
                             &mut ordered_hits,

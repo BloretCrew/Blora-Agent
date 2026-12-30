@@ -7,14 +7,26 @@ use super::*;
 use crate::terminal_image;
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 /// State of the centered enlarged image preview.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageZoomDialog {
     pub path: PathBuf,
     pub label: String,
     pub fullscreen: bool,
+    gif: Option<ZoomGif>,
+    gif_failed: bool,
+    gif_dims: Option<(u32, u32)>,
+    pub(super) frame: Option<Arc<terminal_image::RenderedImage>>,
+}
+
+struct ZoomGif {
+    playback: crate::video::GifPlayback,
+    cols: usize,
+    rows: usize,
+    paused: bool,
 }
 
 impl ImageZoomDialog {
@@ -23,7 +35,91 @@ impl ImageZoomDialog {
             path: target.path,
             label: target.label,
             fullscreen: false,
+            gif: None,
+            gif_failed: false,
+            gif_dims: None,
+            frame: None,
         }
+    }
+
+    fn is_gif(&self) -> bool {
+        crate::video::is_gif_path(&self.path)
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.gif.as_ref().is_some_and(|gif| !gif.paused)
+    }
+
+    pub(crate) fn poll_animation(&mut self, area: Rect, now: Instant, reduce_motion: bool) -> bool {
+        if !self.is_gif() || self.gif_failed {
+            return false;
+        }
+        let dims = match self.gif_dims {
+            Some(dims) => dims,
+            None => match image::image_dimensions(&self.path) {
+                Ok((width, height)) if width > 0 && height > 0 => {
+                    self.gif_dims = Some((width, height));
+                    (width, height)
+                }
+                _ => {
+                    self.gif_failed = true;
+                    return false;
+                }
+            },
+        };
+        let (max_cols, max_rows) = if self.fullscreen {
+            let controls = u16::from(area.height > 1);
+            (
+                usize::from(area.width).max(1),
+                usize::from(area.height.saturating_sub(controls)).max(1),
+            )
+        } else {
+            (
+                usize::from(area.width.saturating_sub(12)).max(20),
+                usize::from(area.height.saturating_sub(10)).max(3),
+            )
+        };
+        let (cols, rows) = terminal_image::grid_for_fill(dims.0, dims.1, max_cols, max_rows);
+        if self
+            .gif
+            .as_ref()
+            .is_none_or(|gif| gif.cols != cols || gif.rows != rows)
+        {
+            match crate::video::GifPlayback::load(
+                &self.path,
+                cols,
+                rows,
+                0,
+                terminal_image::ImageProtocol::Unicode,
+            ) {
+                Some(playback) => {
+                    self.frame = playback.current_frame();
+                    self.gif = Some(ZoomGif {
+                        playback,
+                        cols,
+                        rows,
+                        paused: reduce_motion,
+                    });
+                    return true;
+                }
+                None => {
+                    self.gif_failed = true;
+                    return false;
+                }
+            }
+        }
+        let Some(gif) = self.gif.as_mut() else {
+            return false;
+        };
+        gif.paused = reduce_motion;
+        if gif.paused {
+            return false;
+        }
+        if let Some(frame) = gif.playback.poll(now) {
+            self.frame = Some(frame);
+            return true;
+        }
+        false
     }
 }
 
@@ -46,6 +142,7 @@ pub(crate) fn render_hover_bubble(
     let max_cols = terminal_image::preview_cols();
     let max_rows = terminal_image::preview_rows();
     let is_video = target.kind == ImageKind::Video;
+    let is_gif = crate::video::is_gif_path(&target.path);
     let rendered = if is_video {
         crate::video::render_preview_poster(&target.path, max_cols, max_rows)
     } else {
@@ -110,6 +207,8 @@ pub(crate) fn render_hover_bubble(
             Some(info) => format!("{} · {} · 点击播放", target.label, info),
             None => format!("{} · 点击播放", target.label),
         }
+    } else if is_gif {
+        format!("{} · 动图 · 点击放大", target.label)
     } else {
         format!("{} · 点击放大", target.label)
     };
@@ -158,7 +257,11 @@ pub(crate) fn render_zoom_dialog(
     }
     let max_cols = usize::from(area.width.saturating_sub(12)).max(20);
     let max_rows = usize::from(area.height.saturating_sub(10)).max(3);
-    let rendered = terminal_image::render_zoomed_image(&dialog.path, max_cols, max_rows);
+    let rendered = dialog
+        .frame
+        .as_ref()
+        .map(Arc::clone)
+        .or_else(|| terminal_image::render_zoomed_image(&dialog.path, max_cols, max_rows));
     let (image_cols, image_rows, image_lines) = match rendered.as_ref() {
         Some(image) => (image.cols, image.rows, Some(image.lines())),
         None => (0, 0, None),
@@ -183,7 +286,12 @@ pub(crate) fn render_zoom_dialog(
         return;
     };
     let mut local_hits = HitMap::default();
-    let title = format!("图片预览 · {} · 绿色按钮切换全屏", dialog.label);
+    let kind = if dialog.is_gif() {
+        "动图预览"
+    } else {
+        "图片预览"
+    };
+    let title = format!("{kind} · {} · 绿色按钮切换全屏", dialog.label);
     let title = ellipsize(&title, usize::from(modal.width.saturating_sub(12).max(8)));
     let inner = paint_dialog_frame(frame, modal, &title, pointer, theme, &mut local_hits);
     hits.modal = true;
@@ -265,11 +373,13 @@ fn render_zoom_fullscreen(
         area.width,
         area.height.saturating_sub(controls_height),
     );
-    let rendered = terminal_image::render_zoomed_image(
-        &dialog.path,
-        usize::from(body.width),
-        usize::from(body.height),
-    );
+    let rendered = dialog.frame.as_ref().map(Arc::clone).or_else(|| {
+        terminal_image::render_zoomed_image(
+            &dialog.path,
+            usize::from(body.width),
+            usize::from(body.height),
+        )
+    });
     if let Some(image) = rendered.as_ref() {
         let draw_cols = u16::try_from(image.cols)
             .unwrap_or(body.width)
@@ -309,10 +419,15 @@ fn render_zoom_fullscreen(
     }
     if controls_height > 0 {
         let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        let kind = if dialog.is_gif() {
+            "动图预览"
+        } else {
+            "图片预览"
+        };
         draw_zoom_control_row(
             frame,
             row,
-            &format!("图片预览 · {}", dialog.label),
+            &format!("{kind} · {}", dialog.label),
             true,
             pointer,
             theme,

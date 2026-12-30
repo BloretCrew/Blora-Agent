@@ -1877,6 +1877,28 @@ fn write_test_png(path: &Path) {
         .unwrap();
 }
 
+fn write_test_gif(path: &Path) {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new_with_speed(std::io::Cursor::new(&mut bytes), 10);
+        let frame1 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        );
+        let frame2 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        );
+        encoder.encode_frames([frame1, frame2]).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn media_worker_classifies_images_videos_and_rejects_oversized() {
     let directory = tempfile::tempdir().unwrap();
@@ -1913,6 +1935,80 @@ fn media_worker_classifies_images_videos_and_rejects_oversized() {
     let file = fs::File::create(&oversized).unwrap();
     file.set_len(20 * 1024 * 1024 + 1).unwrap();
     assert!(read_file_data(root, &oversized, true).is_err());
+}
+
+#[test]
+fn right_panel_gif_preview_animates_and_toggles_pause() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("anim.gif");
+    write_test_gif(&path);
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.active = Tab::Files;
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    panel.files.root = directory.path().to_path_buf();
+    panel.files.directory = directory.path().to_path_buf();
+    panel.files.preview_path = Some(path.clone());
+    panel.files.media = Some(MediaData {
+        kind: MediaKind::Image,
+        path: path.clone(),
+        size: fs::metadata(&path).unwrap().len(),
+        dimensions: Some((16, 16)),
+        info: None,
+    });
+    panel.files.ensure_media_video();
+    let gif = panel.files.gif.as_ref().expect("animated gif loaded");
+    assert!(gif.is_playing());
+    let first = gif.frame.clone().expect("first gif frame");
+    let sidebar = crate::view::SidebarState::default();
+    let model = media_frame_model(&panel, &sidebar, directory.path());
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    terminal
+        .draw(|frame| panel.draw(frame, &model, Rect::new(0, 0, 40, 20)))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut text = String::new();
+    for y in 0..20 {
+        for x in 0..40 {
+            let cell = &buffer[(x, y)];
+            if !cell.skip {
+                text.push_str(cell.symbol());
+            }
+        }
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("动图"), "{compact}");
+    assert!(compact.contains("暂停"), "{compact}");
+    assert!(
+        panel
+            .hits
+            .borrow()
+            .iter()
+            .any(|(_, action)| matches!(action, Action::MediaToggle))
+    );
+    assert!(
+        panel
+            .hits
+            .borrow()
+            .iter()
+            .any(|(_, action)| matches!(action, Action::MediaZoom { .. }))
+    );
+
+    let gif = panel.files.gif.as_mut().unwrap();
+    assert!(gif.poll(std::time::Instant::now() + std::time::Duration::from_millis(150)));
+    let next = gif.frame.clone().expect("next gif frame");
+    assert_ne!(first.cells, next.cells);
+
+    let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    panel.event(&space, &runtime, directory.path());
+    assert!(panel.files.gif.as_ref().unwrap().paused);
+    assert!(!panel.files.media_playing());
+    panel.event(&space, &runtime, directory.path());
+    assert!(!panel.files.gif.as_ref().unwrap().paused);
+    assert!(panel.files.media_playing());
 }
 
 #[test]

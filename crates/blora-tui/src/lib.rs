@@ -647,6 +647,13 @@ fn run_main(
                     }
                 }
             }
+            if let Some(zoom) = image_zoom.as_mut() {
+                let area =
+                    ratatui::layout::Rect::new(0, 0, terminal_size.width, terminal_size.height);
+                if zoom.poll_animation(area, Instant::now(), reduce_motion) {
+                    needs_redraw = true;
+                }
+            }
             let session_id = selected_session_id.clone();
             if mcp_session.as_ref() != session_id.as_ref() {
                 mcp_session = session_id.clone();
@@ -1109,7 +1116,10 @@ fn run_main(
                 .as_ref()
                 .is_some_and(video::VideoPlayback::is_playing)
                 || !gif_playback.is_empty()
-                || right_panel.media_playing();
+                || (right_panel.media_playing() && !media_modal_open)
+                || image_zoom
+                    .as_ref()
+                    .is_some_and(view::ImageZoomDialog::is_animating);
             let _ = window_title.update_terminal(
                 &mut io::stdout(),
                 presentation.running,
