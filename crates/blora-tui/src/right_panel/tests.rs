@@ -2121,6 +2121,61 @@ fn right_panel_audio_preview_registers_external_hit() {
 }
 
 #[test]
+fn right_panel_video_preview_fullscreen_uses_whole_terminal() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.mp4");
+    fs::write(&path, b"fake").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.active = Tab::Files;
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 160, 40)));
+    panel.files.root = directory.path().to_path_buf();
+    panel.files.directory = directory.path().to_path_buf();
+    panel.files.preview_path = Some(path.clone());
+    let info = crate::video::VideoInfo {
+        width: 160,
+        height: 120,
+        duration_ms: 6_000,
+        fps_x100: 800,
+    };
+    panel.files.media = Some(MediaData {
+        kind: MediaKind::Video,
+        path: path.clone(),
+        size: 4,
+        dimensions: None,
+        info: Some(info.clone()),
+    });
+    panel.files.video = Some(files::MediaVideo::new(&path, Some(info), 40, 20));
+    panel.files.video_fullscreen = true;
+    assert!(panel.video_fullscreen());
+    let sidebar = crate::view::SidebarState::default();
+    let model = media_frame_model(&panel, &sidebar, directory.path());
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    let mut hits = crate::view::HitMap::default();
+    terminal
+        .draw(|frame| {
+            hits = crate::view::draw(frame, &model, &mut crate::view::TranscriptCache::default())
+        })
+        .unwrap();
+    let toggle = panel
+        .hits
+        .borrow()
+        .iter()
+        .find_map(|(rect, action)| matches!(action, Action::MediaFullscreen).then_some(*rect))
+        .expect("fullscreen toggle hit");
+    assert_eq!(toggle, Rect::new(0, 1, 160, 38));
+    assert_eq!(panel.files.media_viewport.get(), (160, 38));
+    let _ = hits;
+
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    panel.focused = true;
+    panel.daemon_file_action(&key);
+    assert!(!panel.files.video_fullscreen);
+}
+
+#[test]
 fn right_panel_video_preview_registers_toggle_hit_and_handles_missing_ffmpeg() {
     use ratatui::{Terminal, backend::TestBackend};
     let _lock = crate::video::test_tool_lock();

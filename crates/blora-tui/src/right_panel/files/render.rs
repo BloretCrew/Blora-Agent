@@ -553,7 +553,14 @@ impl RightPanel {
                         draw_media_message(frame, content, &hint, &theme);
                     }
                     if !content.is_empty() {
-                        ordered_hits.push((content, Action::MediaToggle));
+                        ordered_hits.push((
+                            content,
+                            if files.video_fullscreen {
+                                Action::MediaFullscreen
+                            } else {
+                                Action::MediaToggle
+                            },
+                        ));
                     }
                     let (position_ms, finished, playing) =
                         files.video.as_ref().map_or((0, false, false), |video| {
@@ -583,8 +590,14 @@ impl RightPanel {
                         .filter(|label| !label.is_empty())
                         .map(|label| format!(" · {label}"))
                         .unwrap_or_default();
-                    let mut status =
-                        format!("视频 {time}{info_label} · {action} · ←→ 5s · r 重播 · o 外部");
+                    let hint = if files.video_fullscreen {
+                        "f 退出全屏"
+                    } else {
+                        "f 全屏"
+                    };
+                    let mut status = format!(
+                        "视频 {time}{info_label} · {action} · ←→ 5s · r 重播 · {hint} · o 外部"
+                    );
                     if let Some(error) = files.video.as_ref().and_then(|video| video.error.as_ref())
                     {
                         status = format!("{error} · {status}");

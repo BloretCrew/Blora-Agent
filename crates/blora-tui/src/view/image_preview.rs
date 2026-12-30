@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 pub struct ImageZoomDialog {
     pub path: PathBuf,
     pub label: String,
+    pub fullscreen: bool,
 }
 
 impl ImageZoomDialog {
@@ -21,6 +22,7 @@ impl ImageZoomDialog {
         Self {
             path: target.path,
             label: target.label,
+            fullscreen: false,
         }
     }
 }
@@ -150,8 +152,16 @@ pub(crate) fn render_zoom_dialog(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    let max_cols = usize::from(area.width.saturating_sub(12)).max(20);
-    let max_rows = usize::from(area.height.saturating_sub(10)).max(3);
+    let max_cols = if dialog.fullscreen {
+        usize::from(area.width.saturating_sub(4)).max(20)
+    } else {
+        usize::from(area.width.saturating_sub(12)).max(20)
+    };
+    let max_rows = if dialog.fullscreen {
+        usize::from(area.height.saturating_sub(4)).max(3)
+    } else {
+        usize::from(area.height.saturating_sub(10)).max(3)
+    };
     let rendered = terminal_image::render_zoomed_image(&dialog.path, max_cols, max_rows);
     let (image_cols, image_rows, image_lines) = match rendered.as_ref() {
         Some(image) => (image.cols, image.rows, Some(image.lines())),
@@ -173,11 +183,16 @@ pub(crate) fn render_zoom_dialog(
     } else {
         7u16.min(area.height.saturating_sub(2))
     };
-    let Some(modal) = dialog_outer(area, compact_width, compact_height, false, false) else {
-        return;
+    let modal = if dialog.fullscreen {
+        dialog_outer(area, compact_width, compact_height, true, false).unwrap_or(area)
+    } else {
+        let Some(modal) = dialog_outer(area, compact_width, compact_height, false, false) else {
+            return;
+        };
+        modal
     };
     let mut local_hits = HitMap::default();
-    let title = format!("图片预览 · {}", dialog.label);
+    let title = format!("图片预览 · {} · 绿色按钮切换全屏", dialog.label);
     let title = ellipsize(&title, usize::from(modal.width.saturating_sub(12).max(8)));
     let inner = paint_dialog_frame(frame, modal, &title, pointer, theme, &mut local_hits);
     hits.modal = true;
@@ -228,7 +243,11 @@ pub(crate) fn render_zoom_dialog(
             body,
         );
     }
-    let hint = "Esc / 点击任意处关闭";
+    let hint = if dialog.fullscreen {
+        "Esc / 点击任意处关闭 · 绿色按钮退出全屏"
+    } else {
+        "Esc / 点击任意处关闭 · 绿色按钮全屏"
+    };
     let hint_width = hint.width();
     let hint_row = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
     let pad = usize::from(hint_row.width).saturating_sub(hint_width) / 2;

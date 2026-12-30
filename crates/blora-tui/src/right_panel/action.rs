@@ -58,6 +58,7 @@ pub(crate) enum Action {
     Agent(usize),
     MediaZoom { path: PathBuf, label: String },
     MediaToggle,
+    MediaFullscreen,
     MediaExternal,
 }
 
@@ -166,6 +167,9 @@ impl super::RightPanel {
             }
             Action::MediaToggle => {
                 self.toggle_media_playback();
+            }
+            Action::MediaFullscreen => {
+                self.toggle_video_fullscreen();
             }
             Action::MediaExternal => {
                 self.open_media_external();

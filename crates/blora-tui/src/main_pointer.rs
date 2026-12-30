@@ -167,7 +167,11 @@ pub(super) struct PointerSettings<'a> {
 pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     let top_dialog = context.dialog_stack.top();
     if top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
-        *context.image_zoom = None;
+        if matches!(context.hit.as_ref(), Some(view::Hit::TrafficOpenBrowser)) {
+            crate::main_daemon::toggle_image_zoom_fullscreen(context.image_zoom);
+        } else {
+            *context.image_zoom = None;
+        }
         return PointerOutcome::Consumed;
     }
     if !input_routing::pointer_hit_allowed(

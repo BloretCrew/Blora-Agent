@@ -319,6 +319,8 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
     if top_dialog == Some(DialogId::ImageZoom) {
         if key.code == KeyCode::Esc {
             *context.modal_presence.image_zoom = None;
+        } else if key.code == KeyCode::Enter {
+            crate::main_daemon::toggle_image_zoom_fullscreen(context.modal_presence.image_zoom);
         }
         return KeyboardOutcome::Consumed;
     }

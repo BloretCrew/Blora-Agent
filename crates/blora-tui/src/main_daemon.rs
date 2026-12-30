@@ -2507,6 +2507,12 @@ fn close_image_zoom_event(
     true
 }
 
+pub(crate) fn toggle_image_zoom_fullscreen(zoom: &mut Option<crate::view::ImageZoomDialog>) {
+    if let Some(dialog) = zoom.as_mut() {
+        dialog.fullscreen = !dialog.fullscreen;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Ui {
     draft_attachments: crate::clipboard::DraftAttachments,
@@ -3517,7 +3523,11 @@ impl Ui {
                 _ => None,
             };
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
-                close_image_zoom_event(&event, dialogs.image_zoom);
+                if let Some(crate::view::Hit::TrafficOpenBrowser) = hit_for_dialog.as_ref() {
+                    toggle_image_zoom_fullscreen(dialogs.image_zoom);
+                } else {
+                    close_image_zoom_event(&event, dialogs.image_zoom);
+                }
                 return;
             }
             let traffic = match hit_for_dialog.as_ref() {
@@ -7078,22 +7088,28 @@ mod daemon_project_pointer_tests {
 
     #[test]
     fn image_zoom_closes_on_left_click_or_escape() {
-        let mut zoom = Some(crate::view::ImageZoomDialog::new(
+        let mut image_zoom = Some(crate::view::ImageZoomDialog::new(
             crate::view::ImageTarget::image(
                 std::path::PathBuf::from("photo.png"),
                 "photo.png".to_owned(),
             ),
         ));
+        assert!(!image_zoom.as_ref().unwrap().fullscreen);
+        toggle_image_zoom_fullscreen(&mut image_zoom);
+        assert!(image_zoom.as_ref().unwrap().fullscreen);
+        toggle_image_zoom_fullscreen(&mut image_zoom);
+        assert!(!image_zoom.as_ref().unwrap().fullscreen);
+
         let left = Event::Mouse(crossterm::event::MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 2,
             row: 4,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(close_image_zoom_event(&left, &mut zoom));
-        assert!(zoom.is_none());
+        assert!(close_image_zoom_event(&left, &mut image_zoom));
+        assert!(image_zoom.is_none());
 
-        zoom = Some(crate::view::ImageZoomDialog::new(
+        image_zoom = Some(crate::view::ImageZoomDialog::new(
             crate::view::ImageTarget::image(
                 std::path::PathBuf::from("photo.png"),
                 "photo.png".to_owned(),
@@ -7104,11 +7120,11 @@ mod daemon_project_pointer_tests {
                 crossterm::event::KeyCode::Esc,
                 KeyModifiers::NONE,
             )),
-            &mut zoom
+            &mut image_zoom
         ));
-        assert!(zoom.is_none());
+        assert!(image_zoom.is_none());
 
-        zoom = Some(crate::view::ImageZoomDialog::new(
+        image_zoom = Some(crate::view::ImageZoomDialog::new(
             crate::view::ImageTarget::image(
                 std::path::PathBuf::from("photo.png"),
                 "photo.png".to_owned(),
@@ -7119,8 +7135,8 @@ mod daemon_project_pointer_tests {
                 crossterm::event::KeyCode::Char('x'),
                 KeyModifiers::NONE,
             )),
-            &mut zoom
+            &mut image_zoom
         ));
-        assert!(zoom.is_some());
+        assert!(image_zoom.is_some());
     }
 }

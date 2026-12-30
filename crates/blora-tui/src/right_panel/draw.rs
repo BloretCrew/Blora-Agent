@@ -28,7 +28,7 @@ pub(super) fn render(
         panel.clear_text_area();
         return;
     }
-    let full_editor = false;
+    let full_editor = panel.video_fullscreen();
     let editor_area = area;
     if full_editor {
         frame.render_widget(Block::default().style(theme.base()), editor_area);

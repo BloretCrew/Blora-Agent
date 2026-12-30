@@ -68,6 +68,7 @@ pub(super) struct Files {
     pub(super) video: Option<MediaVideo>,
     pub(super) media_viewport: std::cell::Cell<(usize, usize)>,
     pub(super) media_cache: media_cache::MediaCache,
+    pub(super) video_fullscreen: bool,
     pub(super) reduce_motion: bool,
     pub(super) horizontal: usize,
     pub(super) max_scroll: std::cell::Cell<usize>,
@@ -225,6 +226,7 @@ impl Files {
             video: None,
             media_viewport: std::cell::Cell::new((0, 0)),
             media_cache: media_cache::MediaCache::default(),
+            video_fullscreen: false,
             reduce_motion: false,
             horizontal: 0,
             max_scroll: 0.into(),
@@ -328,12 +330,14 @@ impl Files {
     pub(super) fn stop_media(&mut self) {
         self.media = None;
         self.video = None;
+        self.video_fullscreen = false;
         self.max_scroll.set(0);
         self.max_horizontal.set(0);
     }
 
     pub(super) fn stop_video(&mut self) {
         self.video = None;
+        self.video_fullscreen = false;
     }
 
     pub(super) fn ensure_media_video(&mut self) {

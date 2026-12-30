@@ -181,6 +181,10 @@ impl RightPanel {
         true
     }
 
+    pub(crate) fn video_fullscreen(&self) -> bool {
+        self.active == Tab::Files && self.files.video_fullscreen && self.files.media.is_some()
+    }
+
     pub(super) fn toggle_media_playback(&mut self) {
         if self.files.media.is_none() {
             return;
@@ -218,6 +222,18 @@ impl RightPanel {
             path: media.path.clone(),
             label,
         });
+    }
+
+    pub(super) fn toggle_video_fullscreen(&mut self) {
+        if self
+            .files
+            .media
+            .as_ref()
+            .is_some_and(|media| media.kind == MediaKind::Video)
+        {
+            self.files.video_fullscreen = !self.files.video_fullscreen;
+            self.redraw_requested.set(true);
+        }
     }
 
     pub(super) fn open_media_external(&mut self) {
@@ -284,6 +300,10 @@ impl RightPanel {
                     video.replay();
                     self.redraw_requested.set(true);
                 }
+                true
+            }
+            KeyCode::Char('f') if kind == MediaKind::Video => {
+                self.toggle_video_fullscreen();
                 true
             }
             KeyCode::Char('o') if kind != MediaKind::Image => {

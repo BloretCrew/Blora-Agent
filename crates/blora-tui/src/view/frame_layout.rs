@@ -281,6 +281,15 @@ pub(super) fn render_panels(
     hits: &mut HitMap,
 ) {
     if let Some(panel) = model.right_panel {
+        if panel.video_fullscreen() {
+            frame.render_widget(ratatui::widgets::Clear, terminal_area);
+            frame.render_widget(Block::default().style(theme.base()), terminal_area);
+            panel.set_mobile_area(Some(terminal_area));
+            panel.draw(frame, model, terminal_area);
+            hits.mobile_drawer_actions = panel.mobile_hits();
+            hits.side_tool_summary_rows = panel.chat_tool_rows();
+            return;
+        }
         if drawer == MobileDrawer::Right {
             let progress = model.drawer_progress.clamp(0.0, 1.0);
             let width = (terminal_area.width as f64 * progress)
