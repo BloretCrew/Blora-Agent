@@ -29,6 +29,9 @@
   let state = { status: 'idle', url: '', title: '', viewport: { width: 1280, height: 800 } };
   let ops = [];
   let trace = [];
+  let diagnostics = { logs: [], network: [], failures: [], performance: null, epoch: 0 };
+  let consoleFilter = 'all';
+  let diagnosticsTimer = null;
   let selection = null;
   let hover = null;
   let mode = 'browse';
@@ -56,6 +59,7 @@
   let mouseButtons = 0;
   let mousePos = { x: 0, y: 0 };
   let redoStack = [];
+  let lastDiagUrl = '';
   let el = {};
 
   function h(tag, className, text) {
@@ -253,8 +257,12 @@
     const dock = h('div', 'ba-br-dock');
     const dockTabs = h('div', 'ba-br-dock-tabs');
     el.dockButtons = {};
-    for (const [id, label] of [['changes', '修改'], ['trace', '操作记录']]) {
-      const b = button(label, label, () => { dockTab = id; renderDock(); });
+    for (const [id, label] of [['changes', '修改'], ['trace', '操作记录'], ['console', '控制台']]) {
+      const b = button(label, label, () => {
+        dockTab = id;
+        if (id === 'console') refreshDiagnostics();
+        renderDock();
+      });
       b.dataset.tab = id;
       el.dockButtons[id] = b;
       dockTabs.append(b);
@@ -267,9 +275,11 @@
     el.clearTrace = button('清空', '清空操作记录', () => {
       if (confirm(tr('清空操作记录？'))) send('trace.clear').catch(showError);
     });
+    el.refreshDiag = button('刷新', '刷新诊断信息', () => refreshDiagnostics());
+    el.refreshDiag.hidden = true;
     el.dockCount = h('span', 'ba-br-dock-count');
     const dockRight = h('div', 'ba-br-dock-right');
-    dockRight.append(el.dockCount, el.recordToggle, el.clearTrace);
+    dockRight.append(el.dockCount, el.refreshDiag, el.recordToggle, el.clearTrace);
     dockTabs.append(dockRight);
     el.dockBody = h('div', 'ba-br-dock-body');
     dock.append(dockTabs, el.dockBody);
@@ -348,6 +358,7 @@
       if (destroyed || ws !== socket) return;
       setStatus('已连接');
       send('attach').catch(() => {});
+      refreshDiagnostics();
     };
     socket.onmessage = event => {
       if (destroyed || ws !== socket) return;
@@ -397,6 +408,9 @@
       case 'dialog':
         handleDialog(message);
         break;
+      case 'diagnostic':
+        handleDiagnostic(message.entry || {});
+        break;
       case 'error':
         showError(message.message || '浏览器错误');
         break;
@@ -406,6 +420,7 @@
   }
 
   function updateState(next) {
+    const previousUrl = state.url;
     state = { ...state, ...next };
     busy = !!state.agent_busy;
     if (document.activeElement !== el.urlInput && state.url) el.urlInput.value = state.url;
@@ -414,6 +429,12 @@
       if ([...el.viewport.options].some(option => option.value === key)) el.viewport.value = key;
     }
     el.empty.hidden = !!state.url && state.status !== 'idle';
+    if (state.url && state.url !== lastDiagUrl) {
+      lastDiagUrl = state.url;
+      scheduleDiagnosticsRefresh();
+    } else if (state.url && state.url !== previousUrl) {
+      scheduleDiagnosticsRefresh();
+    }
     setStatus(state.status === 'ready' ? '就绪' : state.status === 'navigating' ? '加载中…' : state.status === 'starting' ? '启动浏览器…' : state.status === 'crashed' ? '浏览器异常' : state.status === 'closed' ? '已关闭' : '');
     layout();
     if (state.agent_busy) {
@@ -871,16 +892,80 @@
     }
   }
 
-  function renderDock() {
-    if (!el.dockBody) return;
+  function scheduleDiagnosticsRefresh() {
+    clearTimeout(diagnosticsTimer);
+    diagnosticsTimer = setTimeout(() => {
+      diagnosticsTimer = null;
+      refreshDiagnostics();
+    }, 250);
+  }
+
+  function refreshDiagnostics() {
+    if (!ws || ws.readyState !== 1) return;
+    send('diagnostics', { limit: 200 }).then(data => {
+      if (!data || destroyed) return;
+      const logs = Array.isArray(data.logs) ? data.logs : diagnostics.logs;
+      diagnostics = {
+        logs: mergeDiagnosticLogs(logs, diagnostics.logs),
+        network: Array.isArray(data.network) ? data.network : diagnostics.network,
+        failures: Array.isArray(data.failures) ? data.failures : diagnostics.failures,
+        performance: data.performance || diagnostics.performance,
+        epoch: data.epoch || diagnostics.epoch,
+      };
+      renderDock();
+    }).catch(() => {});
+  }
+
+  function mergeDiagnosticLogs(primary, extra) {
+    const seen = new Set();
+    const result = [];
+    for (const entry of [...primary, ...extra]) {
+      const key = entry && entry.seq != null ? `s:${entry.seq}` : `t:${entry && entry.ts}:${entry && entry.text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(entry);
+    }
+    result.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    return result.slice(-300);
+  }
+
+  function handleDiagnostic(entry) {
+    if (!entry || !entry.kind) return;
+    if (entry.kind === 'reset') {
+      diagnostics = { logs: [], network: [], failures: [], performance: diagnostics.performance, epoch: entry.epoch || diagnostics.epoch + 1 };
+      if (dockTab === 'console') renderDock();
+      else updateDockLabels();
+      return;
+    }
+    if (entry.seq != null && diagnostics.logs.some(item => item.seq === entry.seq)) return;
+    diagnostics.logs = mergeDiagnosticLogs(diagnostics.logs, [entry]);
+    if (dockTab === 'console') renderDock();
+    else updateDockLabels();
+  }
+
+  function updateDockLabels() {
+    if (!el.dockButtons) return;
+    const errors = diagnostics.logs.filter(item => item.level === 'error').length;
     el.dockButtons.changes.textContent = `修改 (${ops.filter(op => op.status === 'draft').length})`;
     el.dockButtons.trace.textContent = `操作记录 (${trace.length})`;
+    if (el.dockButtons.console) el.dockButtons.console.textContent = `控制台${errors ? ` (${errors})` : ''}`;
+  }
+
+  function renderDock() {
+    if (!el.dockBody) return;
+    updateDockLabels();
     for (const [id, b] of Object.entries(el.dockButtons)) {
       b.setAttribute('aria-selected', String(dockTab === id));
       b.classList.toggle('is-active', dockTab === id);
     }
-    el.dockCount.textContent = ops.length ? `${ops.filter(op => op.status === 'draft').length} 待发送` : '';
+    el.dockCount.textContent = dockTab === 'console'
+      ? `${diagnostics.logs.length} 条日志`
+      : (ops.length ? `${ops.filter(op => op.status === 'draft').length} 待发送` : '');
+    el.recordToggle.hidden = dockTab !== 'trace';
+    el.clearTrace.hidden = dockTab !== 'trace';
+    el.refreshDiag.hidden = dockTab !== 'console';
     el.dockBody.replaceChildren();
+    if (dockTab === 'console') { renderConsoleDock(); return; }
     if (dockTab === 'changes') {
       if (!ops.length) {
         el.dockBody.append(h('div', 'ba-br-muted ba-br-dock-empty', '还没有修改。切到“选择”模式点击元素，然后拖动或缩放。'));
@@ -935,6 +1020,65 @@
       row.append(who, kind, summary);
       if (action.redacted) row.append(h('span', 'ba-br-chip', '已脱敏'));
       row.append(time);
+      el.dockBody.append(row);
+    }
+  }
+
+  function renderConsoleDock() {
+    const filterBar = h('div', 'ba-br-console-filter');
+    for (const [id, label] of [['all', '全部'], ['error', '错误'], ['warn', '警告'], ['network', '网络']]) {
+      const b = button(label, label, () => { consoleFilter = id; renderDock(); });
+      b.classList.toggle('is-active', consoleFilter === id);
+      b.setAttribute('aria-pressed', String(consoleFilter === id));
+      filterBar.append(b);
+    }
+    const perf = diagnostics.performance;
+    if (perf) {
+      const summary = h('div', 'ba-br-perf');
+      const nav = perf.timings && perf.timings.navigation;
+      const memory = perf.timings && perf.timings.memory;
+      const metrics = perf.metrics || {};
+      const parts = [];
+      if (nav) {
+        if (nav.domContentLoaded != null) parts.push(`DOMContentLoaded ${Math.round(nav.domContentLoaded)}ms`);
+        if (nav.loadEventEnd != null) parts.push(`load ${Math.round(nav.loadEventEnd)}ms`);
+        if (nav.responseStart != null) parts.push(`TTFB ${Math.round(nav.responseStart)}ms`);
+      }
+      if (perf.timings && perf.timings.resourceCount != null) parts.push(`资源 ${perf.timings.resourceCount}`);
+      if (memory && memory.usedJSHeapSize != null) parts.push(`JS 堆 ${(memory.usedJSHeapSize / 1048576).toFixed(1)}MB`);
+      for (const [key, label] of [['ScriptDuration', '脚本'], ['LayoutDuration', '布局'], ['RecalcStyleDuration', '样式'], ['TaskDuration', '任务']]) {
+        if (metrics[key] != null) parts.push(`${label} ${(metrics[key] * 1000).toFixed(1)}ms`);
+      }
+      if (metrics.Nodes != null) parts.push(`节点 ${metrics.Nodes}`);
+      if (diagnostics.failures.length) parts.push(`失败请求 ${diagnostics.failures.length}`);
+      summary.textContent = parts.length ? parts.join(' · ') : '暂无性能数据';
+      filterBar.append(summary);
+    }
+    el.dockBody.append(filterBar);
+    const visible = diagnostics.logs.filter(entry => {
+      if (consoleFilter === 'all') return true;
+      if (consoleFilter === 'error') return entry.level === 'error';
+      if (consoleFilter === 'warn') return entry.level === 'warn';
+      if (consoleFilter === 'network') return entry.kind === 'network' || entry.source === 'network';
+      return true;
+    });
+    if (!visible.length) {
+      el.dockBody.append(h('div', 'ba-br-muted ba-br-dock-empty', '还没有控制台日志。页面输出、未捕获异常、网络错误和 CSP 日志会出现在这里。'));
+      return;
+    }
+    for (const entry of [...visible].reverse()) {
+      const row = h('div', 'ba-br-console-row');
+      row.dataset.level = entry.level || 'info';
+      const level = h('span', 'ba-br-level', String(entry.level || 'info').toUpperCase());
+      const source = h('span', 'ba-br-console-source', entry.source || entry.kind || 'log');
+      const text = h('span', 'ba-br-console-text', entry.text || '');
+      text.title = entry.text || '';
+      const location = entry.url
+        ? `${entry.url}${entry.line ? `:${entry.line}` : ''}${entry.column ? `:${entry.column}` : ''}`
+        : '';
+      const where = h('span', 'ba-br-console-loc', location);
+      where.title = location;
+      row.append(level, source, text, where, h('span', 'ba-br-trace-time', formatTime(entry.ts)));
       el.dockBody.append(row);
     }
   }
@@ -1253,6 +1397,11 @@
     ghostRect = null;
     ops = [];
     trace = [];
+    diagnostics = { logs: [], network: [], failures: [], performance: null, epoch: 0 };
+    consoleFilter = 'all';
+    lastDiagUrl = '';
+    clearTimeout(diagnosticsTimer);
+    diagnosticsTimer = null;
     ctx = null;
     root = null;
     el = {};

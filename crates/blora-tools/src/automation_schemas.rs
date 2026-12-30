@@ -29,11 +29,11 @@ pub(super) fn computer() -> ToolSpec {
 pub(super) fn browser() -> ToolSpec {
     ToolSpec {
         name: "browser",
-        description: "Drive the session's shared Chrome/Chromium through CDP. Actions: open/navigate, snapshot, click, dblclick, hover, drag, type, press, scroll, screenshot, evaluate, console, dialog, wait_for, back, forward, reload, list, close, set_viewport, point, edits, ack_edits, edit, trace. Use snapshot to get element refs, then click/type with ref. edits/trace expose the human's visual edits and recorded actions in the same browser.",
+        description: "Drive the session's shared Chrome/Chromium through CDP. Actions: open/navigate, snapshot, click, dblclick, hover, drag, type, press, scroll, screenshot, evaluate, console, diagnostics, performance, dialog, wait_for, back, forward, reload, list, close, set_viewport, point, edits, ack_edits, edit, trace. console/diagnostics expose captured console logs, uncaught exceptions, browser log entries, failed HTTP requests, and performance metrics; use since/limit/kinds to narrow. Use snapshot to get element refs, then click/type with ref. edits/trace expose the human's visual edits and recorded actions in the same browser.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "dblclick", "hover", "drag", "type", "press", "scroll", "screenshot", "evaluate", "console", "dialog", "wait_for", "back", "forward", "reload", "list", "close", "set_viewport", "point", "edits", "ack_edits", "edit", "trace"]},
+                "action": {"type": "string", "enum": ["open", "navigate", "snapshot", "click", "dblclick", "hover", "drag", "type", "press", "scroll", "screenshot", "evaluate", "console", "diagnostics", "performance", "dialog", "wait_for", "back", "forward", "reload", "list", "close", "set_viewport", "point", "edits", "ack_edits", "edit", "trace"]},
                 "url": {"type": "string"},
                 "selector": {"type": "string"},
                 "ref": {"type": "string"},
@@ -84,5 +84,14 @@ mod tests {
             tools[1].parameters["properties"]["action"]["enum"][0],
             "open"
         );
+        let actions = tools[1].parameters["properties"]["action"]["enum"]
+            .as_array()
+            .expect("browser actions");
+        for action in ["console", "diagnostics", "performance"] {
+            assert!(
+                actions.iter().any(|value| value.as_str() == Some(action)),
+                "missing browser action {action}"
+            );
+        }
     }
 }

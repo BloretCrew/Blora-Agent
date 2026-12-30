@@ -8,7 +8,7 @@ use crate::policy::{private_host, validate_url_with_policy};
 use crate::state::SessionShared;
 use crate::types::{
     BrowserEvent, BrowserOutput, BrowserRequest, BrowserState, Bundle, HumanAction, Locator,
-    VisualOp, Viewport, new_id, now_ms,
+    Viewport, VisualOp, new_id, now_ms,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -79,7 +79,10 @@ pub struct BrowserSession {
 
 impl BrowserSession {
     fn new(session_id: String, workspace: PathBuf) -> Self {
-        let shared = Arc::new(Mutex::new(SessionShared::new(&session_id, workspace.clone())));
+        let shared = Arc::new(Mutex::new(SessionShared::new(
+            &session_id,
+            workspace.clone(),
+        )));
         let (events, _) = broadcast::channel(64);
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         Self {
@@ -122,13 +125,7 @@ impl BrowserSession {
             .name(format!("blora-browser-{session_id}"))
             .spawn(move || {
                 let mut actor = Actor::new(
-                    session_id,
-                    workspace,
-                    shared,
-                    events,
-                    command_rx,
-                    agent_busy,
-                    preempt,
+                    session_id, workspace, shared, events, command_rx, agent_busy, preempt,
                 );
                 actor.run();
             });
@@ -227,14 +224,14 @@ impl BrowserSession {
         self.call(|reply| Command::Key { params, reply }).await
     }
 
-    pub async fn probe(
-        &self,
-        x: f64,
-        y: f64,
-        record: bool,
-    ) -> std::result::Result<Value, String> {
-        self.call(|reply| Command::Probe { x, y, record, reply })
-            .await
+    pub async fn probe(&self, x: f64, y: f64, record: bool) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::Probe {
+            x,
+            y,
+            record,
+            reply,
+        })
+        .await
     }
 
     pub async fn apply_op(&self, op: VisualOp) -> std::result::Result<Value, String> {
@@ -285,6 +282,21 @@ impl BrowserSession {
 
     pub async fn clear_trace(&self) -> std::result::Result<Value, String> {
         self.call(|reply| Command::ClearTrace { reply }).await
+    }
+
+    pub async fn diagnostics(
+        &self,
+        since: Option<u64>,
+        limit: Option<u64>,
+        kinds: Option<Vec<String>>,
+    ) -> std::result::Result<Value, String> {
+        self.call(|reply| Command::Diagnostics {
+            since,
+            limit,
+            kinds,
+            reply,
+        })
+        .await
     }
 
     pub async fn set_recording(&self, recording: bool) -> std::result::Result<Value, String> {
@@ -356,7 +368,13 @@ impl BrowserSession {
         });
     }
 
-    fn record_agent_action(&self, kind: &str, target: Option<Value>, summary: String, data: Option<Value>) {
+    fn record_agent_action(
+        &self,
+        kind: &str,
+        target: Option<Value>,
+        summary: String,
+        data: Option<Value>,
+    ) {
         let _ = self.call_blocking(|reply| Command::RecordAction {
             kind: kind.to_owned(),
             actor: "agent".to_owned(),
@@ -371,7 +389,9 @@ impl BrowserSession {
     /// used by the `browser` tool.
     pub fn tool_action(&self, request: &BrowserRequest) -> Result<BrowserOutput> {
         if self.preempt.swap(false, Ordering::SeqCst) {
-            return Err(BloraError::Other("browser action preempted by user".to_owned()));
+            return Err(BloraError::Other(
+                "browser action preempted by user".to_owned(),
+            ));
         }
         let busy = self.agent_busy.swap(true, Ordering::SeqCst);
         let _ = busy;
@@ -384,7 +404,10 @@ impl BrowserSession {
         let action = request.action.as_str();
         let text = |value: Value| -> Result<BrowserOutput> {
             Ok(BrowserOutput {
-                text: value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()),
+                text: value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string()),
                 image: None,
             })
         };
@@ -401,8 +424,24 @@ impl BrowserSession {
                         reply,
                     })
                     .map_err(BloraError::Other)?;
-                self.emit_activity("导航", "start", None, None, None, format!("打开 {url}"), None);
-                self.emit_activity("导航", "end", None, None, None, format!("已打开 {url}"), None);
+                self.emit_activity(
+                    "导航",
+                    "start",
+                    None,
+                    None,
+                    None,
+                    format!("打开 {url}"),
+                    None,
+                );
+                self.emit_activity(
+                    "导航",
+                    "end",
+                    None,
+                    None,
+                    None,
+                    format!("已打开 {url}"),
+                    None,
+                );
                 self.record_agent_action("navigate", None, format!("打开 {url}"), None);
                 text(value)
             }
@@ -418,13 +457,18 @@ impl BrowserSession {
                     .map_err(BloraError::Other)?;
                 text(value)
             }
-            "back" => text(self.call_blocking(|reply| Command::Back { reply }).map_err(BloraError::Other)?),
-            "forward" => {
-                text(self.call_blocking(|reply| Command::Forward { reply }).map_err(BloraError::Other)?)
-            }
-            "reload" => {
-                text(self.call_blocking(|reply| Command::Reload { reply }).map_err(BloraError::Other)?)
-            }
+            "back" => text(
+                self.call_blocking(|reply| Command::Back { reply })
+                    .map_err(BloraError::Other)?,
+            ),
+            "forward" => text(
+                self.call_blocking(|reply| Command::Forward { reply })
+                    .map_err(BloraError::Other)?,
+            ),
+            "reload" => text(
+                self.call_blocking(|reply| Command::Reload { reply })
+                    .map_err(BloraError::Other)?,
+            ),
             "click" | "dblclick" | "hover" => {
                 let target = self
                     .resolve_tool_target(request)
@@ -632,7 +676,10 @@ impl BrowserSession {
                         reply,
                     })
                     .map_err(BloraError::Other)?;
-                let data = value.get("data").and_then(Value::as_str).unwrap_or_default();
+                let data = value
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let bytes = STANDARD
                     .decode(data)
                     .map_err(|err| BloraError::Other(format!("screenshot decode: {err}")))?;
@@ -650,10 +697,17 @@ impl BrowserSession {
                     .map_err(BloraError::Other)?;
                 text(value)
             }
-            "console" => {
+            "console" | "diagnostics" | "performance" => {
+                let kinds = match action {
+                    "console" => Some(vec!["logs".to_owned()]),
+                    "performance" => Some(vec!["performance".to_owned()]),
+                    _ => request.kinds.clone(),
+                };
                 let value = self
-                    .call_blocking(|reply| Command::Evaluate {
-                        expression: "JSON.stringify(window.__bloraConsole || [])".to_owned(),
+                    .call_blocking(|reply| Command::Diagnostics {
+                        since: request.since,
+                        limit: request.limit,
+                        kinds,
                         reply,
                     })
                     .map_err(BloraError::Other)?;
@@ -676,9 +730,14 @@ impl BrowserSession {
                     .selector
                     .clone()
                     .or_else(|| {
-                        request.reference.as_ref().map(|_| "[data-blora-target]".to_owned())
+                        request
+                            .reference
+                            .as_ref()
+                            .map(|_| "[data-blora-target]".to_owned())
                     })
-                    .ok_or_else(|| BloraError::Other("browser wait_for needs selector".to_owned()))?;
+                    .ok_or_else(|| {
+                        BloraError::Other("browser wait_for needs selector".to_owned())
+                    })?;
                 let timeout = Duration::from_secs(request.timeout_secs.unwrap_or(10));
                 let deadline = Instant::now() + timeout;
                 let expression = format!(
@@ -702,14 +761,18 @@ impl BrowserSession {
                 }
             }
             "drag" => {
-                let (sx, sy, srect, sdesc) = self.resolve_tool_target(request).map_err(BloraError::Other)?;
+                let (sx, sy, srect, sdesc) = self
+                    .resolve_tool_target(request)
+                    .map_err(BloraError::Other)?;
                 let end = request
                     .params
                     .as_ref()
                     .and_then(|params| params.get("to"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                let (ex, ey, erect, edesc) = if let Some(selector) = end.get("selector").and_then(Value::as_str) {
+                let (ex, ey, erect, edesc) = if let Some(selector) =
+                    end.get("selector").and_then(Value::as_str)
+                {
                     let locator = json!({"selectors": [selector], "tag": "", "text": "", "attrs": {}, "path": ""});
                     let value = self
                         .call_blocking(|reply| Command::ResolveLocator { locator, reply })
@@ -717,7 +780,10 @@ impl BrowserSession {
                     rect_center(&value).map_err(BloraError::Other)?
                 } else if let Some(reference) = end.get("ref").and_then(Value::as_str) {
                     let value = self
-                        .call_blocking(|reply| Command::ResolveRef { reference: reference.to_owned(), reply })
+                        .call_blocking(|reply| Command::ResolveRef {
+                            reference: reference.to_owned(),
+                            reply,
+                        })
                         .map_err(BloraError::Other)?;
                     rect_center(&value).map_err(BloraError::Other)?
                 } else {
@@ -830,7 +896,9 @@ impl BrowserSession {
             "point" => {
                 let target = self.resolve_tool_target(request).ok();
                 let (coords, rect, descriptor) = match target {
-                    Some((x, y, rect, descriptor)) => (Some(json!({"x": x, "y": y})), Some(rect), Some(descriptor)),
+                    Some((x, y, rect, descriptor)) => {
+                        (Some(json!({"x": x, "y": y})), Some(rect), Some(descriptor))
+                    }
                     None => (None, None, None),
                 };
                 let label = request.label.clone().unwrap_or_else(|| "这里".to_owned());
@@ -863,7 +931,10 @@ impl BrowserSession {
             }
             "ack_edits" => {
                 let ids = request.ids.clone().unwrap_or_default();
-                let status = request.status.clone().unwrap_or_else(|| "applied".to_owned());
+                let status = request
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| "applied".to_owned());
                 let note = request.note.clone();
                 let value = self
                     .call_blocking(|reply| Command::AckOps {
@@ -911,11 +982,16 @@ impl BrowserSession {
                     .map_err(BloraError::Other)?;
                 text(value)
             }
-            other => Err(BloraError::Other(format!("unknown browser action: {other}"))),
+            other => Err(BloraError::Other(format!(
+                "unknown browser action: {other}"
+            ))),
         }
     }
 
-    fn resolve_tool_target(&self, request: &BrowserRequest) -> std::result::Result<(f64, f64, Value, Value), String> {
+    fn resolve_tool_target(
+        &self,
+        request: &BrowserRequest,
+    ) -> std::result::Result<(f64, f64, Value, Value), String> {
         if let Some(reference) = &request.reference {
             let value = self.call_blocking(|reply| Command::ResolveRef {
                 reference: reference.clone(),
@@ -983,37 +1059,145 @@ pub struct KeyCommand {
 }
 
 enum Command {
-    Open { url: String, allow_private: bool, reply: Reply },
-    Navigate { url: String, allow_private: bool, reply: Reply },
-    Back { reply: Reply },
-    Forward { reply: Reply },
-    Reload { reply: Reply },
-    List { reply: Reply },
-    Snapshot { reply: Reply },
-    Screenshot { full_page: bool, reply: Reply },
-    Evaluate { expression: String, reply: Reply },
-    Viewport { viewport: Viewport, reply: Reply },
-    Mouse { params: MouseCommand, reply: Reply },
-    Key { params: KeyCommand, reply: Reply },
-    ClickAt { x: f64, y: f64, click_count: i64, reply: Reply },
-    InsertText { text: String, reply: Reply },
-    Scroll { x: f64, y: f64, delta_y: f64, reply: Reply },
-    Probe { x: f64, y: f64, record: bool, reply: Reply },
-    ResolveRef { reference: String, reply: Reply },
-    ResolveLocator { locator: Value, reply: Reply },
-    ApplyOp { op: VisualOp, reply: Reply },
-    Undo { op_id: String, reply: Reply },
-    Redo { op_id: String, reply: Reply },
-    AckOps { ids: Vec<String>, status: String, note: Option<String>, reply: Reply },
-    ListEdits { reply: Reply },
-    Trace { since: Option<u64>, limit: Option<u64>, kinds: Option<Vec<String>>, reply: Reply },
-    ClearTrace { reply: Reply },
-    SetRecording { recording: bool, reply: Reply },
-    Bundle { op_ids: Vec<String>, instruction: String, reply: Reply },
-    Dialog { accept: bool, prompt_text: Option<String>, reply: Reply },
-    RecordAction { kind: String, actor: String, target: Option<Value>, summary: String, data: Option<Value>, reply: Reply },
-    Takeover { reply: Reply },
-    Close { reply: Reply },
+    Open {
+        url: String,
+        allow_private: bool,
+        reply: Reply,
+    },
+    Navigate {
+        url: String,
+        allow_private: bool,
+        reply: Reply,
+    },
+    Back {
+        reply: Reply,
+    },
+    Forward {
+        reply: Reply,
+    },
+    Reload {
+        reply: Reply,
+    },
+    List {
+        reply: Reply,
+    },
+    Snapshot {
+        reply: Reply,
+    },
+    Screenshot {
+        full_page: bool,
+        reply: Reply,
+    },
+    Evaluate {
+        expression: String,
+        reply: Reply,
+    },
+    Viewport {
+        viewport: Viewport,
+        reply: Reply,
+    },
+    Mouse {
+        params: MouseCommand,
+        reply: Reply,
+    },
+    Key {
+        params: KeyCommand,
+        reply: Reply,
+    },
+    ClickAt {
+        x: f64,
+        y: f64,
+        click_count: i64,
+        reply: Reply,
+    },
+    InsertText {
+        text: String,
+        reply: Reply,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_y: f64,
+        reply: Reply,
+    },
+    Probe {
+        x: f64,
+        y: f64,
+        record: bool,
+        reply: Reply,
+    },
+    ResolveRef {
+        reference: String,
+        reply: Reply,
+    },
+    ResolveLocator {
+        locator: Value,
+        reply: Reply,
+    },
+    ApplyOp {
+        op: VisualOp,
+        reply: Reply,
+    },
+    Undo {
+        op_id: String,
+        reply: Reply,
+    },
+    Redo {
+        op_id: String,
+        reply: Reply,
+    },
+    AckOps {
+        ids: Vec<String>,
+        status: String,
+        note: Option<String>,
+        reply: Reply,
+    },
+    ListEdits {
+        reply: Reply,
+    },
+    Trace {
+        since: Option<u64>,
+        limit: Option<u64>,
+        kinds: Option<Vec<String>>,
+        reply: Reply,
+    },
+    Diagnostics {
+        since: Option<u64>,
+        limit: Option<u64>,
+        kinds: Option<Vec<String>>,
+        reply: Reply,
+    },
+    ClearTrace {
+        reply: Reply,
+    },
+    SetRecording {
+        recording: bool,
+        reply: Reply,
+    },
+    Bundle {
+        op_ids: Vec<String>,
+        instruction: String,
+        reply: Reply,
+    },
+    Dialog {
+        accept: bool,
+        prompt_text: Option<String>,
+        reply: Reply,
+    },
+    RecordAction {
+        kind: String,
+        actor: String,
+        target: Option<Value>,
+        summary: String,
+        data: Option<Value>,
+        reply: Reply,
+    },
+    Takeover {
+        reply: Reply,
+    },
+    Close {
+        reply: Reply,
+    },
 }
 
 struct PendingType {
@@ -1101,30 +1285,44 @@ impl Actor {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Open { url, allow_private, reply } => {
+            Command::Open {
+                url,
+                allow_private,
+                reply,
+            } => {
                 let result = self.navigate_url(&url, allow_private);
                 self.reply(reply, result);
             }
-            Command::Navigate { url, allow_private, reply } => {
+            Command::Navigate {
+                url,
+                allow_private,
+                reply,
+            } => {
                 let result = self.navigate_url(&url, allow_private);
                 self.reply(reply, result);
             }
             Command::Back { reply } => {
-                let result = self.with_browser(|browser| browser.back()).map(Value::String);
+                let result = self
+                    .with_browser(|browser| browser.back())
+                    .map(Value::String);
                 if result.is_ok() {
                     self.after_navigation();
                 }
                 self.reply(reply, result);
             }
             Command::Forward { reply } => {
-                let result = self.with_browser(|browser| browser.forward()).map(Value::String);
+                let result = self
+                    .with_browser(|browser| browser.forward())
+                    .map(Value::String);
                 if result.is_ok() {
                     self.after_navigation();
                 }
                 self.reply(reply, result);
             }
             Command::Reload { reply } => {
-                let result = self.with_browser(|browser| browser.reload()).map(Value::String);
+                let result = self
+                    .with_browser(|browser| browser.reload())
+                    .map(Value::String);
                 if result.is_ok() {
                     self.after_navigation();
                 }
@@ -1144,9 +1342,8 @@ impl Actor {
             }
             Command::Screenshot { full_page, reply } => {
                 let result = self.with_browser(|browser| browser.screenshot(full_page));
-                let result = result.map(|bytes| {
-                    json!({"data": STANDARD.encode(&bytes), "bytes": bytes.len()})
-                });
+                let result = result
+                    .map(|bytes| json!({"data": STANDARD.encode(&bytes), "bytes": bytes.len()}));
                 self.reply(reply, result);
             }
             Command::Evaluate { expression, reply } => {
@@ -1179,7 +1376,8 @@ impl Actor {
                 if result.is_ok() {
                     match params.kind.as_str() {
                         "down" => {
-                            self.last_click = Some((params.x, params.y, params.click_count.unwrap_or(1)));
+                            self.last_click =
+                                Some((params.x, params.y, params.click_count.unwrap_or(1)));
                         }
                         "up" => {
                             if let Some((x, y, click_count)) = self.last_click.take() {
@@ -1187,7 +1385,12 @@ impl Actor {
                             }
                         }
                         "wheel" => {
-                            self.record_scroll(params.delta_x.unwrap_or(0.0), params.delta_y.unwrap_or(0.0), params.x, params.y);
+                            self.record_scroll(
+                                params.delta_x.unwrap_or(0.0),
+                                params.delta_y.unwrap_or(0.0),
+                                params.x,
+                                params.y,
+                            );
                         }
                         _ => {}
                     }
@@ -1209,7 +1412,12 @@ impl Actor {
                 }
                 self.reply(reply, result.map(|()| json!({"ok": true})));
             }
-            Command::ClickAt { x, y, click_count, reply } => {
+            Command::ClickAt {
+                x,
+                y,
+                click_count,
+                reply,
+            } => {
                 let result = self
                     .with_browser(|browser| browser.click_at(x, y, click_count))
                     .map(|()| json!({"ok": true}));
@@ -1221,17 +1429,28 @@ impl Actor {
                     .map(|()| json!({"ok": true}));
                 self.reply(reply, result);
             }
-            Command::Scroll { x, y, delta_y, reply } => {
+            Command::Scroll {
+                x,
+                y,
+                delta_y,
+                reply,
+            } => {
                 let result = self
                     .with_browser(|browser| browser.scroll(x, y, delta_y))
                     .map(|()| json!({"ok": true}));
                 self.reply(reply, result);
             }
-            Command::Probe { x, y, record, reply } => {
+            Command::Probe {
+                x,
+                y,
+                record,
+                reply,
+            } => {
                 let mut result = self.with_browser(|browser| browser.probe(x, y));
                 if let Ok(value) = result.as_mut() {
                     if let Some(locator) = value.get("locator").cloned() {
-                        if let Ok(hint) = self.with_browser(|browser| browser.source_hint(&locator)) {
+                        if let Ok(hint) = self.with_browser(|browser| browser.source_hint(&locator))
+                        {
                             if !hint.is_null() {
                                 value["source_hint"] = hint;
                             }
@@ -1242,7 +1461,10 @@ impl Actor {
                     if record && !value.is_null() {
                         let descriptor = value.clone();
                         let name = descriptor.get("name").and_then(Value::as_str).unwrap_or("");
-                        let tag = descriptor.get("tag").and_then(Value::as_str).unwrap_or("元素");
+                        let tag = descriptor
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("元素");
                         let summary = if name.is_empty() {
                             format!("选择 {tag}")
                         } else {
@@ -1276,7 +1498,12 @@ impl Actor {
                 let result = self.redo_op(&op_id);
                 self.reply(reply, result);
             }
-            Command::AckOps { ids, status, note, reply } => {
+            Command::AckOps {
+                ids,
+                status,
+                note,
+                reply,
+            } => {
                 let result = self.ack_ops(&ids, &status, note.as_deref());
                 self.reply(reply, result);
             }
@@ -1284,13 +1511,34 @@ impl Actor {
                 let result = self.list_edits();
                 self.reply(reply, result);
             }
-            Command::Trace { since, limit, kinds, reply } => {
+            Command::Trace {
+                since,
+                limit,
+                kinds,
+                reply,
+            } => {
                 let result = self.query_trace(since, limit, kinds);
+                self.reply(reply, result);
+            }
+            Command::Diagnostics {
+                since,
+                limit,
+                kinds,
+                reply,
+            } => {
+                let result = self
+                    .with_browser(|browser| {
+                        browser.diagnostics_value(since, limit, kinds.as_deref())
+                    })
+                    .map_err(|error| error);
                 self.reply(reply, result);
             }
             Command::ClearTrace { reply } => {
                 {
-                    let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     shared.journal.trace.clear();
                 }
                 self.broadcast_edits();
@@ -1299,24 +1547,45 @@ impl Actor {
             }
             Command::SetRecording { recording, reply } => {
                 {
-                    let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     shared.trace_recording = recording;
                 }
                 self.reply(reply, Ok(json!({"recording": recording})));
             }
-            Command::Bundle { op_ids, instruction, reply } => {
+            Command::Bundle {
+                op_ids,
+                instruction,
+                reply,
+            } => {
                 let result = self.create_bundle(&op_ids, &instruction);
                 self.reply(reply, result);
             }
-            Command::Dialog { accept, prompt_text, reply } => {
+            Command::Dialog {
+                accept,
+                prompt_text,
+                reply,
+            } => {
                 let result = self
                     .with_browser(|browser| browser.handle_dialog(accept, prompt_text.as_deref()))
                     .map(|()| json!({"ok": true}));
                 self.reply(reply, result);
             }
-            Command::RecordAction { kind, actor, target, summary, data, reply } => {
+            Command::RecordAction {
+                kind,
+                actor,
+                target,
+                summary,
+                data,
+                reply,
+            } => {
                 let action = self.record_trace(&kind, &actor, target, summary, data);
-                self.reply(reply, Ok(serde_json::to_value(action).unwrap_or(Value::Null)));
+                self.reply(
+                    reply,
+                    Ok(serde_json::to_value(action).unwrap_or(Value::Null)),
+                );
             }
             Command::Takeover { reply } => {
                 self.agent_busy.store(false, Ordering::SeqCst);
@@ -1387,7 +1656,11 @@ impl Actor {
         }
     }
 
-    fn navigate_url(&mut self, url: &str, allow_private: bool) -> std::result::Result<Value, String> {
+    fn navigate_url(
+        &mut self,
+        url: &str,
+        allow_private: bool,
+    ) -> std::result::Result<Value, String> {
         self.flush_pending_before_non_type();
         let allowed = self
             .shared
@@ -1420,7 +1693,10 @@ impl Actor {
 
     fn after_navigation(&mut self) {
         let pending: Vec<Value> = {
-            let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let page_key = page_key_of(&shared.state.url);
             shared
                 .journal
@@ -1438,13 +1714,22 @@ impl Actor {
                 if let Some(results) = value.as_array() {
                     let stale: Vec<String> = results
                         .iter()
-                        .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true) || item.get("ok").and_then(Value::as_bool) == Some(false))
-                        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .filter(|item| {
+                            item.get("stale").and_then(Value::as_bool) == Some(true)
+                                || item.get("ok").and_then(Value::as_bool) == Some(false)
+                        })
+                        .filter_map(|item| {
+                            item.get("id").and_then(Value::as_str).map(str::to_owned)
+                        })
                         .collect();
                     let reconciled: Vec<String> = results
                         .iter()
-                        .filter(|item| item.get("reconciled").and_then(Value::as_bool) == Some(true))
-                        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .filter(|item| {
+                            item.get("reconciled").and_then(Value::as_bool) == Some(true)
+                        })
+                        .filter_map(|item| {
+                            item.get("id").and_then(Value::as_str).map(str::to_owned)
+                        })
                         .collect();
                     if !stale.is_empty() || !reconciled.is_empty() {
                         if let Ok(mut shared) = self.shared.lock() {
@@ -1472,11 +1757,18 @@ impl Actor {
             op.actor = "human".to_owned();
         }
         if op.page_key.is_empty() {
-            let url = self.shared.lock().map(|shared| shared.state.url.clone()).unwrap_or_default();
+            let url = self
+                .shared
+                .lock()
+                .map(|shared| shared.state.url.clone())
+                .unwrap_or_default();
             op.page_key = page_key_of(&url);
         }
         {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if shared.journal.find_op(&op.id).is_none() {
                 op = shared.journal.add_op(op);
             } else if let Some(existing) = shared.journal.find_op_mut(&op.id) {
@@ -1489,10 +1781,16 @@ impl Actor {
         match result {
             Ok(value) => {
                 if value.get("ok").and_then(Value::as_bool) != Some(true) {
-                    let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(existing) = shared.journal.find_op_mut(&op.id) {
                         existing.status = "stale".to_owned();
-                        existing.note = value.get("error").and_then(Value::as_str).map(str::to_owned);
+                        existing.note = value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
                         op = existing.clone();
                     }
                     drop(shared);
@@ -1500,7 +1798,10 @@ impl Actor {
                     self.persist();
                     return Ok(json!({"op": op, "stale": true, "error": value.get("error")}));
                 }
-                let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(existing) = shared.journal.find_op_mut(&op.id) {
                     if !value.get("before").is_none() && existing.before.is_null() {
                         existing.before = value.get("before").cloned().unwrap_or(Value::Null);
@@ -1514,7 +1815,13 @@ impl Actor {
                 }
                 drop(shared);
                 let summary = describe_op(&op);
-                self.record_trace("edit", &op.actor, Some(json!({"locator": op.target, "op_id": op.id})), summary, Some(json!({"op_id": op.id, "kind": op.kind})));
+                self.record_trace(
+                    "edit",
+                    &op.actor,
+                    Some(json!({"locator": op.target, "op_id": op.id})),
+                    summary,
+                    Some(json!({"op_id": op.id, "kind": op.kind})),
+                );
                 self.broadcast_edits();
                 self.persist();
                 Ok(json!({"op": op}))
@@ -1525,7 +1832,10 @@ impl Actor {
 
     fn undo_op(&mut self, op_id: &str) -> std::result::Result<Value, String> {
         let op = {
-            let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.journal.find_op(op_id).cloned()
         };
         let Some(mut op) = op else {
@@ -1545,7 +1855,10 @@ impl Actor {
         result?;
         op.status = "reverted".to_owned();
         {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = shared.journal.find_op_mut(op_id) {
                 existing.status = "reverted".to_owned();
             }
@@ -1557,7 +1870,11 @@ impl Actor {
     }
 
     fn redo_op(&mut self, op_id: &str) -> std::result::Result<Value, String> {
-        let index = self.redo_stack.iter().position(|op| op.id == op_id).or_else(|| self.redo_stack.len().checked_sub(1));
+        let index = self
+            .redo_stack
+            .iter()
+            .position(|op| op.id == op_id)
+            .or_else(|| self.redo_stack.len().checked_sub(1));
         let Some(index) = index else {
             return Err("nothing to redo".to_owned());
         };
@@ -1566,7 +1883,10 @@ impl Actor {
         let op_json = serde_json::to_value(&op).map_err(|error| error.to_string())?;
         self.with_browser(|browser| browser.apply_op(&op_json))?;
         {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = shared.journal.find_op_mut(&op.id) {
                 existing.status = "draft".to_owned();
             }
@@ -1587,7 +1907,10 @@ impl Actor {
             other => return Err(format!("invalid ack status: {other}")),
         };
         let ops: Vec<VisualOp> = {
-            let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared
                 .journal
                 .ops
@@ -1605,7 +1928,10 @@ impl Actor {
             }
         }
         let changed = {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.journal.mark_ops(ids, target_status, note)
         };
         self.broadcast_edits();
@@ -1614,7 +1940,10 @@ impl Actor {
     }
 
     fn list_edits(&self) -> std::result::Result<Value, String> {
-        let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = shared.journal.pending_ops();
         let sent = shared.journal.sent_ops();
         Ok(json!({
@@ -1632,16 +1961,19 @@ impl Actor {
         limit: Option<u64>,
         kinds: Option<Vec<String>>,
     ) -> std::result::Result<Value, String> {
-        let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut items: Vec<HumanAction> = shared
             .journal
             .trace
             .iter()
             .filter(|action| since.is_none_or(|since| action.seq > since))
             .filter(|action| {
-                kinds
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.is_empty() || kinds.iter().any(|kind| kind == &action.kind))
+                kinds.as_ref().is_none_or(|kinds| {
+                    kinds.is_empty() || kinds.iter().any(|kind| kind == &action.kind)
+                })
             })
             .cloned()
             .collect();
@@ -1661,7 +1993,10 @@ impl Actor {
     ) -> std::result::Result<Value, String> {
         let bundle_id = new_id("bundle");
         let (bundle, text) = {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let selected: Vec<VisualOp> = shared
                 .journal
                 .ops
@@ -1670,7 +2005,8 @@ impl Actor {
                     if op_ids.is_empty() {
                         op.status == "draft"
                     } else {
-                        op_ids.iter().any(|id| id == &op.id) && matches!(op.status.as_str(), "draft" | "sent")
+                        op_ids.iter().any(|id| id == &op.id)
+                            && matches!(op.status.as_str(), "draft" | "sent")
                     }
                 })
                 .cloned()
@@ -1743,9 +2079,16 @@ impl Actor {
             return;
         };
         let name = descriptor.get("name").and_then(Value::as_str).unwrap_or("");
-        let tag = descriptor.get("tag").and_then(Value::as_str).unwrap_or("元素");
+        let tag = descriptor
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("元素");
         let label = if name.is_empty() { tag } else { name };
-        let kind = if click_count >= 2 { "dblclick" } else { "click" };
+        let kind = if click_count >= 2 {
+            "dblclick"
+        } else {
+            "click"
+        };
         let button = button.unwrap_or("left");
         let summary = match kind {
             "dblclick" => format!("双击 “{label}”"),
@@ -1761,7 +2104,11 @@ impl Actor {
     }
 
     fn record_scroll(&mut self, delta_x: f64, delta_y: f64, x: f64, y: f64) {
-        let recording = self.shared.lock().map(|shared| shared.trace_recording).unwrap_or(false);
+        let recording = self
+            .shared
+            .lock()
+            .map(|shared| shared.trace_recording)
+            .unwrap_or(false);
         if !recording {
             return;
         }
@@ -1782,7 +2129,11 @@ impl Actor {
     }
 
     fn record_key(&mut self, params: &KeyCommand) {
-        let recording = self.shared.lock().map(|shared| shared.trace_recording).unwrap_or(false);
+        let recording = self
+            .shared
+            .lock()
+            .map(|shared| shared.trace_recording)
+            .unwrap_or(false);
         if !recording {
             return;
         }
@@ -1846,9 +2197,19 @@ impl Actor {
             }
             return;
         }
-        if params.kind == "keydown" && matches!(params.key.as_str(), "Enter" | "Tab" | "Escape" | "Backspace" | "Delete") {
+        if params.kind == "keydown"
+            && matches!(
+                params.key.as_str(),
+                "Enter" | "Tab" | "Escape" | "Backspace" | "Delete"
+            )
+        {
             self.flush_pending_before_non_type();
-            self.record_human("key", None, format!("按下 {}", params.key), Some(json!({"key": params.key})));
+            self.record_human(
+                "key",
+                None,
+                format!("按下 {}", params.key),
+                Some(json!({"key": params.key})),
+            );
         }
     }
 
@@ -1858,10 +2219,18 @@ impl Actor {
     }
 
     fn flush_pending_if_idle(&mut self) {
-        if self.pending_type.as_ref().is_some_and(|pending| pending.last.elapsed() > Duration::from_millis(450)) {
+        if self
+            .pending_type
+            .as_ref()
+            .is_some_and(|pending| pending.last.elapsed() > Duration::from_millis(450))
+        {
             self.flush_type();
         }
-        if self.pending_scroll.as_ref().is_some_and(|pending| pending.last.elapsed() > Duration::from_millis(500)) {
+        if self
+            .pending_scroll
+            .as_ref()
+            .is_some_and(|pending| pending.last.elapsed() > Duration::from_millis(500))
+        {
             self.flush_scroll();
         }
     }
@@ -1878,10 +2247,16 @@ impl Actor {
             .or_else(|| pending.target.get("tag").and_then(Value::as_str))
             .unwrap_or("输入框");
         let (summary, data) = if pending.redacted {
-            (format!("在 “{name}” 输入 [redacted]"), json!({"redacted": true}))
+            (
+                format!("在 “{name}” 输入 [redacted]"),
+                json!({"redacted": true}),
+            )
         } else {
             let shown: String = pending.text.chars().take(120).collect();
-            (format!("在 “{name}” 输入 “{shown}”"), json!({"text": shown}))
+            (
+                format!("在 “{name}” 输入 “{shown}”"),
+                json!({"text": shown}),
+            )
         };
         self.record_trace("type", "human", Some(pending.target), summary, Some(data));
     }
@@ -1890,7 +2265,11 @@ impl Actor {
         let Some(pending) = self.pending_scroll.take() else {
             return;
         };
-        let direction = if pending.delta >= 0.0 { "向下" } else { "向上" };
+        let direction = if pending.delta >= 0.0 {
+            "向下"
+        } else {
+            "向上"
+        };
         let summary = format!("{direction}滚动页面");
         self.record_trace(
             "scroll",
@@ -1901,7 +2280,13 @@ impl Actor {
         );
     }
 
-    fn record_human(&mut self, kind: &str, target: Option<Value>, summary: String, data: Option<Value>) {
+    fn record_human(
+        &mut self,
+        kind: &str,
+        target: Option<Value>,
+        summary: String,
+        data: Option<Value>,
+    ) {
         let action = self.record_trace(kind, "human", target, summary, data);
         let _ = action;
     }
@@ -1914,7 +2299,11 @@ impl Actor {
         summary: String,
         data: Option<Value>,
     ) -> HumanAction {
-        let recording = self.shared.lock().map(|shared| shared.trace_recording).unwrap_or(true);
+        let recording = self
+            .shared
+            .lock()
+            .map(|shared| shared.trace_recording)
+            .unwrap_or(true);
         if actor == "human" && !recording {
             return HumanAction {
                 id: String::new(),
@@ -1949,7 +2338,10 @@ impl Actor {
             redacted,
         };
         {
-            let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             action.page_key = page_key_of(&shared.state.url);
             action = shared.journal.add_trace(action);
         }
@@ -1960,14 +2352,20 @@ impl Actor {
 
     fn broadcast_edits(&self) {
         let (ops, trace) = {
-            let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (shared.journal.ops.clone(), shared.journal.trace.clone())
         };
         let _ = self.events.send(BrowserEvent::Edits { ops, trace });
     }
 
     fn persist(&self) {
-        let shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self
             .workspace
             .join(".blora")
@@ -2035,7 +2433,12 @@ fn describe_op(op: &VisualOp) -> String {
         ),
         "text.set" => format!(
             "{target} 文本 → “{}”",
-            data.get("text").and_then(Value::as_str).unwrap_or("").chars().take(60).collect::<String>()
+            data.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect::<String>()
         ),
         "element.move" => format!(
             "{target} 移动 ({}, {})",
@@ -2053,10 +2456,18 @@ fn describe_op(op: &VisualOp) -> String {
 
 fn bundle_text(bundle: &Bundle) -> String {
     let mut lines = vec![
-        format!("我在内置浏览器中修改了页面：{} ({})", bundle.title, bundle.url),
+        format!(
+            "我在内置浏览器中修改了页面：{} ({})",
+            bundle.title, bundle.url
+        ),
         format!("视口：{}×{}", bundle.viewport.width, bundle.viewport.height),
-        format!("请把这些修改落实到源码并用 browser 工具验证。结构化编辑 bundle：{}", bundle.path),
-        format!("Agent 可调用 browser action=edits 读取修改，必要时调用 browser action=trace 查看操作过程。"),
+        format!(
+            "请把这些修改落实到源码并用 browser 工具验证。结构化编辑 bundle：{}",
+            bundle.path
+        ),
+        format!(
+            "Agent 可调用 browser action=edits 读取修改，必要时调用 browser action=trace 查看操作过程。"
+        ),
         String::new(),
         "修改摘要：".to_owned(),
     ];
@@ -2074,8 +2485,14 @@ fn bundle_text(bundle: &Bundle) -> String {
     lines.join("\n")
 }
 
-pub fn default_session(session_id: Option<&str>, workspace: &std::path::Path) -> Arc<BrowserSession> {
-    service().for_session(session_id.unwrap_or(crate::types::DEFAULT_SESSION), workspace)
+pub fn default_session(
+    session_id: Option<&str>,
+    workspace: &std::path::Path,
+) -> Arc<BrowserSession> {
+    service().for_session(
+        session_id.unwrap_or(crate::types::DEFAULT_SESSION),
+        workspace,
+    )
 }
 
 pub fn browser_home_path() -> PathBuf {

@@ -87,20 +87,37 @@ pub(super) fn browser_outcome(
             prompt_text: optional_str(arguments, "prompt_text").map(str::to_owned),
             method: optional_str(arguments, "method").map(str::to_owned),
             params: arguments.get("params").cloned(),
-            width: arguments.get("width").and_then(Value::as_u64).map(|v| v as u32),
-            height: arguments.get("height").and_then(Value::as_u64).map(|v| v as u32),
+            width: arguments
+                .get("width")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+            height: arguments
+                .get("height")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
             label: optional_str(arguments, "label").map(str::to_owned),
             op: arguments.get("op").cloned(),
             ids: arguments.get("ids").and_then(Value::as_array).map(|items| {
-                items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
             }),
             status: optional_str(arguments, "status").map(str::to_owned),
             note: optional_str(arguments, "note").map(str::to_owned),
             since: arguments.get("since").and_then(Value::as_u64),
             limit: arguments.get("limit").and_then(Value::as_u64),
-            kinds: arguments.get("kinds").and_then(Value::as_array).map(|items| {
-                items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-            }),
+            kinds: arguments
+                .get("kinds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
         },
     )?;
     let Some(bytes) = output.image else {

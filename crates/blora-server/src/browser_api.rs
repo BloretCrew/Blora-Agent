@@ -5,8 +5,7 @@
 
 use super::*;
 use blora_browser::{
-    BrowserEvent, BrowserSession, KeyCommand, MouseCommand, Viewport, VisualOp,
-    service::service,
+    BrowserEvent, BrowserSession, KeyCommand, MouseCommand, Viewport, VisualOp, service::service,
 };
 use serde_json::json;
 
@@ -97,7 +96,13 @@ async fn run_socket(mut socket: WebSocket, session_id: String, workspace: PathBu
 
 async fn forward_event(socket: &mut WebSocket, event: BrowserEvent) -> std::result::Result<(), ()> {
     match event {
-        BrowserEvent::Frame { jpeg, seq, width, height, timestamp } => {
+        BrowserEvent::Frame {
+            jpeg,
+            seq,
+            width,
+            height,
+            timestamp,
+        } => {
             let header = json!({
                 "type": "frame",
                 "seq": seq,
@@ -134,6 +139,7 @@ fn event_type(event: &BrowserEvent) -> &'static str {
         BrowserEvent::Activity { .. } => "activity",
         BrowserEvent::Dialog { .. } => "dialog",
         BrowserEvent::Error { .. } => "error",
+        BrowserEvent::Diagnostic { .. } => "diagnostic",
     }
 }
 
@@ -156,12 +162,18 @@ async fn handle_client_text(
         "attach" => Ok(json!({"state": session.state()})),
         "navigate" => {
             let url = value.get("url").and_then(Value::as_str).unwrap_or("");
-            let allow_private = value.get("allow_private").and_then(Value::as_bool).unwrap_or(true);
+            let allow_private = value
+                .get("allow_private")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             session.navigate(url, allow_private).await
         }
         "open" => {
             let url = value.get("url").and_then(Value::as_str).unwrap_or("");
-            let allow_private = value.get("allow_private").and_then(Value::as_bool).unwrap_or(true);
+            let allow_private = value
+                .get("allow_private")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             session.open(url, allow_private).await
         }
         "back" => session.back().await,
@@ -172,17 +184,30 @@ async fn handle_client_text(
             let viewport = Viewport {
                 width: value.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
                 height: value.get("height").and_then(Value::as_u64).unwrap_or(800) as u32,
-                device_scale: value.get("device_scale").and_then(Value::as_f64).unwrap_or(1.0),
-                mobile: value.get("mobile").and_then(Value::as_bool).unwrap_or(false),
+                device_scale: value
+                    .get("device_scale")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+                mobile: value
+                    .get("mobile")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             };
             session.set_viewport(viewport).await
         }
         "input.mouse" => {
             let params = MouseCommand {
-                kind: value.get("kind").and_then(Value::as_str).unwrap_or("move").to_owned(),
+                kind: value
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("move")
+                    .to_owned(),
                 x: value.get("x").and_then(Value::as_f64).unwrap_or(0.0),
                 y: value.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-                button: value.get("button").and_then(Value::as_str).map(str::to_owned),
+                button: value
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 buttons: value.get("buttons").and_then(Value::as_i64),
                 click_count: value.get("click_count").and_then(Value::as_i64),
                 modifiers: value.get("modifiers").and_then(Value::as_i64),
@@ -193,8 +218,16 @@ async fn handle_client_text(
         }
         "input.key" => {
             let params = KeyCommand {
-                kind: value.get("kind").and_then(Value::as_str).unwrap_or("keydown").to_owned(),
-                key: value.get("key").and_then(Value::as_str).unwrap_or("").to_owned(),
+                kind: value
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("keydown")
+                    .to_owned(),
+                key: value
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 code: value.get("code").and_then(Value::as_str).map(str::to_owned),
                 text: value.get("text").and_then(Value::as_str).map(str::to_owned),
                 modifiers: value.get("modifiers").and_then(Value::as_i64),
@@ -220,27 +253,51 @@ async fn handle_client_text(
             None => Err("edit.commit needs op".to_owned()),
         },
         "edit.undo" | "edit.discard" => {
-            let op_id = value.get("op_id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let op_id = value
+                .get("op_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             session.undo(op_id).await
         }
         "edit.redo" => {
-            let op_id = value.get("op_id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let op_id = value
+                .get("op_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             session.redo(op_id).await
         }
         "edits.send" => {
             let op_ids = value
                 .get("op_ids")
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
-            let instruction = value.get("instruction").and_then(Value::as_str).unwrap_or("").to_owned();
+            let instruction = value
+                .get("instruction")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             session.create_bundle(op_ids, instruction).await
         }
         "edits.retract" => {
             let op_ids = value
                 .get("op_ids")
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             let mut last = json!({"ok": true});
             for op_id in op_ids {
@@ -251,23 +308,48 @@ async fn handle_client_text(
             Ok(last)
         }
         "trace.set" => {
-            let recording = value.get("recording").and_then(Value::as_bool).unwrap_or(true);
+            let recording = value
+                .get("recording")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             session.set_recording(recording).await
         }
         "trace.clear" => session.clear_trace().await,
         "trace.query" => {
             let since = value.get("since").and_then(Value::as_u64);
             let limit = value.get("limit").and_then(Value::as_u64);
-            let kinds = value
-                .get("kinds")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+            let kinds = value.get("kinds").and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
             session.trace(since, limit, kinds).await
+        }
+        "diagnostics" | "console" | "performance" => {
+            let since = value.get("since").and_then(Value::as_u64);
+            let limit = value.get("limit").and_then(Value::as_u64);
+            let kinds = match kind {
+                "console" => Some(vec!["logs".to_owned()]),
+                "performance" => Some(vec!["performance".to_owned()]),
+                _ => value.get("kinds").and_then(Value::as_array).map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
+            };
+            session.diagnostics(since, limit, kinds).await
         }
         "control.takeover" => session.takeover().await,
         "dialog" => {
             let accept = value.get("accept").and_then(Value::as_bool).unwrap_or(true);
-            let prompt = value.get("prompt_text").and_then(Value::as_str).map(str::to_owned);
+            let prompt = value
+                .get("prompt_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             session.dialog(accept, prompt).await
         }
         "interaction.begin" | "interaction.end" => Ok(json!({"ok": true})),

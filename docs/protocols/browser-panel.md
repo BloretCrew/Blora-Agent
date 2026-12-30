@@ -35,6 +35,7 @@
 - `edit.commit {op}`、`edit.undo {op_id}`、`edit.discard {op_id}`、`edit.redo {op_id}`
 - `edits.send {op_ids, instruction}`、`edits.retract {op_ids}`
 - `trace.set {recording}`、`trace.clear`、`trace.query {since, limit, kinds}`
+- `diagnostics {since?, limit?, kinds?}`（`kinds`: `logs`/`console`/`errors`/`network`/`performance`/`all`）、`console`、`performance`
 - `control.takeover`、`interaction.begin`、`interaction.end`、`dialog {accept, prompt_text}`
 
 服务端事件（无 `id`）：
@@ -44,6 +45,7 @@
 - `edits {ops, trace}`：完整编辑日志与轨迹快照；初始连接也可能收到 `edits {data:{pending, sent, all, trace}}`。
 - `activity {id, actor, action, phase, target, target_rect, coords, summary, label}`：Agent 动作开始/结束，用于 Agent 指针、目标高亮和接管横幅。
 - `dialog {id, dialog_type, message, default_prompt}`、`error {code, message}`。
+- `diagnostic {entry}`：实时控制台/异常/网络日志。`entry.kind` 为 `console`、`log`、`exception`、`network`，或 `reset`（主文档导航后清空当前诊断）。
 
 ## 视觉编辑
 
@@ -96,8 +98,24 @@ Bundle {
 
 bundle 写入 `.blora/browser/edits/<session>/<bundle_id>.json`；`ops` 标记为 `sent`。Web UI 随后通过现有消息链路把摘要和页面截图发送到会话。Agent 调用 `browser action=edits` 读取修改、`browser action=trace` 读取操作过程、`browser action=ack_edits` 确认落地。
 
+## 诊断数据
+
+`console`、`diagnostics`、`performance` 三个工具动作读取同一份 CDP 诊断缓冲：
+
+- `Runtime.consoleAPICalled`：`console.log/info/warn/error/debug` 等，`kind=console`，带 `level`、`text`、`url`、`line`、`column`、`seq`、`epoch`。
+- `Runtime.exceptionThrown`：未捕获异常，`kind=exception`，带文本与最多 5 层 `stack`。
+- `Log.entryAdded`：浏览器日志（CSP 违规、网络错误、安全提示、废弃警告等），`kind=log`，带 `source`（`network`/`security`/`javascript`/`deprecation` 等）。
+- `Network.requestWillBeSent/responseReceived/loadingFinished/loadingFailed`：请求状态、类型、MIME、耗时、大小、失败原因；HTTP ≥ 400 与失败请求同时写入日志。
+- `Performance.getMetrics` + `performance.getEntriesByType('navigation'|'resource'|'paint'|'mark')` + `Page.getLayoutMetrics`：脚本/布局/样式耗时、JS 堆、节点数、TTFB、DOMContentLoaded、load、资源数量和列表。
+
+每次主文档导航会清空日志与网络缓冲并递增 `epoch`；旧 `seq` 不会重复。单个缓冲上限 300 条，`limit` 默认 200、最大 500。日志文本按页面不可信数据截断到 2000 字符。
+
 ## Agent 工具动作
 
-`browser` 动作：`open/navigate`、`snapshot`、`click`、`dblclick`、`hover`、`drag`、`type`、`press`、`scroll`、`screenshot`、`evaluate`、`console`、`dialog`、`wait_for`、`back`、`forward`、`reload`、`list`、`close`、`set_viewport`、`point`、`edits`、`ack_edits`、`edit`、`trace`。
+`browser` 动作：`open/navigate`、`snapshot`、`click`、`dblclick`、`hover`、`drag`、`type`、`press`、`scroll`、`screenshot`、`evaluate`、`console`、`diagnostics`、`performance`、`dialog`、`wait_for`、`back`、`forward`、`reload`、`list`、`close`、`set_viewport`、`point`、`edits`、`ack_edits`、`edit`、`trace`。
+
+- `console`：返回 `{epoch, url, title, logs, errors}`，含控制台、未捕获异常、浏览器日志和网络失败。
+- `performance`：返回 `{performance: {metrics, timings, layout}}`。
+- `diagnostics`：返回全部诊断；`kinds` 可筛选 `logs`/`network`/`performance`，`since`/`limit` 支持增量读取。
 
 原始 `cdp` 动作不再暴露给模型；内部运行时和测试保留直接 CDP 访问。

@@ -52,7 +52,7 @@ Blora Agent 是从零实现的本地优先 harness。第一阶段是单用户模
 - 子代理：`subagent` 工具支持后台 spawn、list、send、wait、close、status；`Runtime` 共享状态可克隆，后台线程独立运行
 - 目标、团队与工作流：`goal`、`team`、`team_task`、`workflow` 工具提供目标跟踪、工作区 Kanban 和显式多步流程
 - 程序化工具调用：`execute_code` 运行 Python/JavaScript，通过 loopback 桥回调 Blora 工具
-- 浏览器：`browser` 工具通过原生 CDP 驱动 headless Chrome，支持导航、快照、点击、输入、滚动与截图
+- 浏览器：`browser` 工具通过原生 CDP 驱动 headless Chrome，支持导航、快照、点击、输入、滚动、截图与控制台/异常/网络失败/性能诊断
 - 桌面控制：`computer` 工具通过 xdotool/scrot 等系统命令截图与操作桌面，默认关闭并加审批
 - 媒体：`edit_image`、`generate_video`、`text_to_speech`、`vision_analyze` 通过 OpenAI 兼容端点工作
 - 会话 shell 工作目录（`cwd` 参数或单独的 `cd`，记在 `session.cwd.changed`，不离开工作区）、技能只在上下文里列名字、用 `skill` 按需加载全文、非 UTF-8 文件（含 PNG/JPEG/GIF/WEBP）以类型和尺寸描述返回

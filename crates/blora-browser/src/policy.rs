@@ -44,7 +44,8 @@ pub fn validate_url_with_policy(
     allow_private: bool,
     allowed_private_origins: &[String],
 ) -> Result<url::Url> {
-    let url = url::Url::parse(raw).map_err(|err| BloraError::Other(format!("invalid URL: {err}")))?;
+    let url =
+        url::Url::parse(raw).map_err(|err| BloraError::Other(format!("invalid URL: {err}")))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(BloraError::Policy(
             "browser only opens http(s) URLs".to_owned(),
@@ -72,7 +73,9 @@ pub fn validate_url_with_policy(
     }
     if private_host(host) && !allow_private {
         let env_allowed = std::env::var("BLORA_BROWSER_ALLOW_PRIVATE").is_ok();
-        let origin_allowed = allowed_private_origins.iter().any(|item| item == &origin(&url));
+        let origin_allowed = allowed_private_origins
+            .iter()
+            .any(|item| item == &origin(&url));
         if !env_allowed && !origin_allowed {
             return Err(BloraError::Policy(format!(
                 "browser refuses private host: {host}"

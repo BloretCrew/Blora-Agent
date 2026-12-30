@@ -175,10 +175,19 @@ async function main() {
       fs.writeFileSync(SCREENSHOT, Buffer.from(shot.data, 'base64'));
     }
 
+    // Console diagnostics tab shows page logs, errors, and performance summary.
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-dock-tabs [data-tab="console"]').click()`);
+    await waitFor(cdp, sessionId, '!!document.querySelector(".ba-br-console-row")', 15000);
+    const consoleText = await evaluate(cdp, sessionId, `[...document.querySelectorAll('.ba-br-console-row')].map(row => row.textContent).join(' | ')`);
+    assert.match(consoleText, /fixture-loaded|404/);
+    const perfText = await evaluate(cdp, sessionId, `document.querySelector('.ba-br-perf')?.textContent || ''`);
+    assert.ok(perfText.length > 0, 'performance summary missing');
+
     // Send the draft edit bundle to the agent (message delivery may fail without a model).
     await evaluate(cdp, sessionId, `document.querySelector('.ba-br-send').click()`);
     await waitFor(cdp, sessionId, '!document.querySelector(".ba-br-send-sheet")?.hidden');
     await evaluate(cdp, sessionId, `document.querySelector('.ba-br-sheet-actions .ba-br-send').click()`);
+    await evaluate(cdp, sessionId, `document.querySelector('.ba-br-dock-tabs [data-tab="changes"]').click()`);
     await waitFor(cdp, sessionId, '!!document.querySelector(".ba-br-chip[data-status=\\"sent\\"]")', 15000);
 
     console.log(JSON.stringify({

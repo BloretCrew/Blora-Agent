@@ -16,8 +16,8 @@
 | `scroll` | `x`, `y` | `window.scrollBy` |
 | `screenshot` | `full_page?` | 返回 PNG，走附件链路 |
 | `evaluate` | `expression` | 执行任意 JS 并返回结果 |
-| `console` | | 返回页面捕获的 console 消息 |
 | `dialog` | `accept?`, `prompt_text?` | 处理 alert/confirm/prompt 并返回内容 |
+| `console` / `diagnostics` / `performance` | `since?`, `limit?`, `kinds?` | 控制台日志、未捕获异常、浏览器日志、网络失败和性能数据 |
 | `edits` / `ack_edits` | `ids?`, `status?`, `note?` | 读取人的视觉修改并确认落地或拒绝 |
 | `edit` | `op` | Agent 通过同一补丁管道做视觉预览修改 |
 | `trace` | `since?`, `limit?`, `kinds?` | 读取人类在共享浏览器中的操作轨迹 |

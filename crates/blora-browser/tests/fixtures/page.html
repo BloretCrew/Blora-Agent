@@ -30,6 +30,8 @@
     <div id="output" aria-live="polite"></div>
   </main>
   <script>
+    console.log('fixture-loaded');
+    fetch('/missing').catch(() => {});
     const status = document.getElementById('status');
     document.getElementById('login').addEventListener('click', () => { status.textContent = 'Logged in'; });
     document.getElementById('form').addEventListener('submit', event => {

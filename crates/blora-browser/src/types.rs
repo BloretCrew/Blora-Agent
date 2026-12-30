@@ -179,6 +179,9 @@ pub enum BrowserEvent {
         code: String,
         message: String,
     },
+    Diagnostic {
+        entry: Value,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -256,7 +259,10 @@ pub fn empty_edits_event() -> BrowserEvent {
 }
 
 pub fn json_string(value: &Value) -> String {
-    value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
 }
 
 pub fn value_or_null(value: Option<&Value>) -> Value {

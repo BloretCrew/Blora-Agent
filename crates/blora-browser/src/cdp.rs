@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use blora_types::{BloraError, Result};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,27 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 const EDITOR_JS: &str = include_str!("runtime/editor.js");
+
+#[derive(Clone, Debug, Default)]
+struct RequestInfo {
+    url: String,
+    method: String,
+    resource_type: String,
+    start: f64,
+    status: Option<i64>,
+    mime: Option<String>,
+    from_cache: bool,
+    from_service_worker: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DiagnosticsState {
+    epoch: u64,
+    seq: u64,
+    logs: Vec<Value>,
+    network: Vec<Value>,
+    requests: HashMap<String, RequestInfo>,
+}
 
 pub struct CdpBrowser {
     child: Option<Child>,
@@ -35,6 +57,7 @@ pub struct CdpBrowser {
     events: broadcast::Sender<BrowserEvent>,
     frame_seq: u64,
     dialogs: Vec<Value>,
+    diagnostics: DiagnosticsState,
     user_data: PathBuf,
 }
 
@@ -47,7 +70,9 @@ impl CdpBrowser {
     ) -> Result<Self> {
         let home = browser_home();
         let user_data = home.join("browser").join(session_id).join("profile");
-        let remote_url = std::env::var("BLORA_BROWSER_CDP").ok().filter(|value| !value.trim().is_empty());
+        let remote_url = std::env::var("BLORA_BROWSER_CDP")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
         let (child, mut socket, remote) = if let Some(base) = remote_url {
             let ws_url = remote_ws_url(base.trim())?;
             let (socket, _) = tungstenite::connect(ws_url)
@@ -61,26 +86,26 @@ impl CdpBrowser {
             })?;
             std::fs::create_dir_all(&user_data).map_err(BloraError::exec)?;
             let mut command = Command::new(&executable);
-        command
-            .arg("--headless=new")
-            .arg("--disable-gpu")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-extensions")
-            .arg("--disable-sync")
-            .arg("--disable-default-apps")
-            .arg("--disable-component-update")
-            .arg("--disable-domain-reliability")
-            .arg("--disable-client-side-phishing-detection")
-            .arg("--disable-quic")
-            .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", user_data.display()))
-            .arg("--window-size=1280,800")
-            .arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            command
+                .arg("--headless=new")
+                .arg("--disable-gpu")
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .arg("--disable-extensions")
+                .arg("--disable-sync")
+                .arg("--disable-default-apps")
+                .arg("--disable-component-update")
+                .arg("--disable-domain-reliability")
+                .arg("--disable-client-side-phishing-detection")
+                .arg("--disable-quic")
+                .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+                .arg("--remote-debugging-port=0")
+                .arg(format!("--user-data-dir={}", user_data.display()))
+                .arg("--window-size=1280,800")
+                .arg("about:blank")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if std::env::var("BLORA_BROWSER_NO_SANDBOX").is_ok() {
                 command.arg("--no-sandbox");
             }
@@ -110,9 +135,11 @@ impl CdpBrowser {
             events,
             frame_seq: 0,
             dialogs: Vec::new(),
+            diagnostics: DiagnosticsState::default(),
             user_data,
         };
-        let target = browser.command_browser("Target.createTarget", json!({"url": "about:blank"}))?;
+        let target =
+            browser.command_browser("Target.createTarget", json!({"url": "about:blank"}))?;
         let target_id = target
             .get("targetId")
             .and_then(Value::as_str)
@@ -130,10 +157,17 @@ impl CdpBrowser {
         browser.page_session = page_session;
         browser.command("Page.enable", json!({}))?;
         browser.command("Runtime.enable", json!({}))?;
-        browser.command(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": console_capture_script()}),
-        )?;
+        let _ = browser.command("Log.enable", json!({}));
+        let _ = browser.command(
+            "Network.enable",
+            json!({"maxTotalBufferSize": 10_000_000, "maxResourceBufferSize": 5_000_000}),
+        );
+        let _ = browser.command("Performance.enable", json!({"timeDomain": "timeTicks"}));
+        if let Ok(tree) = browser.command("Page.getFrameTree", json!({})) {
+            if let Some(id) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                browser.frame_id = Some(id.to_owned());
+            }
+        }
         browser.set_viewport(Viewport::default())?;
         browser.start_screencast()?;
         browser.refresh_state("ready")?;
@@ -185,6 +219,7 @@ impl CdpBrowser {
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<String> {
+        self.reset_diagnostics("navigate");
         let result = self.command("Page.navigate", json!({"url": url}))?;
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             return Err(BloraError::Other(format!("navigation failed: {error}")));
@@ -217,8 +252,16 @@ impl CdpBrowser {
         let info = self.page_info_value();
         let (url, title) = match info {
             Ok(value) => (
-                value.get("url").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                value.get("title").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                value
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
             ),
             Err(_) => (String::new(), String::new()),
         };
@@ -255,9 +298,15 @@ impl CdpBrowser {
         let value = self.page_info_value()?;
         Ok(format!(
             "title: {}\nurl: {}\ntext: {}",
-            value.get("title").and_then(Value::as_str).unwrap_or_default(),
+            value
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
             value.get("url").and_then(Value::as_str).unwrap_or_default(),
-            value.get("text").and_then(Value::as_str).unwrap_or_default(),
+            value
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
         ))
     }
 
@@ -274,7 +323,10 @@ impl CdpBrowser {
         if let Some(exception) = result.get("exceptionDetails") {
             return Err(BloraError::Other(format!(
                 "evaluate failed: {}",
-                exception.get("text").and_then(Value::as_str).unwrap_or("exception")
+                exception
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exception")
             )));
         }
         let value = result
@@ -428,9 +480,198 @@ impl CdpBrowser {
         serde_json::from_str(&text).map_err(|err| BloraError::Other(format!("source hint: {err}")))
     }
 
+    fn reset_diagnostics(&mut self, reason: &str) {
+        self.diagnostics.epoch += 1;
+        self.diagnostics.logs.clear();
+        self.diagnostics.network.clear();
+        self.diagnostics.requests.clear();
+        let epoch = self.diagnostics.epoch;
+        let _ = self.events.send(BrowserEvent::Diagnostic {
+            entry: json!({
+                "kind": "reset",
+                "reason": reason,
+                "epoch": epoch,
+                "ts": crate::types::now_ms(),
+            }),
+        });
+    }
+
+    fn next_diag_seq(&mut self) -> u64 {
+        self.diagnostics.seq += 1;
+        self.diagnostics.seq
+    }
+
+    fn push_log(&mut self, mut entry: Value) {
+        let seq = self.next_diag_seq();
+        let epoch = self.diagnostics.epoch;
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("seq".to_owned(), json!(seq));
+            object.insert("epoch".to_owned(), json!(epoch));
+            object
+                .entry("ts".to_owned())
+                .or_insert_with(|| json!(crate::types::now_ms()));
+        }
+        self.diagnostics.logs.push(entry.clone());
+        if self.diagnostics.logs.len() > 300 {
+            let overflow = self.diagnostics.logs.len() - 300;
+            self.diagnostics.logs.drain(0..overflow);
+        }
+        let _ = self.events.send(BrowserEvent::Diagnostic { entry });
+    }
+
+    fn push_network(&mut self, mut entry: Value) {
+        let seq = self.next_diag_seq();
+        let epoch = self.diagnostics.epoch;
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("seq".to_owned(), json!(seq));
+            object.insert("epoch".to_owned(), json!(epoch));
+            object
+                .entry("ts".to_owned())
+                .or_insert_with(|| json!(crate::types::now_ms()));
+        }
+        self.diagnostics.network.push(entry);
+        if self.diagnostics.network.len() > 300 {
+            let overflow = self.diagnostics.network.len() - 300;
+            self.diagnostics.network.drain(0..overflow);
+        }
+    }
+
+    pub fn diagnostics_value(
+        &mut self,
+        since: Option<u64>,
+        limit: Option<u64>,
+        kinds: Option<&[String]>,
+    ) -> Result<Value> {
+        let since = since.unwrap_or(0);
+        let limit = limit.unwrap_or(200).clamp(1, 500) as usize;
+        let has = |name: &str| {
+            kinds.is_none_or(|items| {
+                items.is_empty() || items.iter().any(|item| item == name || item == "all")
+            })
+        };
+        let logs: Vec<Value> = self
+            .diagnostics
+            .logs
+            .iter()
+            .filter(|entry| entry.get("seq").and_then(Value::as_u64).unwrap_or(0) > since)
+            .cloned()
+            .collect();
+        let logs = tail_values(logs, limit);
+        let network: Vec<Value> = self
+            .diagnostics
+            .network
+            .iter()
+            .filter(|entry| entry.get("seq").and_then(Value::as_u64).unwrap_or(0) > since)
+            .cloned()
+            .collect();
+        let network = tail_values(network, limit);
+        let errors: Vec<Value> = logs
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.get("level").and_then(Value::as_str),
+                    Some("error" | "warn")
+                )
+            })
+            .cloned()
+            .collect();
+        let failures: Vec<Value> = network
+            .iter()
+            .filter(|entry| entry.get("failed").and_then(Value::as_bool) == Some(true))
+            .cloned()
+            .collect();
+        let page = self.page_info_value().unwrap_or_else(|_| json!({}));
+        let mut output = json!({
+            "epoch": self.diagnostics.epoch,
+            "url": page.get("url").cloned().unwrap_or(Value::Null),
+            "title": page.get("title").cloned().unwrap_or(Value::Null),
+            "counts": {
+                "logs": self.diagnostics.logs.len(),
+                "network": self.diagnostics.network.len(),
+            },
+        });
+        if has("logs") || has("console") || has("errors") {
+            output["logs"] = json!(logs);
+            output["errors"] = json!(errors);
+        }
+        if has("network") || has("errors") {
+            output["network"] = json!(network);
+            output["failures"] = json!(failures);
+        }
+        if has("performance") || has("perf") {
+            output["performance"] = self
+                .performance_snapshot()
+                .unwrap_or_else(|error| json!({"error": error.to_string()}));
+        }
+        Ok(output)
+    }
+
+    pub fn performance_snapshot(&mut self) -> Result<Value> {
+        let metrics = self.command("Performance.getMetrics", json!({}))?;
+        let mut metrics_map = serde_json::Map::new();
+        if let Some(items) = metrics.get("metrics").and_then(Value::as_array) {
+            for item in items {
+                if let (Some(name), Some(value)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.get("value").and_then(Value::as_f64),
+                ) {
+                    metrics_map.insert(name.to_owned(), json!(value));
+                }
+            }
+        }
+        let timings_expression = r#"(() => {
+          const round = value => Math.round(Number(value || 0) * 100) / 100;
+          const nav = performance.getEntriesByType('navigation')[0];
+          const navigation = nav ? {
+            type: nav.type,
+            startTime: round(nav.startTime),
+            responseStart: round(nav.responseStart),
+            domInteractive: round(nav.domInteractive),
+            domContentLoaded: round(nav.domContentLoadedEventEnd),
+            loadEventEnd: round(nav.loadEventEnd),
+            transferSize: nav.transferSize || 0,
+            encodedBodySize: nav.encodedBodySize || 0,
+            decodedBodySize: nav.decodedBodySize || 0
+          } : null;
+          const paints = performance.getEntriesByType('paint').map(entry => ({ name: entry.name, startTime: round(entry.startTime) }));
+          const allResources = performance.getEntriesByType('resource');
+          const resources = allResources.slice(-50).map(entry => ({
+            name: entry.name,
+            initiatorType: entry.initiatorType,
+            duration: round(entry.duration),
+            transferSize: entry.transferSize || 0,
+            encodedBodySize: entry.encodedBodySize || 0,
+            decodedBodySize: entry.decodedBodySize || 0
+          }));
+          const memory = performance.memory ? {
+            usedJSHeapSize: performance.memory.usedJSHeapSize,
+            totalJSHeapSize: performance.memory.totalJSHeapSize,
+            jsHeapSizeLimit: performance.memory.jsHeapSizeLimit
+          } : null;
+          const marks = performance.getEntriesByType('mark').slice(-20).map(entry => ({ name: entry.name, startTime: round(entry.startTime) }));
+          return JSON.stringify({ navigation, paints, resources, resourceCount: allResources.length, memory, marks });
+        })()"#;
+        let timings = self
+            .evaluate_main(timings_expression)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or(Value::Null);
+        let layout = self
+            .command("Page.getLayoutMetrics", json!({}))
+            .unwrap_or(Value::Null);
+        Ok(json!({
+            "metrics": Value::Object(metrics_map),
+            "timings": timings,
+            "layout": layout,
+        }))
+    }
+
     pub fn snapshot_text(&mut self) -> Result<String> {
         let value = self.runtime_call("snapshot", json!([]))?;
-        let title = value.get("title").and_then(Value::as_str).unwrap_or_default();
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let url = value.get("url").and_then(Value::as_str).unwrap_or_default();
         let mut lines = vec![format!("Page: {title} | {url}")];
         if let Some(items) = value.get("items").and_then(Value::as_array) {
@@ -524,9 +765,39 @@ impl CdpBrowser {
     }
 
     pub fn click_at(&mut self, x: f64, y: f64, click_count: i64) -> Result<()> {
-        self.mouse("move", x, y, Some("none"), Some(0), Some(0), None, None, None)?;
-        self.mouse("down", x, y, Some("left"), Some(1), Some(click_count), None, None, None)?;
-        self.mouse("up", x, y, Some("left"), Some(0), Some(click_count), None, None, None)?;
+        self.mouse(
+            "move",
+            x,
+            y,
+            Some("none"),
+            Some(0),
+            Some(0),
+            None,
+            None,
+            None,
+        )?;
+        self.mouse(
+            "down",
+            x,
+            y,
+            Some("left"),
+            Some(1),
+            Some(click_count),
+            None,
+            None,
+            None,
+        )?;
+        self.mouse(
+            "up",
+            x,
+            y,
+            Some("left"),
+            Some(0),
+            Some(click_count),
+            None,
+            None,
+            None,
+        )?;
         Ok(())
     }
 
@@ -588,10 +859,21 @@ impl CdpBrowser {
     }
 
     pub fn scroll(&mut self, x: f64, y: f64, delta_y: f64) -> Result<()> {
-        self.mouse("wheel", x, y, Some("none"), Some(0), Some(0), None, Some(0.0), Some(delta_y))
+        self.mouse(
+            "wheel",
+            x,
+            y,
+            Some("none"),
+            Some(0),
+            Some(0),
+            None,
+            Some(0.0),
+            Some(delta_y),
+        )
     }
 
     pub fn back(&mut self) -> Result<String> {
+        self.reset_diagnostics("back");
         self.evaluate_main("history.back(); 'ok'")?;
         self.wait_ready(10)?;
         self.refresh_state("ready")?;
@@ -599,6 +881,7 @@ impl CdpBrowser {
     }
 
     pub fn forward(&mut self) -> Result<String> {
+        self.reset_diagnostics("forward");
         self.evaluate_main("history.forward(); 'ok'")?;
         self.wait_ready(10)?;
         self.refresh_state("ready")?;
@@ -606,6 +889,7 @@ impl CdpBrowser {
     }
 
     pub fn reload(&mut self) -> Result<String> {
+        self.reset_diagnostics("reload");
         self.command("Page.reload", json!({}))?;
         self.wait_ready(15)?;
         self.runtime_ctx = None;
@@ -746,7 +1030,8 @@ impl CdpBrowser {
         match method.as_str() {
             "Page.screencastFrame" => {
                 if let Some(session_id) = params.get("sessionId").and_then(Value::as_i64) {
-                    let _ = self.send_only("Page.screencastFrameAck", json!({"sessionId": session_id}));
+                    let _ =
+                        self.send_only("Page.screencastFrameAck", json!({"sessionId": session_id}));
                 }
                 let Some(data) = params.get("data").and_then(Value::as_str) else {
                     return;
@@ -755,15 +1040,25 @@ impl CdpBrowser {
                     return;
                 };
                 let metadata = params.get("metadata").cloned().unwrap_or(Value::Null);
-                let width = metadata.get("deviceWidth").and_then(Value::as_f64).unwrap_or(self.viewport.width as f64) as u32;
-                let height = metadata.get("deviceHeight").and_then(Value::as_f64).unwrap_or(self.viewport.height as f64) as u32;
+                let width = metadata
+                    .get("deviceWidth")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(self.viewport.width as f64) as u32;
+                let height = metadata
+                    .get("deviceHeight")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(self.viewport.height as f64) as u32;
                 self.frame_seq += 1;
                 let _ = self.events.send(BrowserEvent::Frame {
                     jpeg,
                     seq: self.frame_seq,
                     width,
                     height,
-                    timestamp: params.get("metadata").and_then(|m| m.get("timestamp")).and_then(Value::as_f64).unwrap_or(0.0),
+                    timestamp: params
+                        .get("metadata")
+                        .and_then(|m| m.get("timestamp"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
                 });
             }
             "Page.frameNavigated" => {
@@ -791,9 +1086,21 @@ impl CdpBrowser {
             }
             "Page.javascriptDialogOpening" => {
                 let id = format!("dialog_{}", crate::types::now_ms());
-                let dialog_type = params.get("type").and_then(Value::as_str).unwrap_or("alert").to_owned();
-                let message = params.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let default_prompt = params.get("defaultPrompt").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let dialog_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("alert")
+                    .to_owned();
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let default_prompt = params
+                    .get("defaultPrompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 self.dialogs.push(params.clone());
                 let _ = self.events.send(BrowserEvent::Dialog {
                     id,
@@ -801,6 +1108,336 @@ impl CdpBrowser {
                     message,
                     default_prompt,
                 });
+            }
+            "Page.frameRequestedNavigation" => {
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("other");
+                let main_frame = self.frame_id.as_deref().is_none_or(|id| id == frame_id);
+                if main_frame && reason != "anchor" {
+                    self.reset_diagnostics(reason);
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let console_type = params.get("type").and_then(Value::as_str).unwrap_or("log");
+                let level = match console_type {
+                    "error" | "assert" => "error",
+                    "warning" => "warn",
+                    "debug" | "trace" => "debug",
+                    _ => "info",
+                };
+                let text = console_args_text(
+                    params
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                );
+                let (url, line, column) = event_location(&params);
+                let entry = json!({
+                    "kind": "console",
+                    "level": level,
+                    "text": text,
+                    "source": "console",
+                    "console_type": console_type,
+                    "url": url,
+                    "line": line,
+                    "column": column,
+                });
+                self.push_log(entry);
+            }
+            "Runtime.exceptionThrown" => {
+                let details = params
+                    .get("exceptionDetails")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let text = details
+                    .get("exception")
+                    .and_then(|value| value.get("description"))
+                    .and_then(Value::as_str)
+                    .or_else(|| details.get("text").and_then(Value::as_str))
+                    .unwrap_or("Uncaught exception");
+                let url = details.get("url").and_then(Value::as_str).or_else(|| {
+                    details
+                        .pointer("/stackTrace/callFrames/0/url")
+                        .and_then(Value::as_str)
+                });
+                let line = details
+                    .get("lineNumber")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        details
+                            .pointer("/stackTrace/callFrames/0/lineNumber")
+                            .and_then(Value::as_i64)
+                    })
+                    .map(|value| value + 1);
+                let column = details
+                    .get("columnNumber")
+                    .and_then(Value::as_i64)
+                    .map(|value| value + 1);
+                let stack = stack_frames(&details);
+                let entry = json!({
+                    "kind": "exception",
+                    "level": "error",
+                    "text": truncate_text(text, 2000),
+                    "source": "javascript",
+                    "url": url,
+                    "line": line,
+                    "column": column,
+                    "stack": stack,
+                });
+                self.push_log(entry);
+            }
+            "Log.entryAdded" => {
+                let entry = params.get("entry").cloned().unwrap_or(Value::Null);
+                let source = entry
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("browser");
+                let level = match entry.get("level").and_then(Value::as_str).unwrap_or("info") {
+                    "warning" => "warn",
+                    "verbose" => "debug",
+                    other => other,
+                };
+                let text = entry
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let url = entry.get("url").and_then(Value::as_str).map(str::to_owned);
+                let line = entry.get("lineNumber").and_then(Value::as_i64);
+                let column = entry.get("columnNumber").and_then(Value::as_i64);
+                let stack = stack_frames(&entry);
+                let log = json!({
+                    "kind": "log",
+                    "level": level,
+                    "text": truncate_text(text, 2000),
+                    "source": source,
+                    "url": url,
+                    "line": line,
+                    "column": column,
+                    "stack": stack,
+                });
+                self.push_log(log);
+            }
+            "Network.requestWillBeSent" => {
+                let request_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let request = params.get("request").cloned().unwrap_or(Value::Null);
+                let url = request
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_owned();
+                let resource_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Other")
+                    .to_owned();
+                let start = params
+                    .get("timestamp")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if self.diagnostics.requests.len() > 500 {
+                    self.diagnostics.requests.clear();
+                }
+                self.diagnostics.requests.insert(
+                    request_id,
+                    RequestInfo {
+                        url,
+                        method,
+                        resource_type,
+                        start,
+                        status: None,
+                        mime: None,
+                        from_cache: false,
+                        from_service_worker: false,
+                    },
+                );
+            }
+            "Network.responseReceived" => {
+                let request_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let response = params.get("response").cloned().unwrap_or(Value::Null);
+                let status = response.get("status").and_then(Value::as_i64);
+                let mime = response
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let from_cache = response
+                    .get("fromDiskCache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let from_sw = response
+                    .get("fromServiceWorker")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let response_url = response
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(info) = self.diagnostics.requests.get_mut(request_id) {
+                    info.status = status;
+                    info.mime = mime;
+                    info.from_cache = from_cache;
+                    info.from_service_worker = from_sw;
+                } else if let Some(url) = response_url {
+                    self.diagnostics.requests.insert(
+                        request_id.to_owned(),
+                        RequestInfo {
+                            url,
+                            method: "GET".to_owned(),
+                            resource_type: params
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Other")
+                                .to_owned(),
+                            start: 0.0,
+                            status,
+                            mime,
+                            from_cache,
+                            from_service_worker: from_sw,
+                        },
+                    );
+                }
+            }
+            "Network.loadingFinished" => {
+                let request_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let timestamp = params
+                    .get("timestamp")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let size = params
+                    .get("encodedDataLength")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as i64;
+                if let Some(info) = self.diagnostics.requests.remove(request_id) {
+                    let duration_ms = if info.start > 0.0 && timestamp > info.start {
+                        (timestamp - info.start) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    let entry = json!({
+                        "kind": "network",
+                        "url": info.url,
+                        "method": info.method,
+                        "type": info.resource_type,
+                        "status": info.status,
+                        "mime": info.mime,
+                        "duration_ms": (duration_ms * 10.0).round() / 10.0,
+                        "size": size,
+                        "from_cache": info.from_cache,
+                        "from_service_worker": info.from_service_worker,
+                        "failed": false,
+                    });
+                    self.push_network(entry);
+                    if info.status.is_some_and(|status| status >= 400) {
+                        let log = json!({
+                            "kind": "network",
+                            "level": "error",
+                            "text": format!("HTTP {} {} {}", info.status.unwrap_or(0), info.method, info.url),
+                            "source": "network",
+                            "url": info.url,
+                            "status": info.status,
+                        });
+                        self.push_log(log);
+                    }
+                }
+            }
+            "Network.loadingFailed" => {
+                let request_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let timestamp = params
+                    .get("timestamp")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let error_text = params
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed")
+                    .to_owned();
+                let canceled = params
+                    .get("canceled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let blocked = params
+                    .get("blockedReason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let info = self
+                    .diagnostics
+                    .requests
+                    .remove(request_id)
+                    .unwrap_or_else(|| RequestInfo {
+                        url: String::new(),
+                        method: "GET".to_owned(),
+                        resource_type: params
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Other")
+                            .to_owned(),
+                        start: 0.0,
+                        status: None,
+                        mime: None,
+                        from_cache: false,
+                        from_service_worker: false,
+                    });
+                let duration_ms = if info.start > 0.0 && timestamp > info.start {
+                    (timestamp - info.start) * 1000.0
+                } else {
+                    0.0
+                };
+                let entry = json!({
+                    "kind": "network",
+                    "url": info.url,
+                    "method": info.method,
+                    "type": info.resource_type,
+                    "status": info.status,
+                    "mime": info.mime,
+                    "duration_ms": (duration_ms * 10.0).round() / 10.0,
+                    "size": 0,
+                    "failed": true,
+                    "canceled": canceled,
+                    "error": error_text,
+                    "blocked_reason": blocked,
+                });
+                self.push_network(entry);
+                let text = if let Some(blocked) = &blocked {
+                    format!(
+                        "{} {} failed: {} ({blocked})",
+                        info.method, info.url, error_text
+                    )
+                } else {
+                    format!("{} {} failed: {}", info.method, info.url, error_text)
+                };
+                let log = json!({
+                    "kind": "network",
+                    "level": if canceled { "warn" } else { "error" },
+                    "text": truncate_text(&text, 2000),
+                    "source": "network",
+                    "url": info.url,
+                    "error": error_text,
+                });
+                self.push_log(log);
             }
             _ => {}
         }
@@ -817,23 +1454,24 @@ impl Drop for CdpBrowser {
 
 fn remote_ws_url(base: &str) -> Result<String> {
     let trimmed = base.trim_end_matches('/');
-    let address = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| BloraError::Other("BLORA_BROWSER_CDP must be http://host:port".to_owned()))?;
+    let address = trimmed.strip_prefix("http://").ok_or_else(|| {
+        BloraError::Other("BLORA_BROWSER_CDP must be http://host:port".to_owned())
+    })?;
     let host_port = address.split('/').next().unwrap_or(address);
     let mut stream = TcpStream::connect(host_port)
         .map_err(|err| BloraError::Exec(format!("connect remote browser: {err}")))?;
     use std::io::{Read, Write};
-    let request = format!("GET /json/version HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let request =
+        format!("GET /json/version HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|err| BloraError::Exec(format!("remote browser request: {err}")))?;
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     let marker = "\"webSocketDebuggerUrl\"";
-    let start = response
-        .find(marker)
-        .ok_or_else(|| BloraError::Other("remote browser did not return a debugger URL".to_owned()))?;
+    let start = response.find(marker).ok_or_else(|| {
+        BloraError::Other("remote browser did not return a debugger URL".to_owned())
+    })?;
     let rest = &response[start + marker.len()..];
     let quote = rest
         .find('"')
@@ -912,7 +1550,8 @@ pub fn find_browser() -> Option<PathBuf> {
                 for candidate in [
                     dir.join("chrome-linux64").join("chrome"),
                     dir.join("chrome-linux").join("chrome"),
-                    dir.join("chrome-headless-shell-linux64").join("chrome-headless-shell"),
+                    dir.join("chrome-headless-shell-linux64")
+                        .join("chrome-headless-shell"),
                 ] {
                     if candidate.is_file() {
                         return Some(candidate);
@@ -981,21 +1620,88 @@ fn key_to_code(key: &str) -> String {
     }
 }
 
-fn console_capture_script() -> &'static str {
-    "(() => {\
-      if (window.__bloraConsole) return;\
-      window.__bloraConsole = [];\
-      for (const level of ['log','info','warn','error','debug']) {\
-        const original = console[level];\
-        console[level] = (...args) => {\
-          try {\
-            window.__bloraConsole.push({level, text: args.map(a => { try { return typeof a === 'string' ? a : JSON.stringify(a); } catch { return String(a); } }).join(' '), time: Date.now()});\
-            if (window.__bloraConsole.length > 200) window.__bloraConsole.shift();\
-          } catch (_) {}\
-          original.apply(console, args);\
-        };\
-      }\
-    })()"
+fn tail_values(mut values: Vec<Value>, limit: usize) -> Vec<Value> {
+    if values.len() > limit {
+        let overflow = values.len() - limit;
+        values.drain(0..overflow);
+    }
+    values
+}
+
+fn truncate_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn console_args_text(args: &[Value]) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if let Some(value) = arg.get("value") {
+                if let Some(text) = value.as_str() {
+                    return text.to_owned();
+                }
+                return value.to_string();
+            }
+            if let Some(description) = arg.get("description").and_then(Value::as_str) {
+                return description.to_owned();
+            }
+            if let Some(value) = arg.get("unserializableValue").and_then(Value::as_str) {
+                return value.to_owned();
+            }
+            arg.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("undefined")
+                .to_owned()
+        })
+        .collect();
+    truncate_text(&parts.join(" "), 2000)
+}
+
+fn stack_frames(value: &Value) -> Vec<Value> {
+    value
+        .pointer("/stackTrace/callFrames")
+        .or_else(|| value.get("callFrames"))
+        .and_then(Value::as_array)
+        .map(|frames| {
+            frames
+                .iter()
+                .take(5)
+                .map(|frame| {
+                    json!({
+                        "function": frame.get("functionName").and_then(Value::as_str).unwrap_or(""),
+                        "url": frame.get("url").and_then(Value::as_str).unwrap_or(""),
+                        "line": frame.get("lineNumber").and_then(Value::as_i64).map(|line| line + 1),
+                        "column": frame.get("columnNumber").and_then(Value::as_i64).map(|column| column + 1),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn event_location(value: &Value) -> (Option<String>, Option<i64>, Option<i64>) {
+    let frame = value
+        .pointer("/stackTrace/callFrames/0")
+        .or_else(|| value.pointer("/callFrames/0"));
+    match frame {
+        Some(frame) => (
+            frame.get("url").and_then(Value::as_str).map(str::to_owned),
+            frame
+                .get("lineNumber")
+                .and_then(Value::as_i64)
+                .map(|line| line + 1),
+            frame
+                .get("columnNumber")
+                .and_then(Value::as_i64)
+                .map(|column| column + 1),
+        ),
+        None => (None, None, None),
+    }
 }
 
 pub fn update_state<F: FnOnce(&mut BrowserState)>(shared: &Arc<Mutex<SessionShared>>, update: F) {
