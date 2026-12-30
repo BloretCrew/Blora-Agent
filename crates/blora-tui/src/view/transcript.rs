@@ -2093,6 +2093,13 @@ fn is_activity(item: &TranscriptItem) -> bool {
     matches!(
         item,
         TranscriptItem::Tool { .. } | TranscriptItem::Reasoning { .. }
+    ) || is_skill_update(item)
+}
+
+fn is_skill_update(item: &TranscriptItem) -> bool {
+    matches!(
+        item,
+        TranscriptItem::System { summary, .. } if summary.starts_with("skill.")
     )
 }
 
@@ -2187,6 +2194,32 @@ fn tool_chip(group: &[(usize, &TranscriptItem)], theme: &Theme) -> ActivityChip 
     }
 }
 
+fn skill_chip(group: &[(usize, &TranscriptItem)], theme: &Theme) -> Option<ActivityChip> {
+    let updates = group
+        .iter()
+        .filter_map(|(index, item)| match item {
+            TranscriptItem::System { summary, .. } if summary.starts_with("skill.") => {
+                Some((*index, summary.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if updates.is_empty() {
+        return None;
+    }
+    Some(ActivityChip {
+        icon: "◆",
+        icon_color: theme.sage,
+        text: updates
+            .iter()
+            .map(|(_, summary)| *summary)
+            .collect::<Vec<_>>()
+            .join("，"),
+        text_style: theme.fg(theme.text_dim),
+        indices: updates.iter().map(|(index, _)| *index).collect(),
+    })
+}
+
 fn push_activity_group(
     out: &mut Vec<Line<'static>>,
     marks: &mut Vec<ToolSummaryMark>,
@@ -2219,11 +2252,18 @@ fn push_activity_group(
             }
             push_expanded_reasoning(out, text, width, theme);
         }
+        let mut chips = Vec::new();
         if !tools.is_empty() {
+            chips.push(tool_chip(&tools, theme));
+        }
+        if let Some(chip) = skill_chip(group, theme) {
+            chips.push(chip);
+        }
+        if !chips.is_empty() {
             if !reasoning.is_empty() && !out.is_empty() {
                 out.push(Line::default());
             }
-            push_chip_line(out, marks, vec![tool_chip(&tools, theme)], theme);
+            push_chip_line(out, marks, chips, theme);
         }
         return;
     }
@@ -2231,6 +2271,9 @@ fn push_activity_group(
     let mut chips = Vec::new();
     if !tools.is_empty() {
         chips.push(tool_chip(&tools, theme));
+    }
+    if let Some(chip) = skill_chip(group, theme) {
+        chips.push(chip);
     }
     if let Some(chip) = reasoning_chip(&reasoning, words, theme) {
         chips.push(chip);

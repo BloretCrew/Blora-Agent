@@ -2980,6 +2980,56 @@ mod tests {
     }
 
     #[test]
+    fn skill_updates_fold_into_the_tool_activity_line() {
+        let _guard = reasoning_toggle_test_lock();
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "shell".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"command\":\"ls\"}".to_owned()),
+            output: None,
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        projection.transcript.push(TranscriptItem::System {
+            summary: "skill.update: pure-python-gif (workspace)".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "read_file".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"path\":\"a.rs\"}".to_owned()),
+            output: None,
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        let rendered = transcript_lines(
+            &projection,
+            None,
+            false,
+            true,
+            120,
+            "you",
+            &Theme::current(),
+        );
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered.lines.len(), 1, "{text}");
+        assert!(
+            text.contains("skill.update: pure-python-gif (workspace)"),
+            "{text}"
+        );
+        assert!(text.contains("运行了 1 条命令"), "{text}");
+        assert!(text.contains("读取了 1 个文件"), "{text}");
+    }
+
+    #[test]
     fn transcript_cache_keeps_layout_until_content_inputs_change() {
         let mut projection = SessionProjection::new();
         projection.transcript.push(TranscriptItem::User {
