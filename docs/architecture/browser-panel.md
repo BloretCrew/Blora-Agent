@@ -69,4 +69,6 @@ flowchart LR
 - 控制台与网络缓冲在每次主文档导航时清空，只在 `history` 保留上一页计数摘要；单页最多 300 条、文本截断到 2000 字符。
 - 响应式补丁作用域当前以视口宽度精确匹配，不是 CSS 媒体查询断点表达式。
 - 多标签页 UI 已开放新建/切换/关闭，但标签页的独立历史、会话恢复和跨标签页编辑作用域仍有限。
-- 复制元素使用 `cloneNode(true)`，不复制事件监听；跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改仍由 Agent 改源码。
+- 支持开放 Shadow DOM（open shadow root）内的探测、定位、文本/属性编辑和样式补丁；closed shadow root、跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改仍由 Agent 改源码。
+- 伪元素（::before/::after）内容仍通过源码编辑。
+- 复制元素使用 `cloneNode(true)`，不复制事件监听。

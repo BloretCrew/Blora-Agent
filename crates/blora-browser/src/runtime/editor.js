@@ -13,6 +13,7 @@
     duplicates: new Map(),
     sheet: null,
     styleEl: null,
+    shadowSheets: new Map(),
   };
 
   function norm(value) {
@@ -84,6 +85,33 @@
     return list;
   }
 
+  function allRoots() {
+    const roots = [document];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length && guard < 100) {
+      guard += 1;
+      const root = queue.shift();
+      let nodes = [];
+      try { nodes = Array.from(root.querySelectorAll('*')); } catch (_) {}
+      for (const node of nodes) {
+        if (node.shadowRoot && !roots.includes(node.shadowRoot)) {
+          roots.push(node.shadowRoot);
+          queue.push(node.shadowRoot);
+        }
+      }
+    }
+    return roots;
+  }
+
+  function queryAll(selector) {
+    const out = [];
+    for (const root of allRoots()) {
+      try { out.push(...Array.from(root.querySelectorAll(selector))); } catch (_) {}
+    }
+    return out;
+  }
+
   function pathOf(el) {
     const parts = [];
     let node = el;
@@ -147,7 +175,7 @@
     let bestScore = -1;
     for (const selector of selectors) {
       try {
-        const nodes = Array.from(document.querySelectorAll(selector));
+        const nodes = queryAll(selector);
         for (const node of nodes) {
           const score = scoreNode(node, selector, locator);
           if (score > bestScore) {
@@ -161,10 +189,12 @@
     }
     if (best) return best;
     if (locator.path) {
-      try {
-        const node = document.querySelector(locator.path);
-        if (node) return node;
-      } catch (_) {}
+      for (const root of allRoots()) {
+        try {
+          const node = root.querySelector(locator.path);
+          if (node) return node;
+        } catch (_) {}
+      }
     }
     return null;
   }
@@ -214,9 +244,32 @@
     const css = blocks.join('\n');
     ensureSheet();
     if (state.sheet) {
-      try { state.sheet.replaceSync(css); return; } catch (_) {}
+      try { state.sheet.replaceSync(css); } catch (_) {}
+    } else if (state.styleEl) {
+      state.styleEl.textContent = css;
     }
-    if (state.styleEl) state.styleEl.textContent = css;
+    for (const root of allRoots()) {
+      if (root === document) continue;
+      try {
+        let sheet = state.shadowSheets.get(root);
+        if (!sheet && Array.isArray(root.adoptedStyleSheets)) {
+          sheet = new CSSStyleSheet();
+          root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+          state.shadowSheets.set(root, sheet);
+        }
+        if (sheet) {
+          sheet.replaceSync(css);
+        } else {
+          let style = root.querySelector('style[data-blora-editor-style]');
+          if (!style) {
+            style = document.createElement('style');
+            style.setAttribute('data-blora-editor-style', '1');
+            root.appendChild(style);
+          }
+          style.textContent = css;
+        }
+      } catch (_) {}
+    }
   }
 
   function safeProperty(prop) {
@@ -311,15 +364,26 @@
     return result;
   }
 
+  function deepElementFromPoint(root, x, y) {
+    let el = root.elementFromPoint ? root.elementFromPoint(x, y) : null;
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint ? el.shadowRoot.elementFromPoint(x, y) : null;
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+
   function probe(x, y) {
-    const el = document.elementFromPoint(Number(x), Number(y));
+    const el = deepElementFromPoint(document, Number(x), Number(y));
     if (!el) return null;
     if (el === document.documentElement) return null;
     return describe(el);
   }
 
   function active() {
-    const el = document.activeElement;
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     if (!el || el === document.body) return null;
     return describe(el);
   }
@@ -669,7 +733,7 @@
     state.refs.clear();
     state.refSeq = 1;
     const selector = 'a,button,input,textarea,select,summary,[role],[contenteditable="true"],h1,h2,h3,h4,h5,h6,img[alt],nav,main,header,footer,form';
-    const nodes = Array.from(document.querySelectorAll(selector)).slice(0, 500);
+    const nodes = queryAll(selector).slice(0, 500);
     const items = [];
     for (const el of nodes) {
       if (!isVisible(el)) continue;

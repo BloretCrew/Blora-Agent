@@ -556,6 +556,72 @@ async fn shared_browser_controls_page_and_applies_visual_edits() {
         "{diagnostics}"
     );
 
+    let shadow = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                r#"(() => { const host = document.createElement('div'); host.id = 'shadow-host'; document.body.appendChild(host); const root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<button id="shadow-btn" style="display:block;width:120px;height:32px;background:rgb(37, 99, 235);color:white">Shadow</button>'; const r = root.getElementById('shadow-btn').getBoundingClientRect(); return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2}); })()"#
+                    .to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("shadow fixture")
+    .text;
+    let shadow: serde_json::Value = serde_json::from_str(&shadow).expect("shadow rect");
+    let shadow_descriptor = session
+        .probe(
+            shadow["x"].as_f64().unwrap_or(0.0),
+            shadow["y"].as_f64().unwrap_or(0.0),
+            false,
+        )
+        .await
+        .expect("probe shadow");
+    assert_eq!(shadow_descriptor["tag"], "button", "{shadow_descriptor}");
+    assert!(
+        shadow_descriptor["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Shadow"),
+        "{shadow_descriptor}"
+    );
+    let shadow_op = session
+        .apply_op(VisualOp {
+            id: String::new(),
+            seq: 0,
+            page_key: String::new(),
+            actor: "human".to_owned(),
+            created_at: 0,
+            kind: "style.set".to_owned(),
+            target: locator_from(&shadow_descriptor),
+            data: json!({"property": "background-color", "value": "rgb(249, 115, 22)"}),
+            before: serde_json::Value::Null,
+            after: serde_json::Value::Null,
+            status: "draft".to_owned(),
+            note: None,
+            source_hint: None,
+        })
+        .await
+        .expect("apply shadow op");
+    assert_eq!(shadow_op["op"]["status"], "draft");
+    let shadow_color = run_tool(
+        &session,
+        BrowserRequest {
+            action: "evaluate".to_owned(),
+            expression: Some(
+                "getComputedStyle(document.getElementById('shadow-host').shadowRoot.getElementById('shadow-btn')).backgroundColor".to_owned(),
+            ),
+            ..BrowserRequest::default()
+        },
+    )
+    .expect("shadow color")
+    .text;
+    assert!(
+        shadow_color.contains("249"),
+        "shadow patch should apply: {shadow_color}"
+    );
+
     session.close().await.expect("close");
     stop.store(true, Ordering::SeqCst);
     private_stop.store(true, Ordering::SeqCst);
