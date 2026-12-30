@@ -226,7 +226,7 @@ fn context_current_lines(
     ]
 }
 
-fn estimate_system_tokens(projection: &SessionProjection) -> u64 {
+pub(super) fn estimate_system_tokens(projection: &SessionProjection) -> u64 {
     projection
         .transcript
         .iter()

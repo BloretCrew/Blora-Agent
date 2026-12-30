@@ -485,31 +485,60 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
 const CONTEXT_BAR_CELLS: usize = 10;
 
-pub fn context_usage_line(used: u64, window: u64, theme: &Theme) -> Line<'static> {
+pub fn context_usage_line(
+    system: u64,
+    messages: u64,
+    output: u64,
+    window: u64,
+    theme: &Theme,
+) -> Line<'static> {
     let window = window.max(1);
+    let used = system.saturating_add(messages).saturating_add(output);
     let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
     let exact = ratio * CONTEXT_BAR_CELLS as f64;
-    let filled = exact.floor() as usize;
-    let filled = filled.min(CONTEXT_BAR_CELLS);
+    let filled = (exact.floor() as usize).min(CONTEXT_BAR_CELLS);
     let has_partial = exact.fract() >= 0.05 && filled < CONTEXT_BAR_CELLS;
     let empty = CONTEXT_BAR_CELLS - filled - usize::from(has_partial);
     let pct = (ratio * 100.0).round() as u16;
-    let fill = "■".repeat(filled);
-    let partial = if has_partial { "▣" } else { "" };
-    let rest = "▢".repeat(empty);
-    let color = if pct >= 90 {
-        theme.rust
-    } else if pct >= 85 {
-        theme.amber
-    } else {
-        theme.sage
+    let scale = if used > window { used } else { window } as f64;
+    let system_end = system as f64 / scale * CONTEXT_BAR_CELLS as f64;
+    let messages_end = (system + messages) as f64 / scale * CONTEXT_BAR_CELLS as f64;
+    let color_at = |position: f64| -> ratatui::style::Color {
+        if position < system_end {
+            theme.rose
+        } else if position < messages_end {
+            theme.sage
+        } else {
+            theme.amber
+        }
     };
-    Line::from(vec![
-        Span::styled(fill, theme.fg(color)),
-        Span::styled(partial.to_owned(), theme.fg(color)),
-        Span::styled(rest, theme.mute()),
-        Span::styled(format!(" {pct}%"), theme.mute()),
-    ])
+    let mut spans = Vec::new();
+    let mut run_color = None;
+    let mut run = 0usize;
+    for index in 0..filled {
+        let color = color_at(index as f64 + 0.5);
+        if run_color == Some(color) {
+            run += 1;
+        } else {
+            if let Some(previous) = run_color {
+                spans.push(Span::styled("■".repeat(run), theme.fg(previous)));
+            }
+            run_color = Some(color);
+            run = 1;
+        }
+    }
+    if let Some(previous) = run_color {
+        spans.push(Span::styled("■".repeat(run), theme.fg(previous)));
+    }
+    if has_partial {
+        let color = color_at(filled as f64 + exact.fract() * 0.5);
+        spans.push(Span::styled("▣".to_owned(), theme.fg(color)));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("▢".repeat(empty), theme.mute()));
+    }
+    spans.push(Span::styled(format!(" {pct}%"), theme.mute()));
+    Line::from(spans)
 }
 
 pub fn fmt_tokens(n: u64) -> String {

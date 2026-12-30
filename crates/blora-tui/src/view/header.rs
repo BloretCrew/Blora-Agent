@@ -132,14 +132,6 @@ pub fn render_header(
         }
         line
     } else {
-        let used = model
-            .projection
-            .map(|projection| {
-                projection
-                    .input_tokens
-                    .saturating_add(projection.output_tokens)
-            })
-            .unwrap_or(0);
         let effective_model = if !model.model.is_empty() {
             model.model
         } else {
@@ -150,7 +142,13 @@ pub fn render_header(
         };
         let window =
             blora_context::context_window_for(blora_catalog::context_limit(effective_model));
-        let mut usage = context_usage_line(used, window, theme);
+        let (system, messages, output) = model.projection.map_or((0, 0, 0), |projection| {
+            let input = projection.input_tokens;
+            let system = super::context_dialog::estimate_system_tokens(projection).min(input);
+            let messages = input.saturating_sub(system);
+            (system, messages, projection.output_tokens)
+        });
+        let mut usage = context_usage_line(system, messages, output, window, theme);
         if let Some(badge) = compaction_badge {
             usage.spans.insert(0, badge);
         }

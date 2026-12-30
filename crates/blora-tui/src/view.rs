@@ -908,7 +908,7 @@ mod tests {
     #[test]
     fn idle_context_bar_fills_by_usage() {
         let theme = Theme::current();
-        let empty = context_usage_line(0, 100_000, &theme);
+        let empty = context_usage_line(0, 0, 0, 100_000, &theme);
         let empty_text: String = empty
             .spans
             .iter()
@@ -916,7 +916,7 @@ mod tests {
             .collect();
         assert!(empty_text.contains("▢"), "{empty_text}");
         assert!(empty_text.contains("0%"), "{empty_text}");
-        let full = context_usage_line(100_000, 100_000, &theme);
+        let full = context_usage_line(0, 0, 100_000, 100_000, &theme);
         let full_text: String = full
             .spans
             .iter()
@@ -924,10 +924,25 @@ mod tests {
             .collect();
         assert!(full_text.contains("■■■■■■■■■■"), "{full_text}");
         assert!(full_text.contains("100%"), "{full_text}");
-        let mid = context_usage_line(35_000, 100_000, &theme);
+        let mid = context_usage_line(0, 0, 35_000, 100_000, &theme);
         let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
         assert!(mid_text.contains("▣"), "{mid_text}");
         assert!(mid_text.contains("▢"), "{mid_text}");
+    }
+
+    #[test]
+    fn context_bar_colors_usage_segments_separately() {
+        let theme = Theme::current();
+        let line = context_usage_line(30_000, 30_000, 40_000, 100_000, &theme);
+        let colored: Vec<_> = line
+            .spans
+            .iter()
+            .filter(|span| span.content.contains('■'))
+            .map(|span| span.style.fg)
+            .collect();
+        assert!(colored.contains(&Some(theme.rose)));
+        assert!(colored.contains(&Some(theme.sage)));
+        assert!(colored.contains(&Some(theme.amber)));
     }
 
     #[test]
