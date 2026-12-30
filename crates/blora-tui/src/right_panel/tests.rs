@@ -1157,6 +1157,32 @@ fn side_scroll_pages_and_returns_to_bottom() {
     assert_eq!(chat.unread.get(), 0);
 }
 #[test]
+fn side_scroll_badge_click_returns_to_bottom() {
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
+    panel.focused = false;
+    let chat = panel.chat.as_ref().unwrap();
+    chat.bottom_badge.set(Some(Rect::new(10, 4, 6, 1)));
+    chat.scroll.set(5);
+    chat.unread.set(3);
+    assert!(panel.event(
+        &Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &runtime,
+        Path::new("/tmp")
+    ));
+    let chat = panel.chat.as_ref().unwrap();
+    assert_eq!(chat.scroll.get(), 0);
+    assert_eq!(chat.unread.get(), 0);
+    assert!(panel.focused);
+}
+
+#[test]
 fn side_scroll_direction_bounds_anchor_and_markdown_filter() {
     let runtime = runtime();
     let mut panel = RightPanel::default();

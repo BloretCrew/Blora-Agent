@@ -44,6 +44,7 @@ impl SideChat {
             confirmed_permission: None,
             cache: Default::default(),
             tool_rows: Default::default(),
+            bottom_badge: Default::default(),
         }
     }
 

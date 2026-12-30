@@ -19,6 +19,17 @@ impl RightPanel {
                 self.handle_video_fullscreen_click(mouse.column, mouse.row);
                 return true;
             }
+            if self.active == Tab::Chat
+                && self.chat.as_ref().is_some_and(|chat| {
+                    chat.bottom_badge
+                        .get()
+                        .is_some_and(|rect| rect.contains((mouse.column, mouse.row).into()))
+                })
+            {
+                self.focused = true;
+                self.apply_action(Action::Bottom, runtime, workspace);
+                return true;
+            }
             if self.active == Tab::Files && self.files.pending_leave.is_some() {
                 let allowed = self.pending_leave_allows_mouse_action(mouse.column, mouse.row);
                 if !allowed {

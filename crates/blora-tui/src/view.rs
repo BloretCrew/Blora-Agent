@@ -2777,13 +2777,14 @@ mod tests {
                     })
                     .unwrap();
                     side.draw(|frame| {
-                        rows = crate::conversation::render_transcript(
+                        let (tool_rows, _) = crate::conversation::render_transcript(
                             frame,
                             inset(Rect::new(0, 0, 36, 8)),
                             &model,
                             &Theme::current(),
                             &mut TranscriptCache::default(),
-                        )
+                        );
+                        rows = tool_rows;
                     })
                     .unwrap();
                     assert_eq!(main.backend().buffer(), side.backend().buffer());

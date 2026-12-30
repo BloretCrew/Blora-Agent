@@ -2041,6 +2041,8 @@ fn run_main(
                                     display_preferences: preferences,
                                     tool_summary_click: &mut tool_summary_click,
                                     transcript_selection: &mut transcript_selection,
+                                    scroll: &mut scroll,
+                                    scroll_animation: &mut scroll_animation,
                                     question: &mut question_dialog,
                                     question_frame: &question_frame,
                                     folder_picker: &mut folder_picker,

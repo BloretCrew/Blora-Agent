@@ -300,8 +300,10 @@ pub(in crate::right_panel) fn render(
     let count = cache.lines.len() + usize::from(cache.live_visible && chat.running);
     let distance = chat.viewport(count, content.height as usize);
     side_model.scroll = distance;
-    *chat.tool_rows.borrow_mut() =
+    let (tool_rows, bottom_badge) =
         cache.render_with_reduce_motion(frame, content, &side_model, theme, context.reduce_motion);
+    *chat.tool_rows.borrow_mut() = tool_rows;
+    chat.bottom_badge.set(bottom_badge);
     crate::conversation::render_mentions(frame, mention_area, &chat.mentions, theme);
     let (cursor_row, cursor_col) =
         crate::conversation::render_editor(frame, draft, &side_model, theme, Some(chat.cursor));

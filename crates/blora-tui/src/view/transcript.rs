@@ -24,8 +24,10 @@ pub(crate) fn render_transcript(
     cache: &mut TranscriptCache,
 ) {
     let inner = inset(area);
-    hits.tool_summary_rows =
+    let (tool_summary_rows, jump_bottom) =
         crate::conversation::render_transcript(frame, inner, model, theme, cache);
+    hits.tool_summary_rows = tool_summary_rows;
+    hits.transcript_jump_bottom = jump_bottom;
     if model.projection.is_some() && !cache.lines.is_empty() {
         let reveal_active = cache.reveal_active(std::time::Instant::now());
         if !reveal_active || model.text_selection.is_some() {
@@ -547,6 +549,7 @@ impl TranscriptCache {
         theme: &Theme,
     ) -> Vec<(Rect, Vec<usize>)> {
         self.render_with_reduce_motion(frame, inner, model, theme, model.reduce_motion)
+            .0
     }
 
     pub(crate) fn render_with_reduce_motion(
@@ -556,7 +559,7 @@ impl TranscriptCache {
         model: &FrameModel<'_>,
         theme: &Theme,
         reduce_motion: bool,
-    ) -> Vec<(Rect, Vec<usize>)> {
+    ) -> (Vec<(Rect, Vec<usize>)>, Option<Rect>) {
         let width = inner.width.saturating_sub(2).max(8) as usize;
         let session_id = model
             .projection
@@ -611,8 +614,12 @@ impl TranscriptCache {
                         Some((&self.ui_spinner_lines[..], model.tick))
                     },
                 );
-                render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
-                return tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll);
+                let jump_bottom =
+                    render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
+                return (
+                    tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll),
+                    jump_bottom,
+                );
             }
         }
 
@@ -669,10 +676,14 @@ impl TranscriptCache {
         let visible = highlight_selection(visible, inner, model.text_selection, theme);
         frame.render_widget(Paragraph::new(visible).style(theme.base()), inner);
         if show_cached {
-            render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
-            tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll)
+            let jump_bottom =
+                render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
+            (
+                tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll),
+                jump_bottom,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), None)
         }
     }
 
@@ -1067,10 +1078,10 @@ fn render_transcript_scrollbar(
     total_lines: usize,
     scroll: usize,
     theme: &Theme,
-) {
+) -> Option<Rect> {
     let height = area.height as usize;
     if height < 3 || area.width < 8 || total_lines <= height {
-        return;
+        return None;
     }
     let max_scroll = total_lines - height;
     let clamped_scroll = scroll.min(max_scroll);
@@ -1099,11 +1110,12 @@ fn render_transcript_scrollbar(
             cell.set_style(style);
         }
     }
+    let mut badge_rect = None;
     if clamped_scroll > 0 && area.width >= 20 {
         let badge = format!(" ↓ {clamped_scroll}L ");
-        let badge_w = u16::try_from(badge.len()).unwrap_or(0);
+        let badge_w = u16::try_from(UnicodeWidthStr::width(badge.as_str())).unwrap_or(0);
         if badge_w > 0 && badge_w < area.width.saturating_sub(2) {
-            let badge_rect = Rect::new(
+            let rect = Rect::new(
                 bar_x.saturating_sub(badge_w + 1),
                 area.bottom().saturating_sub(1),
                 badge_w,
@@ -1116,10 +1128,12 @@ fn render_transcript_scrollbar(
                         .bg(theme.bg_raised)
                         .add_modifier(Modifier::BOLD),
                 ),
-                badge_rect,
+                rect,
             );
+            badge_rect = Some(rect);
         }
     }
+    badge_rect
 }
 
 const LIVE_REVEAL_MS_PER_GRAPHEME: u64 = 24;
@@ -3802,6 +3816,38 @@ pub(super) fn highlight_spans(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scrollbar_badge_is_clickable_and_only_visible_when_scrolled() {
+        use crate::view::{Hit, HitMap};
+        let theme = Theme::dark();
+        let area = ratatui::layout::Rect::new(0, 0, 30, 6);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
+        let mut badge = None;
+        terminal
+            .draw(|frame| {
+                badge = super::render_transcript_scrollbar(frame, area, 20, 5, &theme);
+            })
+            .unwrap();
+        let badge = badge.expect("scrolled transcript shows the jump badge");
+        assert_eq!(badge.y, area.bottom() - 1);
+        assert_eq!(badge.width, 6);
+        let hits = HitMap {
+            transcript: area,
+            transcript_jump_bottom: Some(badge),
+            ..HitMap::default()
+        };
+        assert_eq!(hits.hit(badge.x, badge.y), Some(Hit::TranscriptJumpBottom));
+        assert_eq!(hits.hit(badge.right(), badge.y), Some(Hit::Transcript));
+        let mut no_badge = None;
+        terminal
+            .draw(|frame| {
+                no_badge = super::render_transcript_scrollbar(frame, area, 20, 0, &theme);
+            })
+            .unwrap();
+        assert!(no_badge.is_none());
+    }
+
     #[test]
     fn envelope_user_messages_render_sender_labels_and_clean_bodies() {
         let mut proj = blora_session::SessionProjection::default();

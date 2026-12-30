@@ -25,6 +25,8 @@ pub struct HitMap {
     pub modal: bool,
     pub modal_area: Option<Rect>,
     pub transcript: Rect,
+    /// Clickable "↓ NL" scroll badge at the bottom-right of the transcript.
+    pub transcript_jump_bottom: Option<Rect>,
     pub side_tool_summary_rows: Vec<(Rect, blora_types::SessionId, Vec<usize>)>,
     pub tool_summary_rows: Vec<(Rect, Vec<usize>)>,
     pub composer: Rect,
@@ -231,6 +233,12 @@ impl HitMap {
             if contains(*rect, col, row) {
                 return Some(Hit::ToolDetailRow(*idx));
             }
+        }
+        if self
+            .transcript_jump_bottom
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::TranscriptJumpBottom);
         }
         for (rect, owner, indices) in &self.side_tool_summary_rows {
             if contains(*rect, col, row) {

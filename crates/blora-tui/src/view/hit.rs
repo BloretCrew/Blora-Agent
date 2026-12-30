@@ -53,6 +53,7 @@ pub struct ImageAttachment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
     Transcript,
+    TranscriptJumpBottom,
     MobileLeftToggle,
     MobileRightToggle,
     MobileDrawerDismiss,

@@ -86,6 +86,7 @@ pub struct SideChat {
     confirmed_permission: Option<blora_policy::PermissionMode>,
     cache: std::cell::RefCell<crate::view::TranscriptCache>,
     tool_rows: std::cell::RefCell<Vec<(Rect, Vec<usize>)>>,
+    bottom_badge: std::cell::Cell<Option<Rect>>,
 }
 pub struct RightPanel {
     pub control_owner: ControlOwner,

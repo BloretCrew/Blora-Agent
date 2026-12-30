@@ -15,7 +15,9 @@ use crossterm::event::{Event, MouseEvent};
 use crate::approval_backend::{self, ApprovalSummary};
 use crate::dialogs::{DialogPresence, DialogStack};
 use crate::foreground_run::{PendingSubmit, SubmitSource};
-use crate::interaction_state::{self, ToolSummaryClick, TranscriptSelection};
+use crate::interaction_state::{
+    self, ScrollAction, ScrollAnimation, ToolSummaryClick, TranscriptSelection,
+};
 use crate::{
     add_provider, conversation, git_dialog, input_routing, project_picker, provider_dialog,
     question, right_panel, session_lifecycle, session_picker, settings, slash, terminal_session,
@@ -107,6 +109,8 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub settings_values: PointerSettings<'a>,
     pub tool_summary_click: &'a mut ToolSummaryClick,
     pub transcript_selection: &'a mut TranscriptSelection,
+    pub scroll: &'a mut usize,
+    pub scroll_animation: &'a mut ScrollAnimation,
     pub question: &'a mut Option<question::QuestionForm>,
     pub question_frame: &'a question::FrameSync,
     pub folder_picker: &'a mut Option<view::FolderPicker>,
@@ -232,6 +236,16 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         context.tool_detail_dialog.is_some(),
         Instant::now(),
     );
+
+    if context.hit == Some(view::Hit::TranscriptJumpBottom) {
+        *context.scroll = context.scroll_animation.apply(
+            *context.scroll,
+            ScrollAction::JumpToBottom,
+            Instant::now(),
+        );
+        context.transcript_selection.cancel();
+        return PointerOutcome::Consumed;
+    }
 
     if question::dispatch_pointer(
         top_dialog,

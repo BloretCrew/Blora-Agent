@@ -108,7 +108,7 @@ pub(crate) fn render_transcript(
     model: &FrameModel<'_>,
     theme: &Theme,
     cache: &mut TranscriptCache,
-) -> Vec<(Rect, Vec<usize>)> {
+) -> (Vec<(Rect, Vec<usize>)>, Option<Rect>) {
     cache.render_with_reduce_motion(frame, inner, model, theme, model.reduce_motion)
 }
 
