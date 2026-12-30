@@ -15,6 +15,10 @@ impl RightPanel {
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.editor_dragging = false;
+            if self.video_fullscreen() {
+                self.handle_video_fullscreen_click(mouse.column, mouse.row);
+                return true;
+            }
             if self.active == Tab::Files && self.files.pending_leave.is_some() {
                 let allowed = self.pending_leave_allows_mouse_action(mouse.column, mouse.row);
                 if !allowed {

@@ -4395,6 +4395,49 @@ mod tests {
         assert!(text.contains("图片预览 · photo.png"), "{text}");
         assert!(text.contains("Esc / 点击任意处关闭"), "{text}");
     }
+
+    #[test]
+    fn zoom_dialog_fullscreen_uses_whole_area_and_exposes_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgba8(160, 90)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let target = ImageTarget::image(path, "photo.png".into());
+        let sidebar = SidebarState::default();
+        let mut model = image_test_model(&sidebar);
+        let mut zoom = ImageZoomDialog::new(target);
+        zoom.fullscreen = true;
+        let stack = [DialogId::ImageZoom];
+        model.image_zoom = Some(&zoom);
+        model.dialog_stack = &stack;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut cache = TranscriptCache::default();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = draw(frame, &model, &mut cache);
+            })
+            .unwrap();
+        assert_eq!(hits.modal_area, Some(Rect::new(0, 0, 100, 30)));
+        let toggle = hits.image_zoom_toggle.expect("fullscreen toggle button");
+        let close = hits.image_zoom_close.expect("close button");
+        assert_eq!(toggle.y, 29);
+        assert_eq!(close.y, 29);
+        assert_eq!(
+            hits.hit(toggle.x + 1, toggle.y),
+            Some(Hit::ImageZoomToggleFullscreen)
+        );
+        assert_eq!(hits.hit(close.x + 1, close.y), Some(Hit::ImageZoomClose));
+        let text = frame_text(&terminal);
+        assert!(text.contains("退出全屏"), "{text}");
+        assert!(text.contains("关闭"), "{text}");
+    }
 }
 
 #[cfg(test)]

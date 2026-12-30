@@ -148,6 +148,10 @@ impl RightPanel {
         if let Event::Mouse(mouse) = event
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
         {
+            if self.video_fullscreen() {
+                self.handle_video_fullscreen_click(mouse.column, mouse.row);
+                return Some(File::Handled);
+            }
             return match self.hit_action_at(mouse.column, mouse.row) {
                 Some(Action::Tab(Tab::Info)) if self.active == Tab::Files => Some(File::Hide),
                 Some(Action::Tab(Tab::Files)) if self.active != Tab::Files => {
@@ -186,6 +190,14 @@ impl RightPanel {
                     self.toggle_media_playback();
                     Some(File::Handled)
                 }
+                Some(Action::MediaSeek(delta)) if self.active == Tab::Files => {
+                    self.seek_media(delta);
+                    Some(File::Handled)
+                }
+                Some(Action::MediaReplay) if self.active == Tab::Files => {
+                    self.replay_media();
+                    Some(File::Handled)
+                }
                 Some(Action::MediaFullscreen) if self.active == Tab::Files => {
                     self.toggle_video_fullscreen();
                     Some(File::Handled)
@@ -194,6 +206,7 @@ impl RightPanel {
                     self.open_media_external();
                     Some(File::Handled)
                 }
+                Some(Action::MediaChrome) if self.active == Tab::Files => Some(File::Handled),
                 _ => None,
             };
         }

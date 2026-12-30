@@ -152,16 +152,12 @@ pub(crate) fn render_zoom_dialog(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    let max_cols = if dialog.fullscreen {
-        usize::from(area.width.saturating_sub(4)).max(20)
-    } else {
-        usize::from(area.width.saturating_sub(12)).max(20)
-    };
-    let max_rows = if dialog.fullscreen {
-        usize::from(area.height.saturating_sub(4)).max(3)
-    } else {
-        usize::from(area.height.saturating_sub(10)).max(3)
-    };
+    if dialog.fullscreen {
+        render_zoom_fullscreen(frame, area, pointer, dialog, theme, hits);
+        return;
+    }
+    let max_cols = usize::from(area.width.saturating_sub(12)).max(20);
+    let max_rows = usize::from(area.height.saturating_sub(10)).max(3);
     let rendered = terminal_image::render_zoomed_image(&dialog.path, max_cols, max_rows);
     let (image_cols, image_rows, image_lines) = match rendered.as_ref() {
         Some(image) => (image.cols, image.rows, Some(image.lines())),
@@ -183,13 +179,8 @@ pub(crate) fn render_zoom_dialog(
     } else {
         7u16.min(area.height.saturating_sub(2))
     };
-    let modal = if dialog.fullscreen {
-        dialog_outer(area, compact_width, compact_height, true, false).unwrap_or(area)
-    } else {
-        let Some(modal) = dialog_outer(area, compact_width, compact_height, false, false) else {
-            return;
-        };
-        modal
+    let Some(modal) = dialog_outer(area, compact_width, compact_height, false, false) else {
+        return;
     };
     let mut local_hits = HitMap::default();
     let title = format!("图片预览 · {} · 绿色按钮切换全屏", dialog.label);
@@ -243,16 +234,184 @@ pub(crate) fn render_zoom_dialog(
             body,
         );
     }
-    let hint = if dialog.fullscreen {
-        "Esc / 点击任意处关闭 · 绿色按钮退出全屏"
-    } else {
-        "Esc / 点击任意处关闭 · 绿色按钮全屏"
-    };
-    let hint_width = hint.width();
     let hint_row = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
-    let pad = usize::from(hint_row.width).saturating_sub(hint_width) / 2;
-    frame.render_widget(
-        Paragraph::new(format!("{}{hint}", " ".repeat(pad))).style(theme.mute()),
+    draw_zoom_control_row(
+        frame,
         hint_row,
+        "Esc / 点击任意处关闭",
+        false,
+        pointer,
+        theme,
+        hits,
     );
+}
+
+fn render_zoom_fullscreen(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pointer: Option<(u16, u16)>,
+    dialog: &ImageZoomDialog,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(theme.base().bg(theme.bg)), area);
+    hits.modal = true;
+    hits.modal_area = Some(area);
+    let controls_height = u16::from(area.height > 1);
+    let body = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(controls_height),
+    );
+    let rendered = terminal_image::render_zoomed_image(
+        &dialog.path,
+        usize::from(body.width),
+        usize::from(body.height),
+    );
+    if let Some(image) = rendered.as_ref() {
+        let draw_cols = u16::try_from(image.cols)
+            .unwrap_or(body.width)
+            .min(body.width);
+        let draw_rows = u16::try_from(image.rows)
+            .unwrap_or(body.height)
+            .min(body.height);
+        if draw_cols > 0 && draw_rows > 0 {
+            let draw_area = Rect::new(
+                body.x
+                    .saturating_add(body.width.saturating_sub(draw_cols) / 2),
+                body.y
+                    .saturating_add(body.height.saturating_sub(draw_rows) / 2),
+                draw_cols,
+                draw_rows,
+            );
+            let lines = image
+                .lines()
+                .into_iter()
+                .take(usize::from(draw_rows))
+                .collect::<Vec<_>>();
+            frame.render_widget(
+                Paragraph::new(lines).style(theme.base().bg(theme.bg)),
+                draw_area,
+            );
+        }
+    } else if body.height > 0 {
+        let message = ellipsize(
+            &format!("无法读取图片：{}", dialog.path.display()),
+            usize::from(body.width),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(message, theme.dim())))
+                .style(theme.base().bg(theme.bg)),
+            Rect::new(body.x, body.y + body.height / 2, body.width, 1),
+        );
+    }
+    if controls_height > 0 {
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        draw_zoom_control_row(
+            frame,
+            row,
+            &format!("图片预览 · {}", dialog.label),
+            true,
+            pointer,
+            theme,
+            hits,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_zoom_control_row(
+    frame: &mut Frame<'_>,
+    row: Rect,
+    text: &str,
+    fullscreen: bool,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if row.width == 0 || row.height == 0 {
+        return;
+    }
+    if fullscreen {
+        frame.render_widget(
+            Paragraph::new(" ".repeat(usize::from(row.width)))
+                .style(theme.base().bg(theme.bg_raised)),
+            row,
+        );
+    }
+    let toggle_label = if fullscreen {
+        "[退出全屏]"
+    } else {
+        "[全屏]"
+    };
+    let close_label = "[关闭]";
+    let toggle_width = toggle_label.width() as u16;
+    let close_width = close_label.width() as u16;
+    let mut right = row.right();
+    let toggle_rect = if toggle_width <= row.width {
+        right = right.saturating_sub(toggle_width);
+        Rect::new(right, row.y, toggle_width, 1)
+    } else {
+        Rect::default()
+    };
+    let close_rect = if toggle_rect.width > 0 {
+        right = right.saturating_sub(1);
+        if close_width <= right.saturating_sub(row.x) {
+            right = right.saturating_sub(close_width);
+            Rect::new(right, row.y, close_width, 1)
+        } else {
+            Rect::default()
+        }
+    } else if close_width <= row.width {
+        right = right.saturating_sub(close_width);
+        Rect::new(right, row.y, close_width, 1)
+    } else {
+        Rect::default()
+    };
+    let text_width = right.saturating_sub(row.x).saturating_sub(1);
+    if text_width > 0 {
+        let style = if fullscreen {
+            theme.fg(theme.text_dim).bg(theme.bg_raised)
+        } else {
+            theme.mute()
+        };
+        frame.render_widget(
+            Paragraph::new(ellipsize(text, usize::from(text_width))).style(style),
+            Rect::new(row.x, row.y, text_width, 1),
+        );
+    }
+    if toggle_rect.width > 0 {
+        draw_zoom_button(frame, toggle_rect, toggle_label, pointer, fullscreen, theme);
+        hits.image_zoom_toggle = Some(toggle_rect);
+    }
+    if close_rect.width > 0 {
+        draw_zoom_button(frame, close_rect, close_label, pointer, fullscreen, theme);
+        hits.image_zoom_close = Some(close_rect);
+    }
+}
+
+fn draw_zoom_button(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    label: &str,
+    pointer: Option<(u16, u16)>,
+    fullscreen: bool,
+    theme: &Theme,
+) {
+    let hovered = pointer.is_some_and(|(column, row)| {
+        column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
+    });
+    let base = if fullscreen {
+        theme.fg(theme.rose).bg(theme.bg_raised)
+    } else {
+        theme.fg(theme.rose)
+    };
+    let style = if hovered {
+        base.bg(theme.bg_select).add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    frame.render_widget(Paragraph::new(label.to_owned()).style(style), rect);
 }

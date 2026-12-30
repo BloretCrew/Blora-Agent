@@ -88,6 +88,9 @@ pub struct HitMap {
     pub exit_confirm_rows: Vec<(Rect, usize)>,
     /// Image regions (transcript thumbnails and composer attachment tokens).
     pub image_rows: Vec<(Rect, ImageTarget)>,
+    /// Action buttons of the enlarged image preview.
+    pub image_zoom_close: Option<Rect>,
+    pub image_zoom_toggle: Option<Rect>,
     /// Message bubbles and image tokens currently under the pointer.
     pub hovered_image: Option<ImageTarget>,
     /// Scheme rows of the theme picker.
@@ -108,6 +111,18 @@ impl HitMap {
     pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
         if self.modal && !self.modal_area.is_some_and(|rect| contains(rect, col, row)) {
             return None;
+        }
+        if self
+            .image_zoom_close
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::ImageZoomClose);
+        }
+        if self
+            .image_zoom_toggle
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::ImageZoomToggleFullscreen);
         }
         if self.mobile_drawer_active {
             if self

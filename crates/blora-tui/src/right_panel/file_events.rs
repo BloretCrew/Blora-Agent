@@ -22,7 +22,12 @@ impl RightPanel {
                 return true;
             }
             if key.code == KeyCode::Esc {
-                self.files.back();
+                if self.video_fullscreen() {
+                    self.files.video_fullscreen = false;
+                    self.redraw_requested.set(true);
+                } else {
+                    self.files.back();
+                }
                 return true;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -182,7 +187,45 @@ impl RightPanel {
     }
 
     pub(crate) fn video_fullscreen(&self) -> bool {
-        self.active == Tab::Files && self.files.video_fullscreen && self.files.media.is_some()
+        self.active == Tab::Files
+            && self.files.video_fullscreen
+            && self
+                .files
+                .media
+                .as_ref()
+                .is_some_and(|media| media.kind == MediaKind::Video)
+    }
+
+    pub(super) fn handle_video_fullscreen_click(&mut self, column: u16, row: u16) -> bool {
+        if !self.video_fullscreen() {
+            return false;
+        }
+        match self.hit_action_at(column, row) {
+            Some(Action::MediaToggle) => self.toggle_media_playback(),
+            Some(Action::MediaSeek(delta)) => self.seek_media(delta),
+            Some(Action::MediaReplay) => self.replay_media(),
+            Some(Action::MediaExternal) => self.open_media_external(),
+            Some(Action::MediaChrome) => {}
+            _ => {
+                self.files.video_fullscreen = false;
+                self.redraw_requested.set(true);
+            }
+        }
+        true
+    }
+
+    pub(super) fn seek_media(&mut self, delta_ms: i64) {
+        if let Some(video) = self.files.video.as_mut() {
+            video.seek(delta_ms);
+            self.redraw_requested.set(true);
+        }
+    }
+
+    pub(super) fn replay_media(&mut self) {
+        if let Some(video) = self.files.video.as_mut() {
+            video.replay();
+            self.redraw_requested.set(true);
+        }
     }
 
     pub(super) fn toggle_media_playback(&mut self) {
@@ -263,6 +306,20 @@ impl RightPanel {
             return false;
         };
         let kind = media.kind;
+        if self.video_fullscreen() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Backspace => {
+                    self.files.video_fullscreen = false;
+                    self.redraw_requested.set(true);
+                    return true;
+                }
+                KeyCode::Char('f' | 'F') => {
+                    self.toggle_video_fullscreen();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Backspace => {
                 self.files.back();

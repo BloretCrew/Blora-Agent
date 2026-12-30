@@ -21,8 +21,10 @@ use ratatui::text::{Line, Span};
 
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 16;
-const MAX_COLS: usize = 160;
-const MAX_ROWS: usize = 64;
+const MAX_COLS_KITTY: usize = 160;
+const MAX_ROWS_KITTY: usize = 64;
+const MAX_COLS_UNICODE: usize = 400;
+const MAX_ROWS_UNICODE: usize = 200;
 const MAX_DECODE_PIXELS: u64 = 40_000_000;
 const MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const KITTY_PIXELS_PER_CELL_PIXEL: u32 = 2;
@@ -263,8 +265,13 @@ fn render_cached(
     protocol: ImageProtocol,
     fill: bool,
 ) -> Option<Arc<RenderedImage>> {
-    let max_cols = max_cols.clamp(1, MAX_COLS);
-    let max_rows = max_rows.clamp(1, MAX_ROWS);
+    let (limit_cols, limit_rows) = match protocol {
+        ImageProtocol::Kitty => (MAX_COLS_KITTY, MAX_ROWS_KITTY),
+        ImageProtocol::Unicode => (MAX_COLS_UNICODE, MAX_ROWS_UNICODE),
+        ImageProtocol::Off => return None,
+    };
+    let max_cols = max_cols.clamp(1, limit_cols);
+    let max_rows = max_rows.clamp(1, limit_rows);
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
@@ -429,7 +436,12 @@ pub(crate) fn grid_for(
     (cols, rows)
 }
 
-fn grid_for_fill(width: u32, height: u32, max_cols: usize, max_rows: usize) -> (usize, usize) {
+pub(crate) fn grid_for_fill(
+    width: u32,
+    height: u32,
+    max_cols: usize,
+    max_rows: usize,
+) -> (usize, usize) {
     let mut cols = max_cols.max(1);
     let mut rows = ((cols as f64) * f64::from(height) / f64::from(width) * 0.5).round() as usize;
     rows = rows.max(1);

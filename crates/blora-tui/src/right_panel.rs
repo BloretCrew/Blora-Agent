@@ -309,6 +309,10 @@ impl RightPanel {
         }
         self.mobile_drawer.set(area.is_some());
     }
+
+    pub(crate) fn set_video_fullscreen_area(&self, area: Rect) {
+        self.area.set(Some(area));
+    }
     pub(crate) fn mobile_hits(&self) -> Vec<(Rect, Action)> {
         self.hits.borrow().clone()
     }

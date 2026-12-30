@@ -14,6 +14,7 @@ use ratatui::{
     style::Modifier,
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::MediaKind;
 use crate::right_panel::document_picker::draw_search_field;
@@ -490,13 +491,20 @@ impl RightPanel {
                 position = format!("{} · {position}", files.message);
             }
         } else if let Some(media) = files.media.as_ref() {
-            files
-                .media_viewport
-                .set((content.width as usize, content.height as usize));
             files.max_scroll.set(0);
             files.max_horizontal.set(0);
+            let media_label = files
+                .preview_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .or_else(|| media.path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
             match media.kind {
                 MediaKind::Image => {
+                    files
+                        .media_viewport
+                        .set((content.width as usize, content.height as usize));
                     let rendered = terminal_image::render_preview_image(
                         &media.path,
                         content.width as usize,
@@ -510,34 +518,57 @@ impl RightPanel {
                     if rendered.is_some() {
                         parts.push("点击放大".to_owned());
                     }
+                    let zoom_action = Action::MediaZoom {
+                        path: media.path.clone(),
+                        label: media_label,
+                    };
                     if let Some(image) = rendered.as_ref() {
                         let area = draw_rendered_media(frame, content, image);
                         if !area.is_empty() {
-                            let label = files
-                                .preview_path
-                                .as_ref()
-                                .and_then(|path| path.file_name())
-                                .or_else(|| media.path.file_name())
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            ordered_hits.push((
-                                area,
-                                Action::MediaZoom {
-                                    path: media.path.clone(),
-                                    label,
-                                },
-                            ));
+                            ordered_hits.push((area, zoom_action.clone()));
                         }
                     } else {
                         draw_media_message(frame, content, "无法读取图片预览", &theme);
                     }
-                    position = parts.join(" · ");
+                    if !files.message.is_empty() {
+                        parts.insert(0, files.message.clone());
+                    }
+                    if body.height > 1 {
+                        let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                        draw_status_with_buttons(
+                            frame,
+                            row,
+                            &parts.join(" · "),
+                            &[("[放大]", zoom_action)],
+                            pointer,
+                            &theme,
+                            &mut ordered_hits,
+                        );
+                    }
+                    position = String::new();
                 }
                 MediaKind::Video => {
+                    let controls_row = (body.height > 1)
+                        .then(|| Rect::new(body.x, body.bottom() - 1, body.width, 1));
+                    let info_row = (body.height > 2)
+                        .then(|| Rect::new(body.x, body.bottom() - 2, body.width, 1));
+                    let media_content = if info_row.is_some() {
+                        Rect::new(
+                            content.x,
+                            content.y,
+                            content.width,
+                            content.height.saturating_sub(1),
+                        )
+                    } else {
+                        content
+                    };
+                    files
+                        .media_viewport
+                        .set((media_content.width as usize, media_content.height as usize));
                     if let Some(rendered) =
                         files.video.as_ref().and_then(|video| video.frame.as_ref())
                     {
-                        let _ = draw_rendered_media(frame, content, rendered);
+                        let _ = draw_rendered_media(frame, media_content, rendered);
                     } else {
                         let hint = files
                             .video
@@ -550,17 +581,10 @@ impl RightPanel {
                                     "按 Space 播放".to_owned()
                                 }
                             });
-                        draw_media_message(frame, content, &hint, &theme);
+                        draw_media_message(frame, media_content, &hint, &theme);
                     }
-                    if !content.is_empty() {
-                        ordered_hits.push((
-                            content,
-                            if files.video_fullscreen {
-                                Action::MediaFullscreen
-                            } else {
-                                Action::MediaToggle
-                            },
-                        ));
+                    if !media_content.is_empty() {
+                        ordered_hits.push((media_content, Action::MediaToggle));
                     }
                     let (position_ms, finished, playing) =
                         files.video.as_ref().map_or((0, false, false), |video| {
@@ -577,11 +601,11 @@ impl RightPanel {
                         format_duration(position_ms)
                     };
                     let action = if playing {
-                        "Space 暂停"
+                        "播放中"
                     } else if finished {
-                        "Space 重播"
+                        "已结束"
                     } else {
-                        "Space 播放"
+                        "已暂停"
                     };
                     let info_label = media
                         .info
@@ -590,21 +614,87 @@ impl RightPanel {
                         .filter(|label| !label.is_empty())
                         .map(|label| format!(" · {label}"))
                         .unwrap_or_default();
-                    let hint = if files.video_fullscreen {
-                        "f 退出全屏"
-                    } else {
-                        "f 全屏"
-                    };
-                    let mut status = format!(
-                        "视频 {time}{info_label} · {action} · ←→ 5s · r 重播 · {hint} · o 外部"
-                    );
+                    let mut info = format!("视频 {time}{info_label} · {action}");
+                    let has_error = files
+                        .video
+                        .as_ref()
+                        .is_some_and(|video| video.error.is_some());
                     if let Some(error) = files.video.as_ref().and_then(|video| video.error.as_ref())
                     {
-                        status = format!("{error} · {status}");
+                        info = format!("{error} · {info}");
                     }
-                    position = status;
+                    if !files.message.is_empty() {
+                        info = format!("{} · {info}", files.message);
+                    }
+                    if let Some(row) = info_row {
+                        frame.render_widget(
+                            Paragraph::new(layout::clip(&info, usize::from(row.width))).style(
+                                if has_error || !files.message.is_empty() {
+                                    theme.fg(theme.rust)
+                                } else {
+                                    theme.fg(theme.text_dim)
+                                },
+                            ),
+                            row,
+                        );
+                    }
+                    if let Some(row) = controls_row {
+                        frame.render_widget(
+                            Paragraph::new(" ".repeat(usize::from(row.width)))
+                                .style(theme.base().bg(theme.bg_raised)),
+                            row,
+                        );
+                        let toggle_label = if playing {
+                            "[⏸]"
+                        } else if finished {
+                            "[↻]"
+                        } else {
+                            "[▶]"
+                        };
+                        let buttons: Vec<(&str, Action)> = if row.width >= 34 {
+                            vec![
+                                (toggle_label, Action::MediaToggle),
+                                ("[-5s]", Action::MediaSeek(-super::SEEK_STEP_MS)),
+                                ("[+5s]", Action::MediaSeek(super::SEEK_STEP_MS)),
+                                ("[↻]", Action::MediaReplay),
+                                ("[外部]", Action::MediaExternal),
+                                ("[全屏]", Action::MediaFullscreen),
+                            ]
+                        } else if row.width >= 21 {
+                            vec![
+                                (toggle_label, Action::MediaToggle),
+                                ("[↻]", Action::MediaReplay),
+                                ("[外部]", Action::MediaExternal),
+                                ("[全屏]", Action::MediaFullscreen),
+                            ]
+                        } else if row.width >= 15 {
+                            vec![
+                                (toggle_label, Action::MediaToggle),
+                                ("[↻]", Action::MediaReplay),
+                                ("[全屏]", Action::MediaFullscreen),
+                            ]
+                        } else {
+                            vec![
+                                (toggle_label, Action::MediaToggle),
+                                ("[全屏]", Action::MediaFullscreen),
+                            ]
+                        };
+                        let _ = draw_button_row(
+                            frame,
+                            row,
+                            &buttons,
+                            pointer,
+                            &theme,
+                            &mut ordered_hits,
+                            true,
+                        );
+                    }
+                    position = String::new();
                 }
                 MediaKind::Audio => {
+                    files
+                        .media_viewport
+                        .set((content.width as usize, content.height as usize));
                     draw_media_message(
                         frame,
                         content,
@@ -614,11 +704,24 @@ impl RightPanel {
                     if !content.is_empty() {
                         ordered_hits.push((content, Action::MediaExternal));
                     }
-                    position = format!("音频 · {} · o 外部播放", format_media_size(media.size));
+                    if body.height > 1 {
+                        let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                        let mut status = format!("音频 · {}", format_media_size(media.size));
+                        if !files.message.is_empty() {
+                            status = format!("{} · {status}", files.message);
+                        }
+                        draw_status_with_buttons(
+                            frame,
+                            row,
+                            &status,
+                            &[("[外部播放]", Action::MediaExternal)],
+                            pointer,
+                            &theme,
+                            &mut ordered_hits,
+                        );
+                    }
+                    position = String::new();
                 }
-            }
-            if !files.message.is_empty() {
-                position = format!("{} · {position}", files.message);
             }
         } else if let Some(preview_text) = files.preview.as_deref() {
             let dark = theme.is_dark();
@@ -771,7 +874,7 @@ impl RightPanel {
                 files.entries.len()
             );
         }
-        if body.height > 1 {
+        if body.height > 1 && !position.is_empty() {
             let msg_lower = files.message.to_ascii_lowercase();
             let status_style = if !files.message.is_empty()
                 && (files.message.contains("失败")
@@ -887,6 +990,180 @@ impl RightPanel {
         prepend_file_hits(hits, &ordered_hits);
         files.editor.as_ref().map(|_| content)
     }
+
+    pub(in crate::right_panel) fn draw_video_fullscreen(
+        &self,
+        frame: &mut Frame<'_>,
+        pointer: Option<(u16, u16)>,
+        area: Rect,
+        hits: &mut Vec<(Rect, Action)>,
+        theme: Theme,
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        let files = &self.files;
+        let Some(media) = files.media.as_ref() else {
+            return;
+        };
+        frame.render_widget(Block::default().style(theme.base()), area);
+        files.max_scroll.set(0);
+        files.max_horizontal.set(0);
+        let controls_row =
+            (area.height > 1).then(|| Rect::new(area.x, area.bottom() - 1, area.width, 1));
+        let content = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height
+                .saturating_sub(u16::from(controls_row.is_some())),
+        );
+        files
+            .media_viewport
+            .set((content.width as usize, content.height as usize));
+        let mut ordered_hits = Vec::new();
+        if let Some(row) = controls_row {
+            frame.render_widget(
+                Paragraph::new(" ".repeat(usize::from(row.width)))
+                    .style(theme.base().bg(theme.bg_raised)),
+                row,
+            );
+            ordered_hits.push((row, Action::MediaChrome));
+        }
+        if let Some(rendered) = files.video.as_ref().and_then(|video| video.frame.as_ref()) {
+            let _ = draw_rendered_media(frame, content, rendered);
+        } else {
+            let hint = files
+                .video
+                .as_ref()
+                .and_then(|video| video.error.clone())
+                .unwrap_or_else(|| {
+                    if files.video.as_ref().is_some_and(|video| !video.paused) {
+                        "正在加载视频…".to_owned()
+                    } else {
+                        "按 Space 播放".to_owned()
+                    }
+                });
+            draw_media_message(frame, content, &hint, &theme);
+        }
+        if !content.is_empty() {
+            ordered_hits.push((content, Action::MediaToggle));
+        }
+        if let Some(row) = controls_row {
+            let (position_ms, finished, playing) =
+                files.video.as_ref().map_or((0, false, false), |video| {
+                    (video.position_ms, video.finished, video.is_playing())
+                });
+            let duration_ms = media.info.as_ref().map_or(0, |info| info.duration_ms);
+            let time = if duration_ms > 0 {
+                format!(
+                    "{}/{}",
+                    format_duration(position_ms),
+                    format_duration(duration_ms)
+                )
+            } else {
+                format_duration(position_ms)
+            };
+            let info_label = media
+                .info
+                .as_ref()
+                .map(video_info_label)
+                .filter(|label| !label.is_empty())
+                .map(|label| format!(" · {label}"))
+                .unwrap_or_default();
+            let label = files
+                .preview_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .or_else(|| media.path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut info = if label.is_empty() {
+                format!("▣ 全屏 · {time}{info_label}")
+            } else {
+                format!("▣ 全屏 · {label} · {time}{info_label}")
+            };
+            let has_error = files
+                .video
+                .as_ref()
+                .is_some_and(|video| video.error.is_some());
+            if let Some(error) = files.video.as_ref().and_then(|video| video.error.as_ref()) {
+                info = format!("{error} · {info}");
+            }
+            if !files.message.is_empty() {
+                info = format!("{} · {info}", files.message);
+            }
+            let toggle_label = if playing {
+                "[⏸ 暂停]"
+            } else if finished {
+                "[↻ 重播]"
+            } else {
+                "[▶ 播放]"
+            };
+            let buttons: Vec<(&str, Action)> = if row.width >= 64 {
+                vec![
+                    (toggle_label, Action::MediaToggle),
+                    ("[◀ 5s]", Action::MediaSeek(-super::SEEK_STEP_MS)),
+                    ("[5s ▶]", Action::MediaSeek(super::SEEK_STEP_MS)),
+                    ("[↻ 重播]", Action::MediaReplay),
+                    ("[⤢ 外部播放]", Action::MediaExternal),
+                    ("[✕ 退出全屏]", Action::MediaFullscreen),
+                ]
+            } else if row.width >= 36 {
+                let compact = if playing {
+                    "[⏸]"
+                } else if finished {
+                    "[↻]"
+                } else {
+                    "[▶]"
+                };
+                vec![
+                    (compact, Action::MediaToggle),
+                    ("[-5s]", Action::MediaSeek(-super::SEEK_STEP_MS)),
+                    ("[+5s]", Action::MediaSeek(super::SEEK_STEP_MS)),
+                    ("[↻]", Action::MediaReplay),
+                    ("[外部]", Action::MediaExternal),
+                    ("[全屏]", Action::MediaFullscreen),
+                ]
+            } else {
+                let compact = if playing {
+                    "[⏸]"
+                } else if finished {
+                    "[↻]"
+                } else {
+                    "[▶]"
+                };
+                vec![
+                    (compact, Action::MediaToggle),
+                    ("[外部]", Action::MediaExternal),
+                    ("[全屏]", Action::MediaFullscreen),
+                ]
+            };
+            let left = draw_button_row(
+                frame,
+                row,
+                &buttons,
+                pointer,
+                &theme,
+                &mut ordered_hits,
+                true,
+            );
+            let text_width = left.saturating_sub(row.x).saturating_sub(1);
+            if text_width > 0 {
+                frame.render_widget(
+                    Paragraph::new(layout::clip(&info, usize::from(text_width))).style(
+                        if has_error || !files.message.is_empty() {
+                            theme.fg(theme.rust).bg(theme.bg_raised)
+                        } else {
+                            theme.fg(theme.text_dim).bg(theme.bg_raised)
+                        },
+                    ),
+                    Rect::new(row.x, row.y, text_width, 1),
+                );
+            }
+        }
+        prepend_file_hits(hits, &ordered_hits);
+    }
 }
 
 fn draw_rendered_media(frame: &mut Frame<'_>, content: Rect, rendered: &RenderedImage) -> Rect {
@@ -919,6 +1196,98 @@ fn format_media_size(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn draw_status_with_buttons(
+    frame: &mut Frame<'_>,
+    row: Rect,
+    text: &str,
+    buttons: &[(&str, Action)],
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut Vec<(Rect, Action)>,
+) {
+    let left = draw_button_row(frame, row, buttons, pointer, theme, hits, false);
+    let width = left.saturating_sub(row.x).saturating_sub(1);
+    if width > 0 {
+        frame.render_widget(
+            Paragraph::new(layout::clip(text, usize::from(width))).style(theme.fg(theme.text_dim)),
+            Rect::new(row.x, row.y, width, 1),
+        );
+    }
+}
+
+fn draw_button_row(
+    frame: &mut Frame<'_>,
+    row: Rect,
+    buttons: &[(&str, Action)],
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut Vec<(Rect, Action)>,
+    on_bar: bool,
+) -> u16 {
+    if row.width == 0 || row.height == 0 || buttons.is_empty() {
+        return row.right();
+    }
+    let gap: u16 = 1;
+    let widths: Vec<u16> = buttons
+        .iter()
+        .map(|(label, _)| label.width() as u16)
+        .collect();
+    let total =
+        widths.iter().sum::<u16>() + gap.saturating_mul(buttons.len().saturating_sub(1) as u16);
+    if total <= row.width {
+        let start = row.right() - total;
+        let mut x = start;
+        for ((label, action), width) in buttons.iter().zip(widths.iter().copied()) {
+            if width == 0 {
+                continue;
+            }
+            let rect = Rect::new(x, row.y, width, 1);
+            draw_media_button(frame, rect, label, pointer, on_bar, theme);
+            hits.push((rect, action.clone()));
+            x = x.saturating_add(width).saturating_add(gap);
+        }
+        return start;
+    }
+    let mut x = row.right();
+    for ((label, action), width) in buttons.iter().zip(widths.iter().copied()).rev() {
+        if width == 0 {
+            continue;
+        }
+        if width > x.saturating_sub(row.x) {
+            continue;
+        }
+        x = x.saturating_sub(width);
+        let rect = Rect::new(x, row.y, width, 1);
+        draw_media_button(frame, rect, label, pointer, on_bar, theme);
+        hits.push((rect, action.clone()));
+        if x > row.x {
+            x = x.saturating_sub(gap);
+        }
+    }
+    x
+}
+
+fn draw_media_button(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    label: &str,
+    pointer: Option<(u16, u16)>,
+    on_bar: bool,
+    theme: &Theme,
+) {
+    let base = if on_bar {
+        theme.fg(theme.rose).bg(theme.bg_raised)
+    } else {
+        theme.fg(theme.rose)
+    };
+    let style = if layout::hovered(rect, pointer) {
+        base.bg(theme.bg_select).add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    frame.render_widget(Paragraph::new(label.to_owned()).style(style), rect);
 }
 
 fn prepend_file_hits(hits: &mut Vec<(Rect, Action)>, ordered_hits: &[(Rect, Action)]) {

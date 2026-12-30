@@ -284,7 +284,7 @@ pub(super) fn render_panels(
         if panel.video_fullscreen() {
             frame.render_widget(ratatui::widgets::Clear, terminal_area);
             frame.render_widget(Block::default().style(theme.base()), terminal_area);
-            panel.set_mobile_area(Some(terminal_area));
+            panel.set_video_fullscreen_area(terminal_area);
             panel.draw(frame, model, terminal_area);
             hits.mobile_drawer_actions = panel.mobile_hits();
             hits.side_tool_summary_rows = panel.chat_tool_rows();

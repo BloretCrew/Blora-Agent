@@ -141,6 +141,10 @@ pub enum Hit {
     ExitConfirmRow(usize),
     /// An image thumbnail or composer attachment token.
     Image(ImageTarget),
+    /// Close the enlarged image preview.
+    ImageZoomClose,
+    /// Toggle fullscreen for the enlarged image preview.
+    ImageZoomToggleFullscreen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

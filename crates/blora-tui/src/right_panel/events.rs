@@ -20,6 +20,12 @@ impl RightPanel {
         if self.document_picker_events(event) {
             return true;
         }
+        if self.video_fullscreen()
+            && let Event::Mouse(mouse) = event
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            return self.mouse_event(mouse, runtime, workspace);
+        }
 
         if self.active == Tab::Files && self.files.comparison.is_some() {
             let action = if let Event::Mouse(mouse) = event {

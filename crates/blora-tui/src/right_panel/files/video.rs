@@ -21,8 +21,8 @@ use crate::video::VideoInfo;
 const FPS: u32 = 8;
 const FRAME_MS: u64 = 1000 / FPS as u64;
 pub(in crate::right_panel) const SEEK_STEP_MS: i64 = 5000;
-const MAX_COLS: usize = 160;
-const MAX_ROWS: usize = 64;
+const MAX_COLS: usize = 400;
+const MAX_ROWS: usize = 200;
 
 pub(in crate::right_panel) struct MediaVideo {
     pub(in crate::right_panel) path: PathBuf,
@@ -38,6 +38,7 @@ pub(in crate::right_panel) struct MediaVideo {
     pub(in crate::right_panel) frame: Option<Arc<RenderedImage>>,
     frame_w: u32,
     frame_h: u32,
+    last_frame: Option<RgbaImage>,
     received_any: bool,
     decoder: Option<Decoder>,
     info: Option<VideoInfo>,
@@ -67,6 +68,7 @@ impl MediaVideo {
             frame: None,
             frame_w: cols as u32,
             frame_h: (rows * 2) as u32,
+            last_frame: None,
             received_any: false,
             decoder: None,
             info,
@@ -121,6 +123,7 @@ impl MediaVideo {
         self.position_ms = 0;
         self.finished = false;
         self.frame = None;
+        self.last_frame = None;
         self.received_any = false;
         self.play();
     }
@@ -141,10 +144,23 @@ impl MediaVideo {
         self.rows = rows;
         self.frame_w = cols as u32;
         self.frame_h = (rows * 2) as u32;
+        let mut changed = false;
+        if let Some(image) = self.last_frame.as_ref()
+            && let Some(rendered) = terminal_image::render_rgba_frame(
+                image,
+                self.cols,
+                self.rows,
+                ImageProtocol::Unicode,
+                0,
+            )
+        {
+            self.frame = Some(Arc::new(rendered));
+            changed = true;
+        }
         if !self.paused && !self.finished {
             self.spawn_decoder();
         }
-        true
+        changed
     }
 
     pub(in crate::right_panel) fn drain_latest(&mut self) -> bool {
@@ -183,6 +199,7 @@ impl MediaVideo {
                 )
             {
                 self.frame = Some(Arc::new(rendered));
+                self.last_frame = Some(image);
                 changed = true;
             }
         }
@@ -225,7 +242,7 @@ impl MediaVideo {
 fn media_grid(info: Option<&VideoInfo>, max_cols: usize, max_rows: usize) -> (usize, usize) {
     match info {
         Some(info) if info.width > 0 && info.height > 0 => {
-            terminal_image::grid_for(info.width, info.height, max_cols, max_rows)
+            terminal_image::grid_for_fill(info.width, info.height, max_cols, max_rows)
         }
         _ => (max_cols, max_rows),
     }
@@ -458,6 +475,38 @@ mod tests {
         assert!(failed.error.is_some());
         assert!(!failed.is_playing());
 
+        crate::video::clear_test_tools();
+    }
+
+    #[test]
+    fn paused_video_resize_re_renders_current_frame() {
+        let _lock = crate::video::test_tool_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let video_path = dir.path().join("clip.mp4");
+        std::fs::write(&video_path, b"fake").unwrap();
+        let info = VideoInfo {
+            width: 160,
+            height: 160,
+            duration_ms: 12_000,
+            fps_x100: 800,
+        };
+        let mut video = MediaVideo::new(&video_path, Some(info), 20, 10);
+        assert_eq!((video.cols, video.rows), (20, 10));
+        let frame_size = 20 * 20 * 4;
+        let script = fake_ffmpeg(dir.path(), &vec![7u8; frame_size * 4]);
+        crate::video::set_test_tools(Some(script.to_string_lossy().into_owned()), None);
+        video.play();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while video.frame.is_none() && Instant::now() < deadline {
+            let _ = video.drain_latest();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(video.frame.is_some());
+        video.pause();
+        assert!(video.resize(40, 20));
+        assert_eq!((video.cols, video.rows), (40, 20));
+        let frame = video.frame.as_ref().expect("paused frame");
+        assert_eq!((frame.cols, frame.rows), (40, 20));
         crate::video::clear_test_tools();
     }
 }

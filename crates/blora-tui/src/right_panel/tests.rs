@@ -2165,10 +2165,53 @@ fn right_panel_video_preview_fullscreen_uses_whole_terminal() {
         .iter()
         .find_map(|(rect, action)| matches!(action, Action::MediaFullscreen).then_some(*rect))
         .expect("fullscreen toggle hit");
-    assert_eq!(toggle, Rect::new(0, 1, 160, 38));
-    assert_eq!(panel.files.media_viewport.get(), (160, 38));
+    assert_eq!(toggle.y, 39);
+    assert_eq!(toggle.right(), 160);
+    let content = panel
+        .hits
+        .borrow()
+        .iter()
+        .find_map(|(rect, action)| {
+            (matches!(action, Action::MediaToggle) && rect.width == 160 && rect.height == 39)
+                .then_some(*rect)
+        })
+        .expect("fullscreen video content hit");
+    assert_eq!(content, Rect::new(0, 0, 160, 39));
+    assert_eq!(panel.files.media_viewport.get(), (160, 39));
+    let buffer = terminal.backend().buffer();
+    let controls: String = (0..160)
+        .filter_map(|x| {
+            let cell = &buffer[(x, 39)];
+            (!cell.skip).then(|| cell.symbol())
+        })
+        .collect::<String>()
+        .replace(' ', "");
+    assert!(controls.contains("退出全屏"), "{controls}");
+    assert!(controls.contains("播放"), "{controls}");
+    assert!(controls.contains("外部播放"), "{controls}");
+    let top: String = (0..160)
+        .filter_map(|x| {
+            let cell = &buffer[(x, 0)];
+            (!cell.skip).then(|| cell.symbol())
+        })
+        .collect();
+    assert!(!top.contains("刷新"), "{top}");
     let _ = hits;
 
+    let runtime = runtime();
+    panel.event(
+        &Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: toggle.x + toggle.width / 2,
+            row: toggle.y,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &runtime,
+        directory.path(),
+    );
+    assert!(!panel.files.video_fullscreen);
+
+    panel.files.video_fullscreen = true;
     let key = Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     panel.focused = true;
     panel.daemon_file_action(&key);
@@ -2217,13 +2260,23 @@ fn right_panel_video_preview_registers_toggle_hit_and_handles_missing_ffmpeg() {
         .hits
         .borrow()
         .iter()
-        .find_map(|(rect, action)| matches!(action, Action::MediaToggle).then_some(*rect))
+        .filter(|(_, action)| matches!(action, Action::MediaToggle))
+        .max_by_key(|(rect, _)| u32::from(rect.width) * u32::from(rect.height))
+        .map(|(rect, _)| *rect)
         .expect("video toggle hit");
+    assert!(toggle.height > 1);
+    assert!(
+        panel
+            .hits
+            .borrow()
+            .iter()
+            .any(|(_, action)| matches!(action, Action::MediaFullscreen))
+    );
     panel.event(
         &Event::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: toggle.x + 1,
-            row: toggle.y + 1,
+            column: toggle.x + toggle.width / 2,
+            row: toggle.y + toggle.height / 2,
             modifiers: KeyModifiers::NONE,
         }),
         &runtime,

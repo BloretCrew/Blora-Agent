@@ -3523,10 +3523,14 @@ impl Ui {
                 _ => None,
             };
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
-                if let Some(crate::view::Hit::TrafficOpenBrowser) = hit_for_dialog.as_ref() {
-                    toggle_image_zoom_fullscreen(dialogs.image_zoom);
-                } else {
-                    close_image_zoom_event(&event, dialogs.image_zoom);
+                match hit_for_dialog.as_ref() {
+                    Some(
+                        crate::view::Hit::TrafficOpenBrowser
+                        | crate::view::Hit::ImageZoomToggleFullscreen,
+                    ) => toggle_image_zoom_fullscreen(dialogs.image_zoom),
+                    _ => {
+                        close_image_zoom_event(&event, dialogs.image_zoom);
+                    }
                 }
                 return;
             }

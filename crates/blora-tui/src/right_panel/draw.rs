@@ -99,6 +99,11 @@ pub(super) fn render(
         panel.clear_text_area();
         return;
     }
+    if full_editor {
+        panel.draw_video_fullscreen(frame, model.pointer, body, &mut hits, theme);
+        panel.clear_text_area();
+        return;
+    }
     hits.push((body, Action::Focus));
     match panel.active {
         Tab::Info => {

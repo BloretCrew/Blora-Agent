@@ -137,6 +137,9 @@ impl RightPanel {
         client: &DaemonClient,
         workspace: &Path,
     ) -> bool {
+        if self.video_fullscreen() {
+            return self.handle_video_fullscreen_click(column, row);
+        }
         match self.hit_action_at(column, row) {
             Some(Action::Tab(Tab::Terminal)) => {
                 self.open_daemon_terminal(workspace);

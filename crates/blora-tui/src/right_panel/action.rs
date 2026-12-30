@@ -58,8 +58,11 @@ pub(crate) enum Action {
     Agent(usize),
     MediaZoom { path: PathBuf, label: String },
     MediaToggle,
+    MediaSeek(i64),
+    MediaReplay,
     MediaFullscreen,
     MediaExternal,
+    MediaChrome,
 }
 
 #[derive(Clone, Debug)]
@@ -168,12 +171,19 @@ impl super::RightPanel {
             Action::MediaToggle => {
                 self.toggle_media_playback();
             }
+            Action::MediaSeek(delta) => {
+                self.seek_media(delta);
+            }
+            Action::MediaReplay => {
+                self.replay_media();
+            }
             Action::MediaFullscreen => {
                 self.toggle_video_fullscreen();
             }
             Action::MediaExternal => {
                 self.open_media_external();
             }
+            Action::MediaChrome => {}
         }
     }
 
