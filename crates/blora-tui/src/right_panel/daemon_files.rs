@@ -220,6 +220,22 @@ impl RightPanel {
                 return select(self.files.selected).or(Some(File::Handled));
             }
             KeyCode::Char('r') => File::Browse(self.files.directory.clone()),
+            KeyCode::Home => {
+                self.files.selected = 0;
+                File::Handled
+            }
+            KeyCode::End => {
+                self.files.selected = self.files.entries.len().saturating_sub(1);
+                File::Handled
+            }
+            KeyCode::PageUp => {
+                self.files.move_selection(-10);
+                File::Handled
+            }
+            KeyCode::PageDown => {
+                self.files.move_selection(10);
+                File::Handled
+            }
             KeyCode::Up => {
                 self.files.selected = self.files.selected.saturating_sub(1);
                 File::Handled

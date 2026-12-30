@@ -1979,6 +1979,87 @@ fn daemon_file_browser_routes_media_to_open_media() {
 }
 
 #[test]
+fn local_file_browser_scrolls_list_with_wheel() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.active = Tab::Files;
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 40, 12)));
+    panel.files.entries = (0..30)
+        .map(|index| files::FileEntry {
+            path: PathBuf::from(format!("file-{index}.txt")),
+            directory: false,
+        })
+        .collect();
+    panel.event(
+        &Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &runtime,
+        Path::new("/tmp"),
+    );
+    assert_eq!(panel.files.selected, 3);
+    panel.event(
+        &Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &runtime,
+        Path::new("/tmp"),
+    );
+    assert_eq!(panel.files.selected, 0);
+}
+
+#[test]
+fn daemon_file_browser_scrolls_list_with_wheel_and_page_keys() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let mut panel = RightPanel::default();
+    let entries: Vec<_> = (0..30)
+        .map(|index| serde_json::json!({"name": format!("file-{index}.txt"), "directory": false}))
+        .collect();
+    let listing: crate::daemon_client::DirectoryListing =
+        serde_json::from_value(serde_json::json!({"path":"", "entries": entries})).unwrap();
+    panel.show_daemon_directory(listing);
+    panel.area.set(Some(Rect::new(0, 0, 40, 12)));
+    let scroll = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    assert!(panel.daemon_panel_event(&scroll(MouseEventKind::ScrollDown), None));
+    assert_eq!(panel.files.selected, 3);
+    assert!(panel.daemon_panel_event(&scroll(MouseEventKind::ScrollUp), None));
+    assert_eq!(panel.files.selected, 0);
+
+    let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    assert!(matches!(
+        panel.daemon_file_action(&press(KeyCode::PageDown)),
+        Some(DaemonFileAction::Handled)
+    ));
+    assert_eq!(panel.files.selected, 10);
+    assert!(matches!(
+        panel.daemon_file_action(&press(KeyCode::End)),
+        Some(DaemonFileAction::Handled)
+    ));
+    assert_eq!(panel.files.selected, 29);
+    assert!(matches!(
+        panel.daemon_file_action(&press(KeyCode::Home)),
+        Some(DaemonFileAction::Handled)
+    ));
+    assert_eq!(panel.files.selected, 0);
+}
+
+#[test]
 fn daemon_media_preview_uses_local_cache_and_reuses_tab() {
     let mut panel = RightPanel::default();
     panel.tabs.push(Tab::Files);

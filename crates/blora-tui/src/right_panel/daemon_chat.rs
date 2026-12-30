@@ -209,6 +209,23 @@ impl RightPanel {
         main_permission: blora_policy::PermissionMode,
     ) -> bool {
         if self.active == Tab::Files {
+            if let Event::Mouse(mouse) = event
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                )
+                && self
+                    .area
+                    .get()
+                    .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
+            {
+                let delta = if mouse.kind == MouseEventKind::ScrollDown {
+                    3
+                } else {
+                    -3
+                };
+                return self.file_mouse_scroll_event(mouse.column, mouse.row, delta);
+            }
             return false;
         }
         if let Event::Mouse(mouse) = event {
