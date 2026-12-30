@@ -63,8 +63,6 @@ flowchart LR
 
 ## 已知边界
 
-- v1 编辑主文档 DOM；跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改由 Agent 改源码。
-- 复制元素使用 `cloneNode(true)`，不复制事件监听，作为视觉副本供 Agent 实现。
 - 诊断覆盖主 frame 与自动附加的 iframe/Worker 目标；跨进程 Service Worker 或未附加的独立 target 仍可能缺少部分事件。
 - 控制台与网络缓冲在每次主文档导航时清空，只在 `history` 保留上一页计数摘要；单页最多 300 条、文本截断到 2000 字符。
 - 响应式补丁作用域支持所有尺寸、当前视口、手机 (<768)、平板 (768–1024)、桌面 (>1024)；断点按窗口宽度匹配。
@@ -72,3 +70,4 @@ flowchart LR
 - 支持开放 Shadow DOM（open shadow root）内的探测、定位、文本/属性编辑和样式补丁；closed shadow root、跨域 iframe 内部、Canvas/WebGL 像素和页面 JS 行为修改仍由 Agent 改源码。
 - 伪元素（::before/::after）内容在检查器中只读展示，仍需通过源码编辑。
 - 复制元素使用 `cloneNode(true)`，不复制事件监听。
+- 面板静态文案通过 `window.t` 转换；部分运行时动态提示仍是中文原文，翻译目录补齐后可直接生效。

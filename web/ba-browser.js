@@ -68,7 +68,7 @@
   function h(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
-    if (text != null) node.textContent = text;
+    if (text != null) node.textContent = tr(text);
     return node;
   }
 
@@ -84,9 +84,9 @@
     const node = document.createElement('button');
     node.type = 'button';
     node.className = `ba-br-btn ${className}`.trim();
-    node.title = title || label;
-    node.setAttribute('aria-label', title || label);
-    node.textContent = label;
+    node.title = tr(title || label);
+    node.setAttribute('aria-label', tr(title || label));
+    node.textContent = tr(label);
     if (onClick) node.onclick = onClick;
     return node;
   }
