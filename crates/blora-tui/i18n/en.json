@@ -250,8 +250,6 @@
   "transcript.subagent_result": "Subagent result",
   "transcript.agent_message": "Agent message",
   "recap.title": "Completion review",
-  "recap.started": "Completion review · round {cycle}",
-  "recap.status.started": "reviewing",
   "recap.status.completed": "completed",
   "recap.status.paused": "paused",
   "recap.status.impossible": "impossible",

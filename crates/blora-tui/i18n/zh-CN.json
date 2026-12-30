@@ -250,8 +250,6 @@
   "transcript.subagent_result": "子代理结果",
   "transcript.agent_message": "代理消息",
   "recap.title": "完成度复核",
-  "recap.started": "完成度复核 · 第 {cycle} 次",
-  "recap.status.started": "复核中",
   "recap.status.completed": "已完成",
   "recap.status.paused": "已暂停",
   "recap.status.impossible": "无法完成",

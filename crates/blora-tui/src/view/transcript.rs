@@ -2254,7 +2254,6 @@ fn push_expanded_reasoning(out: &mut Vec<Line<'static>>, text: &str, width: usiz
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecapKind {
-    Started,
     Completed,
     Paused,
     Impossible,
@@ -2264,22 +2263,11 @@ enum RecapKind {
 
 struct RecapSummary<'a> {
     kind: RecapKind,
-    cycle: Option<u32>,
     body: &'a str,
 }
 
 fn parse_recap_summary(summary: &str) -> Option<RecapSummary<'_>> {
     let rest = summary.strip_prefix("recap: ")?;
-    if let Some(cycle_text) = rest
-        .strip_prefix("开始第 ")
-        .and_then(|text| text.strip_suffix(" 次完成度复核"))
-    {
-        return Some(RecapSummary {
-            kind: RecapKind::Started,
-            cycle: cycle_text.trim().parse::<u32>().ok(),
-            body: "",
-        });
-    }
     let (kind, body) = if let Some(body) = rest.strip_prefix("已完成 — ") {
         (RecapKind::Completed, body)
     } else if let Some(body) = rest.strip_prefix("已暂停 — ") {
@@ -2293,11 +2281,7 @@ fn parse_recap_summary(summary: &str) -> Option<RecapSummary<'_>> {
     } else {
         return None;
     };
-    Some(RecapSummary {
-        kind,
-        cycle: None,
-        body,
-    })
+    Some(RecapSummary { kind, body })
 }
 
 fn push_recap_card(
@@ -2307,7 +2291,6 @@ fn push_recap_card(
     theme: &Theme,
 ) {
     let (icon, color, status_key, status_fallback) = match recap.kind {
-        RecapKind::Started => ("◌", theme.amber, "recap.status.started", "复核中"),
         RecapKind::Completed => ("✓", theme.sage, "recap.status.completed", "已完成"),
         RecapKind::Paused => ("⏸", theme.amber, "recap.status.paused", "已暂停"),
         RecapKind::Impossible => ("✕", theme.rust, "recap.status.impossible", "无法完成"),
@@ -2320,15 +2303,7 @@ fn push_recap_card(
         RecapKind::Failed => ("✕", theme.rust, "recap.status.failed", "复核失败"),
     };
     let title = crate::i18n::tr("recap.title", "完成度复核");
-    let header = if recap.kind == RecapKind::Started {
-        match recap.cycle {
-            Some(cycle) => crate::i18n::tr("recap.started", "完成度复核 · 第 {cycle} 次")
-                .replace("{cycle}", &cycle.to_string()),
-            None => title,
-        }
-    } else {
-        format!("{title} · {}", crate::i18n::tr(status_key, status_fallback))
-    };
+    let header = format!("{title} · {}", crate::i18n::tr(status_key, status_fallback));
     let chip = theme.bg_raised;
     let cap = if theme.painted() { "▐" } else { " " };
     let end_cap = if theme.painted() { "▌" } else { " " };
