@@ -166,6 +166,10 @@ pub(super) struct PointerSettings<'a> {
 
 pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     let top_dialog = context.dialog_stack.top();
+    if top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
+        *context.image_zoom = None;
+        return PointerOutcome::Consumed;
+    }
     if !input_routing::pointer_hit_allowed(
         context.sidebar.drawer(),
         top_dialog,
@@ -274,10 +278,6 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         context.dialog_stack,
         context.status,
     ) {
-        return PointerOutcome::Consumed;
-    }
-    if top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
-        *context.image_zoom = None;
         return PointerOutcome::Consumed;
     }
     if let Some(view::Hit::Image(target)) = context.hit.as_ref() {

@@ -2476,6 +2476,7 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub tool_dialog: &'a mut Option<crate::view::ToolDialog>,
     pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
+    pub image_zoom: &'a mut Option<crate::view::ImageZoomDialog>,
     pub logged_in: bool,
     pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub reduce_motion: &'a mut bool,
@@ -2484,6 +2485,26 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub model: &'a mut String,
     pub provider: &'a mut String,
     pub search: &'a mut Option<String>,
+}
+
+fn close_image_zoom_event(
+    event: &crossterm::event::Event,
+    image_zoom: &mut Option<crate::view::ImageZoomDialog>,
+) -> bool {
+    let close = matches!(
+        event,
+        crossterm::event::Event::Mouse(mouse)
+            if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+    ) || matches!(
+        event,
+        crossterm::event::Event::Key(key)
+            if key.kind == crossterm::event::KeyEventKind::Press
+                && key.code == crossterm::event::KeyCode::Esc
+    );
+    if close {
+        *image_zoom = None;
+    }
+    true
 }
 
 #[derive(Default)]
@@ -3495,6 +3516,10 @@ impl Ui {
                 Event::Paste(text) => Some(text.as_str()),
                 _ => None,
             };
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::ImageZoom) {
+                close_image_zoom_event(&event, dialogs.image_zoom);
+                return;
+            }
             let traffic = match hit_for_dialog.as_ref() {
                 Some(Hit::TrafficClose) => Some(0u8),
                 Some(Hit::TrafficMinimize) => Some(1u8),
@@ -6664,6 +6689,7 @@ mod daemon_project_pointer_tests {
                     tool_dialog: &mut tool_dialog,
                     tool_detail_dialog: &mut tool_detail_dialog,
                     onboarding: &mut onboarding,
+                    image_zoom: &mut None,
                     logged_in: false,
                     display_preferences: &permissions,
                     reduce_motion: &mut reduce_motion,
@@ -6766,6 +6792,7 @@ mod daemon_project_pointer_tests {
                     tool_dialog: &mut tool_dialog,
                     tool_detail_dialog: &mut tool_detail_dialog,
                     onboarding: &mut onboarding,
+                    image_zoom: &mut None,
                     logged_in: false,
                     display_preferences: &permissions,
                     reduce_motion: &mut reduce_motion,
@@ -6828,6 +6855,7 @@ mod daemon_project_pointer_tests {
                     tool_dialog: &mut tool_dialog,
                     tool_detail_dialog: &mut tool_detail_dialog,
                     onboarding: &mut onboarding,
+                    image_zoom: &mut None,
                     logged_in: false,
                     display_preferences: &permissions,
                     reduce_motion: &mut reduce_motion,
@@ -6887,6 +6915,7 @@ mod daemon_project_pointer_tests {
                     tool_dialog: &mut tool_dialog,
                     tool_detail_dialog: &mut tool_detail_dialog,
                     onboarding: &mut onboarding,
+                    image_zoom: &mut None,
                     logged_in: false,
                     display_preferences: &permissions,
                     reduce_motion: &mut reduce_motion,
@@ -6998,6 +7027,7 @@ mod daemon_project_pointer_tests {
                             tool_dialog: &mut tool_dialog,
                             tool_detail_dialog: &mut tool_detail_dialog,
                             onboarding: &mut onboarding,
+                            image_zoom: &mut None,
                             logged_in: false,
                             display_preferences: &permissions,
                             reduce_motion: &mut reduce_motion,
@@ -7044,5 +7074,53 @@ mod daemon_project_pointer_tests {
         );
         click!(2, 4);
         assert!(provider_dialog.is_none());
+    }
+
+    #[test]
+    fn image_zoom_closes_on_left_click_or_escape() {
+        let mut zoom = Some(crate::view::ImageZoomDialog::new(
+            crate::view::ImageTarget::image(
+                std::path::PathBuf::from("photo.png"),
+                "photo.png".to_owned(),
+            ),
+        ));
+        let left = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(close_image_zoom_event(&left, &mut zoom));
+        assert!(zoom.is_none());
+
+        zoom = Some(crate::view::ImageZoomDialog::new(
+            crate::view::ImageTarget::image(
+                std::path::PathBuf::from("photo.png"),
+                "photo.png".to_owned(),
+            ),
+        ));
+        assert!(close_image_zoom_event(
+            &Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                KeyModifiers::NONE,
+            )),
+            &mut zoom
+        ));
+        assert!(zoom.is_none());
+
+        zoom = Some(crate::view::ImageZoomDialog::new(
+            crate::view::ImageTarget::image(
+                std::path::PathBuf::from("photo.png"),
+                "photo.png".to_owned(),
+            ),
+        ));
+        assert!(close_image_zoom_event(
+            &Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )),
+            &mut zoom
+        ));
+        assert!(zoom.is_some());
     }
 }

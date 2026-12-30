@@ -2125,6 +2125,7 @@ fn right_panel_video_preview_registers_toggle_hit_and_handles_missing_ffmpeg() {
     use ratatui::{Terminal, backend::TestBackend};
     let _lock = crate::video::test_tool_lock();
     crate::video::set_test_tools(Some("/nonexistent/blora-ffmpeg".into()), None);
+    crate::video::set_test_open_cmd(Some("true".into()));
     let runtime = runtime();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.mp4");
@@ -2176,5 +2177,7 @@ fn right_panel_video_preview_registers_toggle_hit_and_handles_missing_ffmpeg() {
     let video = panel.files.video.as_ref().unwrap();
     assert!(video.error.is_some());
     assert!(!video.is_playing());
+    assert!(panel.files.message.contains("外部播放器"));
+    crate::video::set_test_open_cmd(None);
     crate::video::clear_test_tools();
 }

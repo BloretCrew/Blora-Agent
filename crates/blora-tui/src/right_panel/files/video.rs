@@ -197,7 +197,7 @@ impl MediaVideo {
                 if !at_end {
                     self.paused = true;
                     if self.error.is_none() {
-                        self.error = Some("无法解码视频（需要 ffmpeg 或格式不受支持）".to_owned());
+                        self.error = Some("无法解码视频（按 o 或点击使用外部播放器）".to_owned());
                         changed = true;
                     }
                 }
@@ -214,7 +214,8 @@ impl MediaVideo {
             Some(decoder) => self.decoder = Some(decoder),
             None => {
                 self.paused = true;
-                self.error = Some("无法启动视频解码（需要 ffmpeg）".to_owned());
+                self.error =
+                    Some("未找到 ffmpeg，无法内联播放（按 o 或点击使用外部播放器）".to_owned());
             }
         }
     }

@@ -188,9 +188,14 @@ impl RightPanel {
         if self.files.video.is_none() {
             self.files.ensure_media_video();
         }
+        let mut failed = false;
         if let Some(video) = self.files.video.as_mut() {
             video.toggle_pause();
+            failed = video.error.is_some() && !video.is_playing();
             self.redraw_requested.set(true);
+        }
+        if failed {
+            self.open_media_external();
         }
     }
 

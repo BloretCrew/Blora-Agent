@@ -1516,6 +1516,7 @@ fn run_main(
                                 tool_dialog: &mut tool_dialog,
                                 tool_detail_dialog: &mut tool_detail_dialog,
                                 onboarding: &mut onboarding,
+                                image_zoom: &mut image_zoom,
                                 logged_in,
                                 reduce_motion: &mut reduce_motion,
                                 message_roles: &mut message_roles,

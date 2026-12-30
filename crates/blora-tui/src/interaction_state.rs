@@ -1147,6 +1147,9 @@ pub(super) fn mobile_drawer_mouse_action(
         Some(view::Hit::MobileLeftToggle) => return MobileDrawerMouseAction::OpenLeft,
         Some(view::Hit::MobileRightToggle) => return MobileDrawerMouseAction::OpenRight,
         Some(view::Hit::MobilePanelTab(_)) => return MobileDrawerMouseAction::DelegatePanel,
+        Some(
+            view::Hit::TrafficClose | view::Hit::TrafficMinimize | view::Hit::TrafficOpenBrowser,
+        ) => return MobileDrawerMouseAction::Continue,
         _ => {}
     }
     match drawer {
@@ -1199,6 +1202,9 @@ pub(super) fn mobile_drawer_accepts_hit(
                 | view::Hit::SettingsTab(_)
                 | view::Hit::SettingsBack
                 | view::Hit::Hint(view::HintAction::New)
+                | view::Hit::TrafficClose
+                | view::Hit::TrafficMinimize
+                | view::Hit::TrafficOpenBrowser
         )
     )
 }
@@ -1399,6 +1405,14 @@ mod mobile_drawer_mouse_tests {
             MobileDrawer::Right,
             Some(&Hit::MobilePanelAction)
         ));
+        assert!(mobile_drawer_accepts_hit(
+            MobileDrawer::Right,
+            Some(&Hit::TrafficClose)
+        ));
+        assert_eq!(
+            mobile_drawer_mouse_action(MobileDrawer::Right, Some(&Hit::TrafficClose)),
+            Action::Continue
+        );
         assert!(!mobile_drawer_accepts_hit(
             MobileDrawer::Left,
             Some(&Hit::Composer)

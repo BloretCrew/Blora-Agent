@@ -181,6 +181,15 @@ fn info_cache() -> &'static Mutex<InfoCache> {
 
 #[cfg(test)]
 static TEST_TOOLS: Mutex<Option<(Option<String>, Option<String>)>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_OPEN_CMD: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_open_cmd(command: Option<String>) {
+    *TEST_OPEN_CMD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = command;
+}
 
 #[cfg(test)]
 pub(crate) fn set_test_tools(ffmpeg: Option<String>, ffprobe: Option<String>) {
@@ -514,7 +523,15 @@ fn extract_poster_png_with(path: &Path, width: u32, height: u32, program: &str) 
 
 /// Open a video in the user's preferred external player.
 pub(crate) fn open_external(path: &Path) -> Result<(), String> {
-    if let Ok(command) = std::env::var("BLORA_OPEN_CMD") {
+    #[cfg(test)]
+    let configured = TEST_OPEN_CMD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .or_else(|| std::env::var("BLORA_OPEN_CMD").ok());
+    #[cfg(not(test))]
+    let configured = std::env::var("BLORA_OPEN_CMD").ok();
+    if let Some(command) = configured {
         let command = command.trim();
         if !command.is_empty() {
             let mut process = Command::new(command);
