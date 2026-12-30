@@ -741,9 +741,16 @@
 
   function commitOp(kind, data, rect) {
     if (!selection?.locator) return;
-    const scopedData = editScope === 'current'
-      ? { ...data, scope: 'current', viewport_width: state.viewport?.width, viewport_height: state.viewport?.height }
-      : data;
+    let scopedData = data;
+    if (editScope === 'current') {
+      scopedData = { ...data, scope: 'current', viewport_width: state.viewport?.width, viewport_height: state.viewport?.height };
+    } else if (editScope === 'mobile') {
+      scopedData = { ...data, scope: 'max', max_width: 767 };
+    } else if (editScope === 'tablet') {
+      scopedData = { ...data, scope: 'range', min_width: 768, max_width: 1024 };
+    } else if (editScope === 'desktop') {
+      scopedData = { ...data, scope: 'min', min_width: 1025 };
+    }
     const op = {
       id: '', kind, target: selection.locator, data: scopedData,
       actor: 'human', status: 'draft', before: null, after: null,
@@ -1286,7 +1293,7 @@
     const scopeRow = h('label', 'ba-br-field ba-br-scope');
     scopeRow.append(h('span', '', '作用域'));
     const scopeSelect = h('select', 'ba-br-value');
-    for (const [id, label] of [['all', '所有尺寸'], ['current', '当前视口']]) {
+    for (const [id, label] of [['all', '所有尺寸'], ['current', '当前视口'], ['mobile', '手机 (<768)'], ['tablet', '平板 (768–1024)'], ['desktop', '桌面 (>1024)']]) {
       const option = h('option', '', label);
       option.value = id;
       option.selected = editScope === id;

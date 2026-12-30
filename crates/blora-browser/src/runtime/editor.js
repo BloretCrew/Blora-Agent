@@ -398,13 +398,27 @@
     return describe(el);
   }
 
+  function scopeMatches(data) {
+    if (!data || !data.scope || data.scope === 'all') return true;
+    const width = window.innerWidth;
+    if (data.scope === 'current') {
+      return !data.viewport_width || Math.abs(width - Number(data.viewport_width)) <= 2;
+    }
+    if (data.scope === 'max') return width <= Number(data.max_width || 768);
+    if (data.scope === 'min') return width >= Number(data.min_width || 1024);
+    if (data.scope === 'range') {
+      return width >= Number(data.min_width || 768) && width <= Number(data.max_width || 1024);
+    }
+    return true;
+  }
+
   function apply(op) {
     if (!op || !op.kind) return { ok: false, error: 'missing op' };
     const el = targetElement(op.target);
     if (!el) return { ok: false, error: 'stale', stale: true };
     const id = targetFor(el);
     const data = op.data || {};
-    if (data.scope === 'current' && data.viewport_width && Math.abs(window.innerWidth - Number(data.viewport_width)) > 2) {
+    if (!scopeMatches(data)) {
       try {
         if (op.kind === 'style.set' || op.kind === 'style.remove') {
           setRule(id, safeProperty(data.property), '');
@@ -685,7 +699,7 @@
         continue;
       }
       const opData = op.data || {};
-      if (opData.scope === 'current' && opData.viewport_width && Math.abs(window.innerWidth - Number(opData.viewport_width)) > 2) {
+      if (!scopeMatches(opData)) {
         results.push({ id: op.id, ok: true, skipped: true });
         continue;
       }
