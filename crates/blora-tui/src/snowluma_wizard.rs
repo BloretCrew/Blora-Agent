@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! SnowLuma 部署图形化向导（7 步）与部署管理面板（嵌入 `/settings` 渠道分页）。
+//! SnowLuma 一键部署向导（3 步）与部署管理面板（嵌入 `/settings` 渠道分页）。
 //!
-//! 与 Web 端向导一致的步骤：
-//! 1 环境检测 → 2 安装选项与协议 → 3 连接配置 → 4 下载安装 → 5 启动就绪 → 6 QQ 接入 → 7 完成。
+//! 简化后的流程：
+//! 1 安装设置（默认仅连接模式 + 许可协议两项，其余收入「高级选项」）→ 2 下载安装（自动轮询进度）
+//! → 3 接入完成（合并原 WebUI 就绪、QQ 接入指引与完成页）。
 //! 所有后台网络请求通过 `channels_wizard` 任务队列在非 UI 线程执行；加载动画统一使用星动画。
 
 use crate::channels_wizard::{
@@ -15,17 +16,11 @@ use crate::daemon_client::DaemonClient;
 use crate::view::SettingsDialog;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-pub(crate) const STEP_TITLES: [&str; 7] = [
-    "环境检测",
-    "安装选项",
-    "连接配置",
-    "下载安装",
-    "启动就绪",
-    "QQ 接入",
-    "完成",
-];
+pub(crate) const STEP_TITLES: [&str; 3] = ["安装设置", "下载安装", "接入完成"];
+pub(crate) const LAST_STEP: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlAction {
@@ -43,8 +38,11 @@ pub(crate) enum SlAction {
     ConfirmUninstall,
     OpenWizard,
     BackPanel,
+    BackToModes,
     GotoChannels,
     CopyPassword,
+    CopyWebuiUrl,
+    ToggleAdvanced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +58,7 @@ pub(crate) struct SlWizardState {
     pub panel_mode: bool,
     pub text_editing: bool,
     pub fields: Vec<FormField>,
+    pub advanced_expanded: bool,
     pub show_password: bool,
     pub job: Value,
     pub logs: Vec<String>,
@@ -70,7 +69,7 @@ pub(crate) struct SlWizardState {
     pub notice: Option<(String, bool)>, // (text, is_error)
     pub last_poll: Option<Instant>,
     pub default_mode: String,
-    pub field_cache: std::collections::HashMap<String, String>,
+    pub field_cache: HashMap<String, String>,
 }
 
 impl Default for SlWizardState {
@@ -81,6 +80,7 @@ impl Default for SlWizardState {
             panel_mode: true,
             text_editing: false,
             fields: Vec::new(),
+            advanced_expanded: false,
             show_password: false,
             job: Value::Null,
             logs: Vec::new(),
@@ -91,18 +91,26 @@ impl Default for SlWizardState {
             notice: None,
             last_poll: None,
             default_mode: "websocket".to_owned(),
-            field_cache: std::collections::HashMap::new(),
+            field_cache: HashMap::new(),
         }
     }
 }
 
-fn field(key: &str, label: &str, value: impl Into<String>, secret: bool, hint: &str) -> FormField {
+#[allow(clippy::too_many_arguments)]
+fn field(
+    key: &str,
+    label: &str,
+    value: impl Into<String>,
+    secret: bool,
+    advanced: bool,
+    hint: &str,
+) -> FormField {
     FormField {
         key: key.to_owned(),
         label: label.to_owned(),
         value: value.into(),
         secret,
-        advanced: false,
+        advanced,
         locked: false,
         hint: hint.to_owned(),
     }
@@ -129,12 +137,33 @@ fn opt_str(s: &str) -> Option<String> {
     }
 }
 
+fn default_method(status: &Value) -> &'static str {
+    let native_ok = status
+        .pointer("/platform/nativeSupported")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let docker_ok = status
+        .pointer("/docker/available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if native_ok {
+        "native"
+    } else if docker_ok {
+        "docker"
+    } else {
+        "native"
+    }
+}
+
 fn build_fields_for_step(
     step: u8,
     status: &Value,
     prev: &[FormField],
-    cache: &std::collections::HashMap<String, String>,
+    cache: &HashMap<String, String>,
 ) -> Vec<FormField> {
+    if step != 1 {
+        return Vec::new();
+    }
     let keep = |key: &str, default: &str| -> String {
         prev.iter()
             .find(|f| f.key == key)
@@ -158,175 +187,187 @@ fn build_fields_for_step(
             .unwrap_or(default)
             .to_string()
     };
-    match step {
-        1 => vec![
-            field(
-                "webui_port",
-                "WebUI 端口",
-                keep("webui_port", &status_u16("webuiPort", 5099)),
-                false,
-                "默认 5099，仅绑定 127.0.0.1；0 表示自动选择",
-            ),
-            field(
-                "http_port",
-                "HTTP 端口",
-                keep("http_port", &status_u16("httpPort", 3000)),
-                false,
-                "http-sse / http-webhook 模式使用，默认 3000",
-            ),
-            field(
-                "ws_port",
-                "WebSocket 端口",
-                keep("ws_port", &status_u16("wsPort", 3001)),
-                false,
-                "websocket 模式使用，默认 3001",
-            ),
-        ],
-        2 => vec![
-            field(
-                "method",
-                "部署方式",
-                keep("method", &status_str("method", "native")),
-                false,
-                "native 原生发行包（推荐）/ docker 容器（←→ 切换）",
-            ),
-            field(
-                "flavor",
-                "发行包类型",
-                keep("flavor", &status_str("flavor", "full")),
-                false,
-                "full 完整版（推荐）/ lite（需本机 Node 24.22.1+ 或 26.12.1+）",
-            ),
-            field(
-                "version",
-                "版本号",
-                keep("version", ""),
-                false,
-                "留空自动获取最新正式版，如 2.4.2",
-            ),
-            field(
-                "mirror",
-                "GitHub 镜像",
-                keep("mirror", ""),
-                false,
-                "可选加速前缀，留空直连 GitHub",
-            ),
-            field(
-                "local_package",
-                "离线安装包",
-                keep("local_package", ""),
-                false,
-                "本机 .tar.gz / .zip 路径；填后跳过在线下载",
-            ),
-            field(
-                "accept_eula",
-                "同意 EULA",
-                keep("accept_eula", "false"),
-                false,
-                "SnowLuma 采用非商业许可，必须同意《最终用户许可协议》（←→ 切换）",
-            ),
-            field(
-                "accept_privacy",
-                "同意隐私政策",
-                keep("accept_privacy", "false"),
-                false,
-                "阅读并同意《隐私政策》（←→ 切换）",
-            ),
-        ],
-        _ => vec![
-            field(
-                "snowluma_mode",
-                "连接模式",
-                keep("snowluma_mode", &status_str("mode", "websocket")),
-                false,
-                "正向WS / 反向WS / HTTP+SSE / HTTP上报（←→ 切换）",
-            ),
-            field(
-                "token",
-                "accessToken",
-                keep("token", ""),
-                true,
-                "留空自动生成高强度令牌（至少 16 字符）",
-            ),
-            field(
-                "channel_id",
-                "渠道 ID",
-                keep("channel_id", &status_str("channelId", "snowluma-main")),
-                false,
-                "字母/数字/-/_，创建 Blora 渠道 ID",
-            ),
-            field(
-                "channel_name",
-                "渠道名称",
-                keep("channel_name", ""),
-                false,
-                "可选，方便在渠道列表辨认",
-            ),
-            field(
-                "workspace",
-                "工作区",
-                keep("workspace", ""),
-                false,
-                "留空使用 daemon 默认工作区",
-            ),
-            field(
-                "permission_mode",
-                "权限模式",
-                keep("permission_mode", "auto"),
-                false,
-                "工具审批策略（←→ 切换）",
-            ),
-            field(
-                "dm_policy",
-                "私聊策略",
-                keep("dm_policy", "pairing"),
-                false,
-                "pairing 配对审批（推荐）",
-            ),
-            field(
-                "group_policy",
-                "群聊策略",
-                keep("group_policy", "mention"),
-                false,
-                "mention 群成员 @ 机器人即可对话",
-            ),
-            field(
-                "webhook_base_url",
-                "回调地址",
-                keep("webhook_base_url", ""),
-                false,
-                "反向/上报跨机时填 Blora 可达地址前缀",
-            ),
-            field(
-                "webui_password",
-                "WebUI 密码",
-                keep("webui_password", ""),
-                true,
-                "留空自动生成初始密码",
-            ),
-            field(
-                "config_policy",
-                "已有配置",
-                keep("config_policy", "overwrite"),
-                false,
-                "overwrite 备份覆盖 / merge 合并 / skip 跳过",
-            ),
-            field(
-                "auto_start",
-                "自动拉起",
-                keep("auto_start", "true"),
-                false,
-                "随 Blora daemon 启动自动启动 SnowLuma",
-            ),
-            field(
-                "allow_all_users",
-                "允许所有人",
-                keep("allow_all_users", "false"),
-                false,
-                "策略为 open 时必须开启",
-            ),
-        ],
-    }
+    let method_default = default_method(status);
+    vec![
+        // 常用项：默认界面只展示这两项
+        field(
+            "snowluma_mode",
+            "连接模式",
+            keep("snowluma_mode", &status_str("mode", "websocket")),
+            false,
+            false,
+            "正向 WebSocket（推荐）/ 反向 WS / HTTP+SSE / HTTP 上报（←→ 切换）",
+        ),
+        field(
+            "accept_consent",
+            "许可协议",
+            keep("accept_consent", "false"),
+            false,
+            false,
+            "同意 SnowLuma《最终用户许可协议》与《隐私政策》（Enter 或 Space 切换）",
+        ),
+        // 高级项：默认收起
+        field(
+            "method",
+            "部署方式",
+            keep("method", method_default),
+            false,
+            true,
+            "native 原生发行包（推荐）/ docker 容器（←→ 切换）",
+        ),
+        field(
+            "flavor",
+            "发行版",
+            keep("flavor", &status_str("flavor", "full")),
+            false,
+            true,
+            "full 完整版（推荐）/ lite 轻量版（需本机 Node 24.22.1+ 或 26.12.1+）",
+        ),
+        field(
+            "webui_port",
+            "WebUI 端口",
+            keep("webui_port", &status_u16("webuiPort", 5099)),
+            false,
+            true,
+            "默认 5099，仅绑定 127.0.0.1；被占用时自动换用空闲端口",
+        ),
+        field(
+            "http_port",
+            "HTTP 端口",
+            keep("http_port", &status_u16("httpPort", 3000)),
+            false,
+            true,
+            "http-sse / http-webhook 模式使用，默认 3000",
+        ),
+        field(
+            "ws_port",
+            "WebSocket 端口",
+            keep("ws_port", &status_u16("wsPort", 3001)),
+            false,
+            true,
+            "websocket 模式使用，默认 3001",
+        ),
+        field(
+            "token",
+            "accessToken",
+            keep("token", ""),
+            true,
+            true,
+            "留空自动生成高强度令牌（至少 16 字符）",
+        ),
+        field(
+            "channel_id",
+            "渠道 ID",
+            keep("channel_id", &status_str("channelId", "snowluma-main")),
+            false,
+            true,
+            "字母/数字/-/_，创建 Blora 渠道 ID",
+        ),
+        field(
+            "channel_name",
+            "渠道名称",
+            keep("channel_name", ""),
+            false,
+            true,
+            "可选，方便在渠道列表辨认",
+        ),
+        field(
+            "version",
+            "版本号",
+            keep("version", ""),
+            false,
+            true,
+            "留空自动获取最新正式版，如 2.4.2",
+        ),
+        field(
+            "mirror",
+            "GitHub 镜像",
+            keep("mirror", ""),
+            false,
+            true,
+            "可选加速前缀，留空直连 GitHub",
+        ),
+        field(
+            "local_package",
+            "离线安装包",
+            keep("local_package", ""),
+            false,
+            true,
+            "本机 .tar.gz / .zip 路径；填后跳过在线下载",
+        ),
+        field(
+            "webhook_base_url",
+            "回调地址",
+            keep("webhook_base_url", ""),
+            false,
+            true,
+            "反向 WS / HTTP 上报跨机时填 Blora 可达地址前缀",
+        ),
+        field(
+            "workspace",
+            "工作区",
+            keep("workspace", ""),
+            false,
+            true,
+            "留空使用 daemon 默认工作区",
+        ),
+        field(
+            "permission_mode",
+            "权限模式",
+            keep("permission_mode", "auto"),
+            false,
+            true,
+            "工具审批策略（←→ 切换）",
+        ),
+        field(
+            "dm_policy",
+            "私聊策略",
+            keep("dm_policy", "pairing"),
+            false,
+            true,
+            "pairing 配对审批（推荐）",
+        ),
+        field(
+            "group_policy",
+            "群聊策略",
+            keep("group_policy", "mention"),
+            false,
+            true,
+            "mention 群成员 @ 机器人即可对话",
+        ),
+        field(
+            "allow_all_users",
+            "允许所有人",
+            keep("allow_all_users", "false"),
+            false,
+            true,
+            "策略为 open 时必须开启",
+        ),
+        field(
+            "webui_password",
+            "WebUI 密码",
+            keep("webui_password", ""),
+            true,
+            true,
+            "留空自动生成初始密码",
+        ),
+        field(
+            "config_policy",
+            "配置策略",
+            keep("config_policy", "overwrite"),
+            false,
+            true,
+            "overwrite 备份覆盖 / merge 合并 / skip 跳过",
+        ),
+        field(
+            "auto_start",
+            "自动拉起",
+            keep("auto_start", "true"),
+            false,
+            true,
+            "随 Blora daemon 启动自动启动 SnowLuma",
+        ),
+    ]
 }
 
 fn choices_for_key(key: &str) -> &'static [&'static str] {
@@ -338,7 +379,7 @@ fn choices_for_key(key: &str) -> &'static [&'static str] {
         "dm_policy" => &["pairing", "allowlist", "open", "disabled"],
         "group_policy" => &["disabled", "mention", "allowlist", "open", "pairing"],
         "config_policy" => &["overwrite", "merge", "skip"],
-        "accept_eula" | "accept_privacy" | "auto_start" | "allow_all_users" => &["true", "false"],
+        "accept_consent" | "auto_start" | "allow_all_users" => &["true", "false"],
         _ => &[],
     }
 }
@@ -362,54 +403,72 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
         }
         return rows;
     }
-    let mut rows: Vec<SlRow> = (0..w.fields.len()).map(SlRow::Field).collect();
     match w.step {
-        1 | 2 | 3 => {
-            if w.step > 1 {
-                rows.push(SlRow::Action(SlAction::Prev));
-            } else {
-                rows.push(SlRow::Action(SlAction::BackPanel));
+        1 => {
+            let mut rows: Vec<SlRow> = w
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !f.advanced)
+                .map(|(i, _)| SlRow::Field(i))
+                .collect();
+            rows.push(SlRow::Action(SlAction::ToggleAdvanced));
+            if w.advanced_expanded {
+                rows.extend(
+                    w.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.advanced)
+                        .map(|(i, _)| SlRow::Field(i)),
+                );
             }
             rows.push(SlRow::Action(SlAction::Next));
+            rows.push(SlRow::Action(SlAction::BackToModes));
+            rows
         }
-        4 => {
-            rows.clear();
+        2 => {
             let running = w.job.get("state").and_then(Value::as_str) == Some("running");
             if running {
-                rows.push(SlRow::Action(SlAction::CancelJob));
+                vec![SlRow::Action(SlAction::CancelJob)]
             } else {
-                rows.push(SlRow::Action(SlAction::Prev));
-                rows.push(SlRow::Action(SlAction::Next));
+                vec![
+                    SlRow::Action(SlAction::Next),
+                    SlRow::Action(SlAction::Prev),
+                    SlRow::Action(SlAction::BackPanel),
+                ]
             }
         }
-        5 => {
-            rows.push(SlRow::Action(SlAction::CopyPassword));
-            rows.push(SlRow::Action(SlAction::Refresh));
-            rows.push(SlRow::Action(SlAction::Next));
-        }
-        6 => {
-            rows.push(SlRow::Action(SlAction::TestConnection));
-            rows.push(SlRow::Action(SlAction::Prev));
-            rows.push(SlRow::Action(SlAction::Next));
-        }
-        _ => {
-            rows.push(SlRow::Action(SlAction::GotoChannels));
-            rows.push(SlRow::Action(SlAction::BackPanel));
-        }
+        _ => vec![
+            SlRow::Action(SlAction::TestConnection),
+            SlRow::Action(SlAction::CopyWebuiUrl),
+            SlRow::Action(SlAction::CopyPassword),
+            SlRow::Action(SlAction::Refresh),
+            SlRow::Action(SlAction::BackPanel),
+            SlRow::Action(SlAction::GotoChannels),
+        ],
     }
-    rows
 }
 
 pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
+    let w = &state.sl_wizard;
     match action {
-        SlAction::Next => {
-            if state.sl_wizard.step == 3 {
-                "继续部署 →".to_owned()
-            } else {
-                "下一步 →".to_owned()
+        SlAction::Next => match w.step {
+            1 => {
+                if state
+                    .deploy_status
+                    .get("installed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "开始重新部署 →".to_owned()
+                } else {
+                    "一键部署并接入 →".to_owned()
+                }
             }
-        }
-        SlAction::Prev => "← 上一步".to_owned(),
+            2 => "重试部署 →".to_owned(),
+            _ => "完成并返回渠道列表 →".to_owned(),
+        },
+        SlAction::Prev => "← 返回修改配置".to_owned(),
         SlAction::CancelJob => "取消当前部署任务".to_owned(),
         SlAction::StartService => "启动 SnowLuma 服务".to_owned(),
         SlAction::StopService => "停止 SnowLuma 服务".to_owned(),
@@ -424,7 +483,7 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
             format!("回滚到上一版本（当前可回滚：{prev}）")
         }
         SlAction::TestConnection => {
-            if state.sl_wizard.testing {
+            if w.testing {
                 "正在测试 OneBot 连接…".to_owned()
             } else {
                 "测试 OneBot 连接（get_login_info）".to_owned()
@@ -432,23 +491,31 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
         }
         SlAction::Refresh => "刷新状态与运行日志".to_owned(),
         SlAction::ToggleUninstall => {
-            if state.sl_wizard.uninstall_open {
+            if w.uninstall_open {
                 "收起卸载选项".to_owned()
             } else {
                 "卸载 SnowLuma…".to_owned()
             }
         }
         SlAction::ConfirmUninstall => "【确认执行卸载】".to_owned(),
-        SlAction::OpenWizard => "进入完整 7 步图形化部署向导".to_owned(),
-        SlAction::BackPanel => "返回部署管理面板".to_owned(),
-        SlAction::GotoChannels => "返回渠道列表并查看新渠道".to_owned(),
+        SlAction::OpenWizard => "进入部署向导（安装 / 重新配置）".to_owned(),
+        SlAction::BackPanel => "部署管理面板（启停 / 升级 / 卸载）".to_owned(),
+        SlAction::BackToModes => "返回接入方式选择".to_owned(),
+        SlAction::GotoChannels => "完成，返回渠道列表".to_owned(),
         SlAction::CopyPassword => {
-            let label = if state.sl_wizard.show_password {
-                "隐藏初始密码并复制到剪贴板"
+            if w.show_password {
+                "隐藏 WebUI 初始密码".to_owned()
             } else {
-                "显示初始密码并复制到剪贴板"
-            };
-            label.to_owned()
+                "显示并复制 WebUI 初始密码".to_owned()
+            }
+        }
+        SlAction::CopyWebuiUrl => "复制 WebUI 地址到剪贴板".to_owned(),
+        SlAction::ToggleAdvanced => {
+            if w.advanced_expanded {
+                "收起高级选项（端口 / 版本 / 镜像 / 令牌等）".to_owned()
+            } else {
+                "高级选项（端口 / 版本 / 镜像 / 令牌等，一般不用改）".to_owned()
+            }
         }
     }
 }
@@ -457,7 +524,7 @@ pub(crate) fn open_wizard(settings: &mut SettingsDialog, client: Option<&DaemonC
     settings.channels.screen = ChannelsScreen::Deploy;
     let w = &mut settings.channels.sl_wizard;
     w.panel_mode = false;
-    w.step = step.clamp(1, 7);
+    w.step = step.clamp(1, LAST_STEP);
     w.cursor = 0;
     w.text_editing = false;
     w.notice = None;
@@ -481,68 +548,68 @@ pub(crate) fn open_panel(settings: &mut SettingsDialog, client: Option<&DaemonCl
     refresh_background(settings, client, true);
 }
 
-pub(crate) fn initial_step1_fields(status: &Value) -> Vec<FormField> {
-    build_fields_for_step(1, status, &[], &std::collections::HashMap::new())
+pub(crate) fn initial_step1_fields(
+    status: &Value,
+    cache: &HashMap<String, String>,
+) -> Vec<FormField> {
+    build_fields_for_step(1, status, &[], cache)
 }
 
 pub(crate) fn apply_form_snapshot_to_next_step(state: &mut ChannelsState, next_step: u8) {
     let prev = state.sl_wizard.fields.clone();
-    state.sl_wizard.step = next_step;
+    state.sl_wizard.step = next_step.clamp(1, LAST_STEP);
     state.sl_wizard.cursor = 0;
     state.sl_wizard.text_editing = false;
-    let fields = build_fields_for_step(
-        next_step,
+    state.sl_wizard.fields = build_fields_for_step(
+        state.sl_wizard.step,
         &state.deploy_status,
         &prev,
         &state.sl_wizard.field_cache,
     );
-    state.sl_wizard.fields = fields;
 }
 
 pub(crate) fn validate_step(state: &ChannelsState, step: u8) -> Result<(), String> {
+    if step != 1 {
+        return Ok(());
+    }
     let fields = &state.sl_wizard.fields;
     let port_ok = |key: &str| {
         let v = fv(fields, key).trim();
         v.is_empty() || v.parse::<u16>().is_ok()
     };
-    if step <= 1 && (!port_ok("webui_port") || !port_ok("http_port") || !port_ok("ws_port")) {
-        return Err("端口必须是 0~65535 的整数（0 表示自动选择）".to_owned());
+    if !port_ok("webui_port") || !port_ok("http_port") || !port_ok("ws_port") {
+        return Err("端口必须是 0~65535 的整数（展开高级选项修改，或留默认）".to_owned());
     }
-    if step == 2 {
-        if !fbool(fields, "accept_eula") || !fbool(fields, "accept_privacy") {
-            return Err(
-                "请先阅读并同意 SnowLuma《最终用户许可协议》(EULA) 与《隐私政策》（选中该行按 ←→ 切换为 true）"
-                    .to_owned(),
-            );
-        }
-        let method = fv(fields, "method");
-        let native_supported = state
-            .deploy_status
-            .pointer("/platform/nativeSupported")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if method == "native" && !native_supported && fv(fields, "local_package").trim().is_empty()
-        {
-            return Err(
-                "当前平台暂不支持原生发行包下载；请选择 docker 部署方式或填写本地离线安装包路径"
-                    .to_owned(),
-            );
-        }
+    if !fbool(fields, "accept_consent") {
+        return Err(
+            "请先勾选同意 SnowLuma《最终用户许可协议》与《隐私政策》（许可协议行按 Enter）"
+                .to_owned(),
+        );
     }
-    if step == 3 {
-        let cid = fv(fields, "channel_id").trim();
-        if !blora_types::channels::valid_channel_id(cid) {
-            return Err("渠道 ID 只能包含字母、数字、-、_（1~64 位）".to_owned());
-        }
-        let token = fv(fields, "token").trim();
-        if !token.is_empty() && token.chars().count() < 16 {
-            return Err("accessToken 长度至少 16 个字符（或留空自动生成）".to_owned());
-        }
-        if (fv(fields, "dm_policy") == "open" || fv(fields, "group_policy") == "open")
-            && !fbool(fields, "allow_all_users")
-        {
-            return Err("策略设为 open 时必须将「允许所有人」设为 true".to_owned());
-        }
+    let method = fv(fields, "method");
+    let native_supported = state
+        .deploy_status
+        .pointer("/platform/nativeSupported")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if method == "native" && !native_supported && fv(fields, "local_package").trim().is_empty() {
+        return Err(
+            "当前平台不支持原生发行包；请在高级选项将「部署方式」切换为 docker 或填写离线安装包"
+                .to_owned(),
+        );
+    }
+    let cid = fv(fields, "channel_id").trim();
+    if !cid.is_empty() && !blora_types::channels::valid_channel_id(cid) {
+        return Err("渠道 ID 只能包含字母、数字、-、_（1~64 位）".to_owned());
+    }
+    let token = fv(fields, "token").trim();
+    if !token.is_empty() && token.chars().count() < 16 {
+        return Err("accessToken 长度至少 16 个字符（或留空自动生成）".to_owned());
+    }
+    if (fv(fields, "dm_policy") == "open" || fv(fields, "group_policy") == "open")
+        && !fbool(fields, "allow_all_users")
+    {
+        return Err("高级选项中私聊/群聊策略设为 open 时，须将「允许所有人」设为 true".to_owned());
     }
     Ok(())
 }
@@ -576,6 +643,7 @@ pub(crate) fn build_install_body(state: &ChannelsState) -> Value {
             m
         }
     };
+    let consent = bool_v("accept_consent", false);
     let opt_of = |key: &str| opt_str(&lookup(key));
     json!({
         "method": if lookup("method").is_empty() { "native".to_owned() } else { lookup("method") },
@@ -583,8 +651,8 @@ pub(crate) fn build_install_body(state: &ChannelsState) -> Value {
         "version": opt_of("version"),
         "mirror": opt_of("mirror"),
         "localPackage": opt_of("local_package"),
-        "acceptEula": bool_v("accept_eula", false),
-        "acceptPrivacy": bool_v("accept_privacy", false),
+        "acceptEula": consent,
+        "acceptPrivacy": consent,
         "mode": mode,
         "token": opt_of("token"),
         "channelId": if lookup("channel_id").is_empty() { "snowluma-main".to_owned() } else { lookup("channel_id") },
@@ -656,6 +724,14 @@ fn require_client_ref(
 }
 
 fn submit_deploy(settings: &mut SettingsDialog, client: Option<&DaemonClient>, upgrade: bool) {
+    if !upgrade {
+        if let Err(err) = validate_step(&settings.channels, 1) {
+            focus_consent_if_needed(settings, &err);
+            settings.channels.sl_wizard.notice = Some((err.clone(), true));
+            settings.channels.status = err.clone();
+            return;
+        }
+    }
     let Some(client) = require_client_ref(settings, client) else {
         return;
     };
@@ -673,10 +749,11 @@ fn submit_deploy(settings: &mut SettingsDialog, client: Option<&DaemonClient>, u
     };
     let dialog = &mut settings.channels;
     dialog.sl_wizard.panel_mode = false;
-    dialog.sl_wizard.step = 4;
+    dialog.sl_wizard.step = 2;
     dialog.sl_wizard.cursor = 0;
     dialog.sl_wizard.text_editing = false;
     dialog.sl_wizard.notice = None;
+    dialog.sl_wizard.fields.clear();
     dialog.sl_wizard.job = json!({
         "id": "", "state": "running", "stage": "prepare", "progress": 1,
         "message": "正在提交部署任务…"
@@ -696,6 +773,36 @@ fn submit_deploy(settings: &mut SettingsDialog, client: Option<&DaemonClient>, u
     });
 }
 
+fn focus_consent_if_needed(settings: &mut SettingsDialog, err: &str) {
+    if !err.contains("许可协议") {
+        return;
+    }
+    let rows_list = rows(&settings.channels);
+    for (ri, row) in rows_list.iter().enumerate() {
+        if let SlRow::Field(fi) = row
+            && settings
+                .channels
+                .sl_wizard
+                .fields
+                .get(*fi)
+                .is_some_and(|f| f.key == "accept_consent")
+        {
+            settings.channels.sl_wizard.cursor = ri;
+            break;
+        }
+    }
+}
+
+fn back_to_modes(settings: &mut SettingsDialog, client: Option<&DaemonClient>) {
+    let _ = client;
+    cache_fields(&mut settings.channels);
+    let d = &mut settings.channels;
+    d.sl_wizard.text_editing = false;
+    d.sl_wizard.panel_mode = false;
+    d.screen = ChannelsScreen::SnowlumaMode;
+    d.status = "SnowLuma · ↑↓ 选择接入方式 · Enter 进入 · c 切换许可协议同意 · Esc 返回".to_owned();
+}
+
 fn execute_action(
     settings: &mut SettingsDialog,
     action: SlAction,
@@ -704,40 +811,27 @@ fn execute_action(
 ) {
     // Operate directly on settings.channels to avoid overlapping &mut SettingsDialog borrows.
     match action {
-        SlAction::Next => {
-            let step = settings.channels.sl_wizard.step;
-            if step == 3 {
-                if let Err(err) = validate_step(&settings.channels, 3) {
-                    settings.channels.sl_wizard.notice = Some((err.clone(), true));
-                    settings.channels.status = err.clone();
-                    *status = err;
-                    return;
-                }
+        SlAction::Next => match settings.channels.sl_wizard.step {
+            1 => {
                 submit_deploy(settings, client, false);
-                return;
             }
-            if step <= 3
-                && let Err(err) = validate_step(&settings.channels, step)
-            {
-                settings.channels.sl_wizard.notice = Some((err.clone(), true));
-                settings.channels.status = err.clone();
-                *status = err;
-                return;
+            2 => {
+                let running = settings
+                    .channels
+                    .sl_wizard
+                    .job
+                    .get("state")
+                    .and_then(Value::as_str)
+                    == Some("running");
+                if !running {
+                    submit_deploy(settings, client, false);
+                }
             }
-            let next = (step + 1).min(7);
-            apply_form_snapshot_to_next_step(&mut settings.channels, next);
-            cache_fields(&mut settings.channels);
-            settings.channels.sl_wizard.notice = None;
-            if next == 5 || next == 6 {
-                refresh_background(settings, client, true);
-            }
-            settings.channels.status =
-                format!("第 {next}/7 步 · {}", STEP_TITLES[(next - 1) as usize]);
-            *status = settings.channels.status.clone();
-        }
+            _ => execute_action(settings, SlAction::GotoChannels, client, status),
+        },
         SlAction::Prev => {
             let step = settings.channels.sl_wizard.step;
-            if step == 4 {
+            if step == 2 {
                 let running = settings
                     .channels
                     .sl_wizard
@@ -747,7 +841,7 @@ fn execute_action(
                     == Some("running");
                 if running {
                     settings.channels.sl_wizard.notice = Some((
-                        "任务进行中，请先「取消当前部署任务」后再返回".to_owned(),
+                        "任务进行中，请先取消当前部署任务再返回修改".to_owned(),
                         true,
                     ));
                     settings.channels.status = "任务进行中，请先取消任务".to_owned();
@@ -760,12 +854,22 @@ fn execute_action(
                 apply_form_snapshot_to_next_step(&mut settings.channels, step - 1);
                 settings.channels.sl_wizard.notice = None;
             }
-            settings.channels.status = format!(
-                "第 {} 步 · {}",
-                settings.channels.sl_wizard.step,
-                STEP_TITLES[(settings.channels.sl_wizard.step - 1) as usize]
-            );
-            *status = settings.channels.status.clone();
+            let s = &mut settings.channels;
+            s.status = if s.sl_wizard.step == 1 {
+                "第 1/3 步 · 安装设置（默认仅需同意许可协议即可一键部署）".to_owned()
+            } else {
+                format!(
+                    "第 {}/3 步 · {}",
+                    s.sl_wizard.step,
+                    STEP_TITLES[(s.sl_wizard.step - 1) as usize]
+                )
+            };
+            *status = s.status.clone();
+        }
+        SlAction::ToggleAdvanced => {
+            let w = &mut settings.channels.sl_wizard;
+            w.advanced_expanded = !w.advanced_expanded;
+            w.text_editing = false;
         }
         SlAction::CancelJob => {
             let id = settings
@@ -899,6 +1003,10 @@ fn execute_action(
         SlAction::BackPanel => {
             open_panel(settings, client);
         }
+        SlAction::BackToModes => {
+            back_to_modes(settings, client);
+            *status = settings.channels.status.clone();
+        }
         SlAction::GotoChannels => {
             let d = &mut settings.channels;
             d.screen = ChannelsScreen::List;
@@ -926,7 +1034,54 @@ fn execute_action(
             d.status = msg.clone();
             *status = msg;
         }
+        SlAction::CopyWebuiUrl => {
+            let url = settings
+                .channels
+                .deploy_status
+                .get("webuiUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let msg = if url.is_empty() {
+                "暂无 WebUI 地址".to_owned()
+            } else {
+                crate::copy_text_to_clipboard(&url)
+            };
+            settings.channels.status = msg.clone();
+            *status = msg;
+        }
     }
+}
+
+fn cursor_field_index(state: &ChannelsState) -> Option<usize> {
+    let w = &state.sl_wizard;
+    match rows(state).get(w.cursor).copied() {
+        Some(SlRow::Field(fi)) if fi < w.fields.len() => Some(fi),
+        _ => None,
+    }
+}
+
+pub(crate) fn trigger_primary(
+    settings: &mut SettingsDialog,
+    client: Option<&DaemonClient>,
+    status: &mut String,
+) {
+    if settings.channels.sl_wizard.text_editing {
+        settings.channels.sl_wizard.text_editing = false;
+        cache_fields(&mut settings.channels);
+        settings.channels.status = "已确认输入".to_owned();
+        *status = settings.channels.status.clone();
+        return;
+    }
+    let action = if settings.channels.sl_wizard.panel_mode {
+        SlAction::OpenWizard
+    } else {
+        match settings.channels.sl_wizard.step {
+            3 => SlAction::GotoChannels,
+            _ => SlAction::Next,
+        }
+    };
+    execute_action(settings, action, client, status);
 }
 
 pub(crate) fn handle_deploy_key(
@@ -937,21 +1092,30 @@ pub(crate) fn handle_deploy_key(
 ) -> ChannelsInputOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if settings.channels.sl_wizard.text_editing {
-        let w = &mut settings.channels.sl_wizard;
-        let idx = w.cursor.min(w.fields.len().saturating_sub(1));
+        let Some(idx) = cursor_field_index(&settings.channels) else {
+            settings.channels.sl_wizard.text_editing = false;
+            return ChannelsInputOutcome::Consumed;
+        };
         match key.code {
             KeyCode::Enter | KeyCode::Esc => {
-                w.text_editing = false;
+                settings.channels.sl_wizard.text_editing = false;
+                settings.channels.sl_wizard.notice = None;
                 cache_fields(&mut settings.channels);
             }
             KeyCode::Backspace => {
-                if let Some(f) = w.fields.get_mut(idx) {
+                if let Some(f) = settings.channels.sl_wizard.fields.get_mut(idx) {
                     f.value.pop();
                 }
             }
+            KeyCode::Char('s' | 'S') if ctrl => {
+                settings.channels.sl_wizard.text_editing = false;
+                cache_fields(&mut settings.channels);
+                execute_action(settings, SlAction::Next, client, status);
+                return ChannelsInputOutcome::Consumed;
+            }
             KeyCode::Char('v' | 'V') if ctrl => {
                 if let Some(text) = crate::read_clipboard_text()
-                    && let Some(f) = w.fields.get_mut(idx)
+                    && let Some(f) = settings.channels.sl_wizard.fields.get_mut(idx)
                 {
                     for ch in text.chars() {
                         if ch != '\n' && ch != '\r' {
@@ -965,13 +1129,13 @@ pub(crate) fn handle_deploy_key(
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if let Some(f) = w.fields.get_mut(idx) {
+                if let Some(f) = settings.channels.sl_wizard.fields.get_mut(idx) {
                     f.value.push(ch);
                 }
             }
             _ => {}
         }
-        settings.channels.status = "输入中 · Enter/Esc 确认输入".to_owned();
+        settings.channels.status = "输入中 · Enter/Esc 确认输入 · Ctrl+S 确认并一键部署".to_owned();
         *status = settings.channels.status.clone();
         return ChannelsInputOutcome::Consumed;
     }
@@ -992,13 +1156,34 @@ pub(crate) fn handle_deploy_key(
         KeyCode::Down => {
             settings.channels.sl_wizard.cursor = (cur + 1).min(rows_list.len().saturating_sub(1));
         }
+        KeyCode::Tab => {
+            if !panel && settings.channels.sl_wizard.step == 1 {
+                if let Some(next_idx) = rows_list
+                    .iter()
+                    .position(|r| matches!(r, SlRow::Action(SlAction::Next)))
+                {
+                    settings.channels.sl_wizard.cursor = if cur == next_idx { 0 } else { next_idx };
+                }
+            }
+        }
         KeyCode::Left | KeyCode::Right => {
             let forward = key.code == KeyCode::Right;
-            if let Some(SlRow::Field(fi)) = rows_list.get(cur).copied() {
-                if let Some(f) = settings.channels.sl_wizard.fields.get_mut(fi) {
-                    cycle_field(f, forward);
-                    cache_fields(&mut settings.channels);
-                }
+            if let Some(SlRow::Field(fi)) = rows_list.get(cur).copied()
+                && let Some(f) = settings.channels.sl_wizard.fields.get_mut(fi)
+            {
+                cycle_field(f, forward);
+                settings.channels.sl_wizard.notice = None;
+                cache_fields(&mut settings.channels);
+            }
+        }
+        KeyCode::Char(' ') if !panel => {
+            if let Some(SlRow::Field(fi)) = rows_list.get(cur).copied()
+                && let Some(f) = settings.channels.sl_wizard.fields.get_mut(fi)
+                && !choices_for_key(&f.key).is_empty()
+            {
+                cycle_field(f, true);
+                settings.channels.sl_wizard.notice = None;
+                cache_fields(&mut settings.channels);
             }
         }
         KeyCode::Enter => match rows_list.get(cur).copied() {
@@ -1011,6 +1196,7 @@ pub(crate) fn handle_deploy_key(
                         *status = settings.channels.status.clone();
                     } else {
                         cycle_field(f, true);
+                        w.notice = None;
                         cache_fields(&mut settings.channels);
                     }
                 }
@@ -1021,23 +1207,54 @@ pub(crate) fn handle_deploy_key(
             None => {}
         },
         KeyCode::Esc => {
-            if settings.channels.sl_wizard.panel_mode {
+            if panel {
                 if settings.channels.sl_wizard.uninstall_open {
                     settings.channels.sl_wizard.uninstall_open = false;
                     return ChannelsInputOutcome::Consumed;
                 }
                 return step_back(&mut settings.channels);
-            } else {
-                let step = settings.channels.sl_wizard.step;
-                if step == 1 {
-                    open_panel(settings, client);
-                } else {
-                    execute_action(settings, SlAction::Prev, client, status);
+            }
+            match settings.channels.sl_wizard.step {
+                1 => back_to_modes(settings, client),
+                2 => {
+                    let running = settings
+                        .channels
+                        .sl_wizard
+                        .job
+                        .get("state")
+                        .and_then(Value::as_str)
+                        == Some("running");
+                    if running {
+                        open_panel(settings, client);
+                    } else {
+                        execute_action(settings, SlAction::Prev, client, status);
+                    }
                 }
+                _ => execute_action(settings, SlAction::GotoChannels, client, status),
             }
         }
+        _ if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) && !panel => {
+            execute_action(settings, SlAction::Next, client, status)
+        }
         _ if plain_char(key, 'n') && !panel => {
-            execute_action(settings, SlAction::Next, settings_client(client), status)
+            execute_action(settings, SlAction::Next, client, status)
+        }
+        _ if plain_char(key, 'c') && !panel && settings.channels.sl_wizard.step == 1 => {
+            if let Some(f) = settings
+                .channels
+                .sl_wizard
+                .fields
+                .iter_mut()
+                .find(|f| f.key == "accept_consent")
+            {
+                f.value = if f.value == "true" {
+                    "false".into()
+                } else {
+                    "true".into()
+                };
+                settings.channels.sl_wizard.notice = None;
+                cache_fields(&mut settings.channels);
+            }
         }
         _ if plain_char(key, 'r') => execute_action(settings, SlAction::Refresh, client, status),
         _ if plain_char(key, 'u') && panel => {
@@ -1046,18 +1263,12 @@ pub(crate) fn handle_deploy_key(
         _ if plain_char(key, 'p') => {
             execute_action(settings, SlAction::CopyPassword, client, status)
         }
-        _ if plain_char(key, 't') => {
+        _ if plain_char(key, 't') && (panel || settings.channels.sl_wizard.step == LAST_STEP) => {
             execute_action(settings, SlAction::TestConnection, client, status)
         }
         _ => {}
     }
     ChannelsInputOutcome::Consumed
-}
-
-fn settings_client<'a>(
-    c: Option<&'a crate::daemon_client::DaemonClient>,
-) -> Option<&'a crate::daemon_client::DaemonClient> {
-    c
 }
 
 fn cycle_field(field: &mut FormField, forward: bool) {
@@ -1078,12 +1289,14 @@ fn cycle_field(field: &mut FormField, forward: bool) {
 }
 
 pub(crate) fn paste_text(dialog: &mut ChannelsState, text: &str) {
+    let Some(idx) = cursor_field_index(dialog) else {
+        return;
+    };
     let w = &mut dialog.sl_wizard;
-    w.text_editing = true;
-    let idx = w.cursor.min(w.fields.len().saturating_sub(1));
     if let Some(f) = w.fields.get_mut(idx)
         && choices_for_key(&f.key).is_empty()
     {
+        w.text_editing = true;
         for ch in text.chars() {
             if ch != '\r' && ch != '\n' {
                 f.value.push(ch);
@@ -1102,7 +1315,6 @@ pub(crate) fn handle_pointer_row(
     let Some(row) = rows_list.get(index).copied() else {
         return;
     };
-    let already = settings.channels.sl_wizard.cursor == index;
     settings.channels.sl_wizard.cursor = index;
     match row {
         SlRow::Action(action) => execute_action(settings, action, client, status),
@@ -1110,11 +1322,7 @@ pub(crate) fn handle_pointer_row(
             let w = &mut settings.channels.sl_wizard;
             if let Some(f) = w.fields.get_mut(fi) {
                 if choices_for_key(&f.key).is_empty() {
-                    if already {
-                        w.text_editing = true;
-                    } else {
-                        w.text_editing = true;
-                    }
+                    w.text_editing = true;
                 } else {
                     cycle_field(f, true);
                     cache_fields(&mut settings.channels);
@@ -1130,14 +1338,9 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
         JobOutcome::DeployStatus(result) => {
             dialog.loading = false;
             if let Ok(value) = result {
-                let was_step = dialog.sl_wizard.step;
                 dialog.deploy_status = value.clone();
-                if dialog.sl_wizard.panel_mode
-                    && value.get("installed").and_then(Value::as_bool) != Some(true)
-                    && was_step == 1
-                {
-                    // Keep cursor bounded in panel.
-                    dialog.sl_wizard.cursor = dialog.sl_wizard.cursor.min(8);
+                if dialog.sl_wizard.panel_mode && dialog.sl_wizard.cursor >= rows(dialog).len() {
+                    dialog.sl_wizard.cursor = rows(dialog).len().saturating_sub(1);
                 }
             }
             true
@@ -1178,8 +1381,12 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                                     obj.insert("webuiPassword".to_owned(), json!(pwd));
                                 }
                             }
-                            if dialog.sl_wizard.step == 4 {
-                                apply_form_snapshot_to_next_step(dialog, 5);
+                            if let Some(obj) = dialog.deploy_status.as_object_mut() {
+                                obj.insert("installed".to_owned(), json!(true));
+                            }
+                            if dialog.sl_wizard.step == 2 {
+                                apply_form_snapshot_to_next_step(dialog, 3);
+                                dialog.sl_wizard.last_poll = None; // 立即触发状态刷新
                             }
                             dialog.status = value
                                 .get("message")
@@ -1195,6 +1402,7 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                                 .to_owned();
                             dialog.sl_wizard.notice = Some((msg.clone(), true));
                             dialog.status = msg;
+                            dialog.sl_wizard.cursor = 0;
                         } else {
                             dialog.status = format!(
                                 "{} · {}%",
@@ -1295,14 +1503,15 @@ pub(crate) fn service_tick(
             JobOutcome::DeployLogs(client.snowluma_deploy_logs(40).map_err(|e| e.to_string()))
         });
     } else {
-        let need_status = dialog.sl_wizard.panel_mode || dialog.sl_wizard.step >= 4;
+        let step = dialog.sl_wizard.step;
+        let need_status = dialog.sl_wizard.panel_mode || step >= 2;
         if need_status {
             let c = client.clone();
             spawn_job(dialog, client, JobKey::Deploy, move |_| {
                 JobOutcome::DeployStatus(c.snowluma_deploy_status().map_err(|e| e.to_string()))
             });
         }
-        if dialog.sl_wizard.step == 5 || dialog.sl_wizard.panel_mode {
+        if step >= 2 || dialog.sl_wizard.panel_mode {
             let c2 = client.clone();
             spawn_job(dialog, &c2.clone(), JobKey::DeployLogs, move |_| {
                 JobOutcome::DeployLogs(c2.snowluma_deploy_logs(40).map_err(|e| e.to_string()))
@@ -1349,8 +1558,34 @@ mod tests {
         out
     }
 
+    fn press(settings: &mut SettingsDialog, code: KeyCode, mods: KeyModifiers) -> String {
+        let mut status = String::new();
+        handle_deploy_key(settings, KeyEvent::new(code, mods), None, &mut status);
+        status
+    }
+
+    fn move_to_action(settings: &mut SettingsDialog, target: SlAction) {
+        let pos = rows(&settings.channels)
+            .iter()
+            .position(|r| matches!(r, SlRow::Action(a) if *a == target))
+            .unwrap();
+        settings.channels.sl_wizard.cursor = pos;
+    }
+
+    fn set_field(settings: &mut SettingsDialog, key: &str, value: &str) {
+        let f = settings
+            .channels
+            .sl_wizard
+            .fields
+            .iter_mut()
+            .find(|f| f.key == key)
+            .unwrap();
+        f.value = value.to_owned();
+        cache_fields(&mut settings.channels);
+    }
+
     #[test]
-    fn snowluma_seven_step_wizard_guards_steps_and_builds_payload() {
+    fn snowluma_three_step_wizard_simple_defaults_and_advanced_payload() {
         let mut settings = SettingsDialog::default();
         settings.page = crate::settings::CHANNELS_SETTINGS_PAGE;
         settings.channels.screen = ChannelsScreen::Deploy;
@@ -1361,177 +1596,118 @@ mod tests {
             "docker": { "available": true },
             "webuiPort": 5099, "httpPort": 3000, "wsPort": 3001,
             "webuiUrl": "http://127.0.0.1:5099",
-            "webuiPassword": "BaAbcdefgh123#xyz",
+            "webuiPassword": "init-pass",
         });
 
-        // Open step 1 and set custom ports.
         open_wizard(&mut settings, None, 1);
-        settings.channels.sl_wizard.fields[0].value = "15200".to_owned();
-        settings.channels.sl_wizard.fields[1].value = "13200".to_owned();
-        settings.channels.sl_wizard.fields[2].value = "13001".to_owned();
+        // 默认只显示 2 个常用字段 + 高级开关 + 部署/返回两个按钮
+        let default_rows = rows(&settings.channels);
+        assert_eq!(default_rows.len(), 5);
+        assert_eq!(
+            default_rows
+                .iter()
+                .filter(|r| matches!(r, SlRow::Field(_)))
+                .count(),
+            2
+        );
+        assert!(
+            settings
+                .channels
+                .sl_wizard
+                .fields
+                .iter()
+                .any(|f| f.advanced)
+        );
 
-        let mut status = String::new();
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
+        // 未同意许可协议时一键部署被拦截，并自动聚焦到许可协议行
+        settings.channels.sl_wizard.cursor = 0;
+        press(&mut settings, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(settings.channels.sl_wizard.step, 1);
+        let notice = settings.channels.sl_wizard.notice.clone().unwrap().0;
+        assert!(notice.contains("许可协议"));
+        assert_eq!(
+            cursor_field_index(&settings.channels)
+                .map(|i| settings.channels.sl_wizard.fields[i].key.clone()),
+            Some("accept_consent".to_owned())
         );
-        // Enter on field toggles editing; confirm it.
-        assert!(settings.channels.sl_wizard.text_editing);
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
+
+        // Enter 一次即可同意协议（同时授权 EULA 与隐私政策）
+        press(&mut settings, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fbool(&settings.channels.sl_wizard.fields, "accept_consent"));
         assert!(!settings.channels.sl_wizard.text_editing);
 
-        // Advance via action Next by placing cursor on action row.
-        let next_idx = rows(&settings.channels)
-            .iter()
-            .position(|r| matches!(r, SlRow::Action(SlAction::Next)))
-            .unwrap();
-        settings.channels.sl_wizard.cursor = next_idx;
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
-        assert_eq!(settings.channels.sl_wizard.step, 2);
+        // 展开高级选项并自定义端口与模式
+        move_to_action(&mut settings, SlAction::ToggleAdvanced);
+        press(&mut settings, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(settings.channels.sl_wizard.advanced_expanded);
+        set_field(&mut settings, "webui_port", "15200");
+        set_field(&mut settings, "http_port", "13200");
+        set_field(&mut settings, "ws_port", "13001");
+        set_field(&mut settings, "snowluma_mode", "http-webhook");
 
-        // Without consent, Next is blocked with notice.
-        let next_idx = rows(&settings.channels)
-            .iter()
-            .position(|r| matches!(r, SlRow::Action(SlAction::Next)))
-            .unwrap();
-        settings.channels.sl_wizard.cursor = next_idx;
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
-        assert_eq!(settings.channels.sl_wizard.step, 2);
-        assert!(settings.channels.sl_wizard.notice.is_some());
-
-        // Enable EULA and privacy via ←→.
-        let eula_idx = settings
-            .channels
-            .sl_wizard
-            .fields
-            .iter()
-            .position(|f| f.key == "accept_eula")
-            .unwrap();
-        let privacy_idx = settings
-            .channels
-            .sl_wizard
-            .fields
-            .iter()
-            .position(|f| f.key == "accept_privacy")
-            .unwrap();
-        settings.channels.sl_wizard.cursor = eula_idx;
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
-        settings.channels.sl_wizard.cursor = privacy_idx;
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
-
-        // Advance to step 3.
-        settings.channels.sl_wizard.cursor = rows(&settings.channels)
-            .iter()
-            .position(|r| matches!(r, SlRow::Action(SlAction::Next)))
-            .unwrap();
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
-        assert_eq!(settings.channels.sl_wizard.step, 3);
-
-        // Set mode=http-webhook and channel ID.
-        let mode_idx = settings
-            .channels
-            .sl_wizard
-            .fields
-            .iter()
-            .position(|f| f.key == "snowluma_mode")
-            .unwrap();
-        settings.channels.sl_wizard.fields[mode_idx].value = "http-webhook".to_owned();
-        let cid_idx = settings
-            .channels
-            .sl_wizard
-            .fields
-            .iter()
-            .position(|f| f.key == "channel_id")
-            .unwrap();
-        settings.channels.sl_wizard.fields[cid_idx].value = "tui-sl-e2e".to_owned();
-        cache_fields(&mut settings.channels);
-
+        assert!(validate_step(&settings.channels, 1).is_ok());
         let body = build_install_body(&settings.channels);
         assert_eq!(body["mode"], "http-webhook");
-        assert_eq!(body["channelId"], "tui-sl-e2e");
         assert_eq!(body["webuiPort"], 15200);
         assert_eq!(body["httpPort"], 13200);
         assert_eq!(body["wsPort"], 13001);
         assert_eq!(body["acceptEula"], true);
         assert_eq!(body["acceptPrivacy"], true);
 
-        // Simulate job submitted then completed -> step 4 advances automatically to step 5.
+        // 模拟进入第 2 步安装中（使用星动画、无盲文转圈符）
         let dialog = &mut settings.channels;
-        dialog.sl_wizard.job = json!({ "id": "job-1", "state": "running", "progress": 45, "stage": "extracting", "message": "解压中" });
-        dialog.sl_wizard.step = 4;
+        dialog.sl_wizard.step = 2;
+        dialog.sl_wizard.fields.clear();
+        dialog.sl_wizard.cursor = 0;
+        dialog.sl_wizard.notice = None;
+        dialog.sl_wizard.job = json!({
+            "id": "job-1", "state": "running", "progress": 45, "stage": "extracting", "message": "解压中"
+        });
+        let rendered_installing = render_sl_text(&settings, 3);
+        let compact: String = rendered_installing.chars().filter(|c| *c != ' ').collect();
+        assert!(compact.contains("下载安装") && compact.contains("解压安装"));
+        assert!(!rendered_installing.contains('⠋') && !rendered_installing.contains('⣿'));
+        assert!(rendered_installing.contains(crate::view::spinner(3)));
+
+        // 完成后自动进入第 3 步（合并 WebUI 就绪、QQ 接入与完成信息）
         apply_job_outcome(
-            dialog,
+            &mut settings.channels,
             &JobOutcome::DeployJob {
                 result: Ok(json!({
                     "id": "job-1", "state": "completed", "progress": 100,
                     "message": "SnowLuma 部署完成",
-                    "detail": { "webuiPassword": "BaAbcdefgh123#xyz" }
+                    "detail": { "webuiPassword": "new-secret-pass" }
                 })),
                 submit: false,
             },
         );
-        assert_eq!(dialog.sl_wizard.step, 5);
-        assert_eq!(dialog.deploy_status["webuiPassword"], "BaAbcdefgh123#xyz");
+        assert_eq!(settings.channels.sl_wizard.step, 3);
+        assert_eq!(
+            settings.channels.deploy_status["webuiPassword"],
+            "new-secret-pass"
+        );
+        assert!(settings.channels.sl_wizard.fields.is_empty());
+        let rendered_done = render_sl_text(&settings, 4);
+        assert!(rendered_done.contains("WebUI") && rendered_done.contains("QQ"));
+        assert!(!rendered_done.contains('⠋'));
 
-        // Step 6 & 7 & panel render checks with star spinner and zero braille.
-        for step in 1u8..=7 {
-            let status_for_fields = settings.channels.deploy_status.clone();
-            let cache = settings.channels.sl_wizard.field_cache.clone();
-            let fields = build_fields_for_step(step, &status_for_fields, &[], &cache);
-            let dialog = &mut settings.channels;
-            dialog.sl_wizard.panel_mode = false;
-            dialog.sl_wizard.step = step;
-            dialog.sl_wizard.fields = fields;
-            dialog.sl_wizard.job = if step == 7 {
-                json!({"state": "completed", "progress": 100})
-            } else {
-                json!({ "state": "running", "progress": 30, "message": "下载中", "stage": "downloading" })
-            };
-            let rendered = render_sl_text(&settings, 3);
-            assert!(
-                !rendered.contains('⠋') && !rendered.contains('⣿'),
-                "step {step} has no braille"
-            );
-        }
+        // Tab 在第 1 步可直接跳到部署按钮；Esc 返回接入方式选择
+        open_wizard(&mut settings, None, 1);
+        press(&mut settings, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(
+            rows(&settings.channels)[settings.channels.sl_wizard.cursor],
+            SlRow::Action(SlAction::Next)
+        ));
+        press(&mut settings, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(settings.channels.screen, ChannelsScreen::SnowlumaMode);
+
         open_panel(&mut settings, None);
         let rendered_panel = render_sl_text(&settings, 4);
         assert!(rendered_panel.contains("SnowLuma"));
     }
 
     #[test]
-    fn snowluma_entry_from_add_platform_opens_wizard_and_panel() {
+    fn snowluma_entry_mode_screen_consent_and_panel_navigation() {
         use crate::channels_wizard::{ChannelsRow, handle_channels_key, handle_channels_pointer};
         use crate::view::Hit;
         let mut settings = SettingsDialog::default();
@@ -1539,7 +1715,7 @@ mod tests {
         settings.channels.initialized = true;
         let mut status = String::new();
 
-        // List -> press 'a' -> AddPlatform (SnowLuma index = 5).
+        // List -> 'a' -> AddPlatform -> SnowLuma (index 5)
         handle_channels_key(
             &mut settings,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -1556,7 +1732,15 @@ mod tests {
         );
         assert_eq!(settings.channels.screen, ChannelsScreen::SnowlumaMode);
 
-        // Press Enter on first option (full deploy wizard).
+        // c 键切换协议同意（此前提示存在但按键失效），进入部署向导后自动带入
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            None,
+            &mut status,
+        );
+        assert!(settings.channels.deploy_consent);
+
         settings.channels.platform_cursor = 0;
         handle_channels_key(
             &mut settings,
@@ -1567,29 +1751,33 @@ mod tests {
         assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(!settings.channels.sl_wizard.panel_mode);
         assert_eq!(settings.channels.sl_wizard.step, 1);
+        assert!(fbool(&settings.channels.sl_wizard.fields, "accept_consent"));
 
-        // Mouse click on first field enters text editing.
+        // 连接模式是选项字段，点击第一行直接切换而不会进入文本输入
         handle_pointer_row(&mut settings, 0, None, &mut status);
-        assert!(settings.channels.sl_wizard.text_editing);
-        paste_text(&mut settings.channels, "15099");
-        handle_deploy_key(
-            &mut settings,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            None,
-            &mut status,
-        );
         assert!(!settings.channels.sl_wizard.text_editing);
 
-        // Esc returns to management panel.
+        // Esc 从第 1 步返回接入方式选择（而非突然跳到管理面板）
         handle_deploy_key(
             &mut settings,
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             None,
             &mut status,
         );
+        assert_eq!(settings.channels.screen, ChannelsScreen::SnowlumaMode);
+
+        // 第 4 个选项「管理已部署的 SnowLuma」可直接进入管理面板
+        settings.channels.platform_cursor = 3;
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut status,
+        );
+        assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(settings.channels.sl_wizard.panel_mode);
 
-        // Toggle uninstall section via action list.
+        // 卸载开关与 Esc 返回链路
         let toggle_idx = rows(&settings.channels)
             .iter()
             .position(|r| matches!(r, SlRow::Action(SlAction::ToggleUninstall)))
@@ -1602,8 +1790,6 @@ mod tests {
             &mut status,
         );
         assert!(settings.channels.sl_wizard.uninstall_open);
-
-        // Esc closes uninstall, next Esc returns to channel list.
         handle_deploy_key(
             &mut settings,
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -1619,10 +1805,11 @@ mod tests {
         );
         assert_eq!(settings.channels.screen, ChannelsScreen::List);
 
-        let _ = (
-            handle_channels_pointer,
-            Hit::SettingsTab,
-            ChannelsRow::Quick,
-        );
+        // 指针点击第 4 个选项也能打开管理面板
+        settings.channels.screen = ChannelsScreen::SnowlumaMode;
+        let hit = Hit::ChannelsSettingsRow(ChannelsRow::SnowlumaMode(3));
+        handle_channels_pointer(&mut settings, Some(&hit), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
+        assert!(settings.channels.sl_wizard.panel_mode);
     }
 }

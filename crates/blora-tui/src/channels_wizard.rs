@@ -1415,7 +1415,7 @@ fn screen_menu_len(dialog: &ChannelsState) -> usize {
         ChannelsScreen::DeleteConfirm => 2,
         ChannelsScreen::AddPlatform => SUPPORTED_PLATFORMS.len(),
         ChannelsScreen::AddFeishuMode => 2,
-        ChannelsScreen::SnowlumaMode => 3,
+        ChannelsScreen::SnowlumaMode => 4,
         ChannelsScreen::Deploy => crate::snowluma_wizard::rows(dialog).len(),
         ChannelsScreen::Edit => dialog.form_rows().len(),
         ChannelsScreen::Pairing => dialog.active_pairing_len(),
@@ -1492,9 +1492,20 @@ pub(crate) fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
             if dialog.sl_wizard.text_editing {
                 dialog.sl_wizard.text_editing = false;
             } else if !dialog.sl_wizard.panel_mode {
-                dialog.sl_wizard.panel_mode = true;
-                dialog.sl_wizard.cursor = 0;
-                dialog.sl_wizard.uninstall_open = false;
+                match dialog.sl_wizard.step {
+                    1 => {
+                        dialog.screen = ChannelsScreen::SnowlumaMode;
+                    }
+                    2 => {
+                        dialog.sl_wizard.panel_mode = true;
+                        dialog.sl_wizard.cursor = 0;
+                    }
+                    _ => {
+                        dialog.screen = ChannelsScreen::List;
+                        dialog.sl_wizard.panel_mode = true;
+                        dialog.request_list_refresh();
+                    }
+                }
             } else if dialog.sl_wizard.uninstall_open {
                 dialog.sl_wizard.uninstall_open = false;
             } else {
@@ -3170,6 +3181,7 @@ fn start_snowluma_deploy(dialog: &mut ChannelsState, client: Option<&DaemonClien
     dialog.sl_wizard.step = 1;
     dialog.sl_wizard.cursor = 0;
     dialog.sl_wizard.text_editing = false;
+    dialog.sl_wizard.advanced_expanded = false;
     dialog.sl_wizard.notice = None;
     dialog.sl_wizard.job = serde_json::Value::Null;
     dialog.sl_wizard.field_cache.clear();
@@ -3181,16 +3193,32 @@ fn start_snowluma_deploy(dialog: &mut ChannelsState, client: Option<&DaemonClien
         .sl_wizard
         .field_cache
         .insert("snowluma_mode".into(), dialog.deploy_mode.clone());
-    let status = dialog.deploy_status.clone();
-    dialog.sl_wizard.fields = crate::snowluma_wizard::initial_step1_fields(&status);
-    // Seed cached mode/flavor into step 1 fields for carry-over.
-    for f in &mut dialog.sl_wizard.fields {
-        if f.key == "method" {
-            f.value = "native".to_owned();
+    dialog.sl_wizard.field_cache.insert(
+        "accept_consent".into(),
+        if dialog.deploy_consent {
+            "true"
+        } else {
+            "false"
         }
-    }
+        .into(),
+    );
+    let status = dialog.deploy_status.clone();
+    dialog.sl_wizard.fields =
+        crate::snowluma_wizard::initial_step1_fields(&status, &dialog.sl_wizard.field_cache);
     dialog.screen = ChannelsScreen::Deploy;
     dialog.sl_wizard.last_poll = None;
+    dialog.status = "SnowLuma · 默认配置即可一键部署（Ctrl+S 或选中「一键部署并接入」）".to_owned();
+    refresh_snowluma_state(dialog, client);
+}
+
+fn open_snowluma_panel(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    dialog.screen = ChannelsScreen::Deploy;
+    dialog.sl_wizard.panel_mode = true;
+    dialog.sl_wizard.cursor = 0;
+    dialog.sl_wizard.text_editing = false;
+    dialog.sl_wizard.uninstall_open = false;
+    dialog.sl_wizard.last_poll = None;
+    dialog.status = "SnowLuma 部署管理面板 · ↑↓ 选择操作 · Esc 返回渠道列表".to_owned();
     refresh_snowluma_state(dialog, client);
 }
 
@@ -3224,7 +3252,7 @@ fn handle_snowluma_mode_key(
     let dialog = &mut settings.channels;
     match key.code {
         KeyCode::Up => dialog.platform_cursor = dialog.platform_cursor.saturating_sub(1),
-        KeyCode::Down => dialog.platform_cursor = (dialog.platform_cursor + 1).min(2),
+        KeyCode::Down => dialog.platform_cursor = (dialog.platform_cursor + 1).min(3),
         KeyCode::Esc => return step_back(dialog),
         KeyCode::Enter => match dialog.platform_cursor {
             0 | 1 => {
@@ -3234,8 +3262,19 @@ fn handle_snowluma_mode_key(
                     "full".to_owned()
                 };
                 start_snowluma_deploy(dialog, client);
+                *status = dialog.status.clone();
+                return ChannelsInputOutcome::Consumed;
             }
-            _ => open_snowluma_manual_form(dialog),
+            2 => {
+                open_snowluma_manual_form(dialog);
+                status.clone_from(&dialog.status);
+                return ChannelsInputOutcome::Consumed;
+            }
+            _ => {
+                open_snowluma_panel(dialog, client);
+                *status = dialog.status.clone();
+                return ChannelsInputOutcome::Consumed;
+            }
         },
         _ if plain_char(key, 'm') => {
             let modes = ["websocket", "websocket-reverse", "http-sse", "http-webhook"];
@@ -3245,18 +3284,24 @@ fn handle_snowluma_mode_key(
                 .unwrap_or(0);
             dialog.deploy_mode = modes[(cur + 1) % modes.len()].to_owned();
         }
+        _ if plain_char(key, 'c') => {
+            dialog.deploy_consent = !dialog.deploy_consent;
+        }
         _ if plain_char(key, 'o') => {
-            dialog.screen = ChannelsScreen::Deploy;
-            dialog.sl_wizard.panel_mode = true;
-            dialog.sl_wizard.cursor = 0;
-            dialog.sl_wizard.last_poll = None;
-            refresh_snowluma_state(dialog, client);
+            open_snowluma_panel(dialog, client);
+            *status = dialog.status.clone();
+            return ChannelsInputOutcome::Consumed;
         }
         _ => {}
     }
     dialog.status = format!(
-        "SnowLuma · 默认连接模式 {}（按 m 切换）· ↑↓ 选择 · Enter 进入 · o 管理面板",
+        "SnowLuma · 默认模式 {}（m 切换）· 许可协议：{}（c 切换）",
         dialog.deploy_mode,
+        if dialog.deploy_consent {
+            "已同意"
+        } else {
+            "未同意"
+        },
     );
     *status = dialog.status.clone();
     ChannelsInputOutcome::Consumed
@@ -3376,17 +3421,19 @@ pub(crate) fn handle_channels_pointer(
             return ChannelsInputOutcome::Consumed;
         }
         (ChannelsRow::SnowlumaMode(index), ChannelsScreen::SnowlumaMode) => {
-            if index < 3 {
+            if index < 4 {
                 dialog.platform_cursor = index;
-                if index == 2 {
-                    open_snowluma_manual_form(dialog);
-                } else {
-                    dialog.deploy_flavor = if index == 1 {
-                        "lite".to_owned()
-                    } else {
-                        "full".to_owned()
-                    };
-                    start_snowluma_deploy(dialog, client);
+                match index {
+                    2 => open_snowluma_manual_form(dialog),
+                    3 => open_snowluma_panel(dialog, client),
+                    _ => {
+                        dialog.deploy_flavor = if index == 1 {
+                            "lite".to_owned()
+                        } else {
+                            "full".to_owned()
+                        };
+                        start_snowluma_deploy(dialog, client);
+                    }
                 }
             }
         }
@@ -3517,18 +3564,11 @@ fn run_quick_action(
         }
     }
     if settings.channels.screen == ChannelsScreen::Deploy {
+        if matches!(action, ChannelsQuick::Save) {
+            crate::snowluma_wizard::trigger_primary(settings, client, status);
+            return ChannelsInputOutcome::Consumed;
+        }
         let key = match action {
-            ChannelsQuick::Save => KeyEvent::new(
-                if settings.channels.sl_wizard.panel_mode
-                    || settings.channels.sl_wizard.text_editing
-                    || settings.channels.sl_wizard.step <= 3
-                {
-                    KeyCode::Enter
-                } else {
-                    KeyCode::Char('n')
-                },
-                KeyModifiers::NONE,
-            ),
             ChannelsQuick::Back => {
                 if settings.channels.sl_wizard.text_editing {
                     settings.channels.sl_wizard.text_editing = false;
@@ -3594,13 +3634,17 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
         ChannelsScreen::AddPlatform => "↑↓ 选择平台 · Enter 下一步 · Esc 返回列表 · Tab 切页",
         ChannelsScreen::AddFeishuMode => "↑↓ 选择方式 · Enter 下一步 · Esc 返回 · Tab 切页",
         ChannelsScreen::SnowlumaMode => {
-            "↑↓ 选择 · Enter 进入 7 步向导 · m 切默认模式 · o 管理面板 · Esc 返回"
+            "↑↓ 选择 · Enter 进入/管理 · m 切默认模式 · c 同意协议 · Esc 返回"
         }
         ChannelsScreen::Deploy => {
             if settings.channels.sl_wizard.text_editing {
-                "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴"
+                "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴 · Ctrl+S 确认并部署"
+            } else if settings.channels.sl_wizard.panel_mode {
+                "↑↓ 选择 · Enter 执行 · p 密码 · u 卸载 · r 刷新 · Esc 返回"
+            } else if settings.channels.sl_wizard.step == 1 {
+                "↑↓ 选择 · Enter/←→ 修改 · Ctrl+S 一键部署 · Esc 返回"
             } else {
-                "↑↓ 选择 · ←→/Enter 修改选项或操作 · Esc 上一步/返回 · r 刷新"
+                "↑↓ 选择 · Enter 执行 · Esc 返回/完成 · r 刷新"
             }
         }
         ChannelsScreen::Edit => "↑↓ 字段 · ←→ 选项/展开 · Enter 编辑 · Ctrl+S 保存 · Esc 返回",

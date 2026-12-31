@@ -8,7 +8,9 @@ use crate::channels_wizard::{
     dm_policy_hint, dm_policy_label, group_policy_hint, group_policy_label, permission_mode_hint,
     permission_mode_label, platform_label, qr_halfblock_rows, scope_label, short_group_id,
 };
-use crate::snowluma_wizard::{STEP_TITLES, SlRow, action_label, rows as sl_rows};
+use crate::snowluma_wizard::{
+    LAST_STEP, STEP_TITLES, SlAction, SlRow, action_label, rows as sl_rows,
+};
 use crate::theme::Theme;
 use blora_types::channels::{ChannelPermissionInfo, ChannelPermissionStatus};
 use ratatui::Frame;
@@ -29,10 +31,11 @@ const ADD_PLATFORM_LABELS: [&str; 6] = [
     "SnowLuma / QQ OneBot（内置部署）",
 ];
 
-const SNOWLUMA_MODE_LABELS: [&str; 3] = [
-    "部署 SnowLuma 完整版（推荐，自动下载配置并启动）",
-    "部署 SnowLuma Lite 版（需本机 Node 24.22.1+ / 26.12.1+）",
-    "手动填写已有 SnowLuma 实例连接信息",
+const SNOWLUMA_MODE_LABELS: [&str; 4] = [
+    "一键部署 SnowLuma（推荐：自动下载安装并接入）",
+    "部署 Lite 轻量版（需本机 Node 24.22.1+ / 26.12.1+）",
+    "连接已有 SnowLuma 实例（手动填写地址与 Token）",
+    "管理已部署的 SnowLuma（启停 / 升级 / 卸载）",
 ];
 
 const FEISHU_MODE_LABELS: [&str; 2] = ["扫码创建应用（推荐）", "手动填写 App ID 与 Secret"];
@@ -272,7 +275,7 @@ fn render_snowluma_mode(
     render_choices(
         frame,
         area,
-        "SnowLuma（QQ OneBot v11）· 选择接入方式（c 切换同意协议，m 切换部署模式）",
+        "SnowLuma（QQ OneBot v11）· 选择接入方式",
         &SNOWLUMA_MODE_LABELS,
         channels.platform_cursor,
         pointer,
@@ -323,9 +326,13 @@ fn sl_stepper_line(current: u8, theme: &Theme) -> Line<'static> {
         } else {
             (theme.text_dim, "○")
         };
-        let sep = if n == 7 { "" } else { " › " };
+        let sep = if n as usize == STEP_TITLES.len() {
+            ""
+        } else {
+            " › "
+        };
         spans.push(Span::styled(
-            format!("{prefix}{n}{title}{sep}"),
+            format!("{prefix}{n} {title}{sep}"),
             theme.fg(fg).add_modifier(if n == current {
                 Modifier::BOLD
             } else {
@@ -336,6 +343,20 @@ fn sl_stepper_line(current: u8, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
+fn sl_choice_label<'a>(key: &str, value: &'a str) -> &'a str {
+    match (key, value) {
+        ("method", "native") => "原生发行包 native（推荐）",
+        ("method", "docker") => "Docker 容器",
+        ("flavor", "full") => "完整版 full（推荐）",
+        ("flavor", "lite") => "轻量版 lite",
+        ("snowluma_mode", "websocket") => "正向 WebSocket（推荐）",
+        ("snowluma_mode", "websocket-reverse") => "反向 WebSocket",
+        ("snowluma_mode", "http-sse") => "HTTP + SSE",
+        ("snowluma_mode", "http-webhook") => "HTTP + 事件上报",
+        _ => value,
+    }
+}
+
 fn sl_field_line(
     field: &crate::channels_wizard::FormField,
     selected: bool,
@@ -344,14 +365,41 @@ fn sl_field_line(
     width: usize,
 ) -> Line<'static> {
     let marker = if selected { "❯ " } else { "  " };
-    let label = pad_label(&field.label, 14);
-    let choices = match field.key.as_str() {
-        "method" | "flavor" | "snowluma_mode" | "permission_mode" | "dm_policy"
-        | "group_policy" | "config_policy" | "accept_eula" | "accept_privacy" | "auto_start"
-        | "allow_all_users" => true,
-        _ => false,
-    };
-    let (val_text, val_style) = if field.secret {
+    let label = pad_label(&field.label, 16);
+    let choices = !matches!(
+        field.key.as_str(),
+        "webui_port"
+            | "http_port"
+            | "ws_port"
+            | "version"
+            | "mirror"
+            | "local_package"
+            | "channel_id"
+            | "channel_name"
+            | "webhook_base_url"
+            | "workspace"
+            | "token"
+            | "webui_password"
+    );
+    let (val_text, val_style) = if field.key == "accept_consent" {
+        if field.value == "true" {
+            (
+                "☑ 已同意（EULA 与隐私政策）".to_owned(),
+                theme.fg(theme.sage),
+            )
+        } else {
+            (
+                "☐ 未同意 · Enter 切换为同意".to_owned(),
+                theme.fg(theme.amber),
+            )
+        }
+    } else if matches!(field.key.as_str(), "auto_start" | "allow_all_users") {
+        let on = field.value == "true";
+        (
+            format!("◀ {} ▶", if on { "开启" } else { "关闭" }),
+            theme.fg(theme.sage),
+        )
+    } else if field.secret {
         if text_editing {
             let bullets: String = std::iter::repeat_n('•', field.value.chars().count()).collect();
             (format!("{bullets}▏"), theme.fg(theme.text))
@@ -364,15 +412,9 @@ fn sl_field_line(
             )
         }
     } else if choices {
+        let v = sl_choice_label(&field.key, field.value.trim());
         (
-            format!(
-                "◀ {} ▶",
-                if field.value.is_empty() {
-                    "-"
-                } else {
-                    &field.value
-                }
-            ),
+            format!("◀ {} ▶", if v.is_empty() { "-" } else { v }),
             theme.fg(theme.sage),
         )
     } else if field.value.is_empty() {
@@ -387,7 +429,7 @@ fn sl_field_line(
     Line::from(vec![
         Span::styled(marker, theme.fg(theme.rose)),
         Span::styled(label, theme.fg(theme.text)),
-        Span::styled(ellipsize(&val_text, width.saturating_sub(18)), val_style),
+        Span::styled(ellipsize(&val_text, width.saturating_sub(20)), val_style),
     ])
 }
 
@@ -447,8 +489,19 @@ fn render_sl_progress(
         )));
     }
     if !stage.is_empty() {
+        let stage_zh = match stage {
+            "prepare" => "准备环境",
+            "downloading_meta" => "获取版本信息",
+            "downloading" => "下载发行包",
+            "verifying" => "SHA-256 校验安装包",
+            "extracting" => "解压安装",
+            "configuring" => "写入配置并创建渠道",
+            "starting" => "启动服务",
+            "done" | "completed" => "完成",
+            other => other,
+        };
         lines.push(Line::from(Span::styled(
-            format!("  阶段：{stage}"),
+            format!("  阶段：{stage_zh}"),
             theme.mute(),
         )));
     }
@@ -486,10 +539,9 @@ fn render_snowluma_wizard(
         return;
     }
     let w = &channels.sl_wizard;
-    let step = w.step.clamp(1, 7);
+    let step = w.step.clamp(1, LAST_STEP);
     let header_rect = Rect::new(area.x, area.y, area.width, 1.min(area.height));
     if w.panel_mode {
-        let spin = spinner(tick);
         let status = &channels.deploy_status;
         let running = status
             .get("running")
@@ -499,9 +551,15 @@ fn render_snowluma_wizard(
             .get("installed")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let marker: char = if channels.loading {
+            spinner(tick)
+        } else if running {
+            '●'
+        } else {
+            '○'
+        };
         let title = format!(
-            "SnowLuma 部署管理面板 · {}{}  {}",
-            spin,
+            "SnowLuma 部署管理面板 · {marker} {}  {}",
             if running { "运行中" } else { "未运行" },
             if installed {
                 "（已安装）"
@@ -518,21 +576,23 @@ fn render_snowluma_wizard(
     }
 
     let body_y = area.y.saturating_add(2);
-    if body_y >= area.bottom() {
+    let max_y = area.bottom();
+    if body_y >= max_y {
         return;
     }
-    let action_rows_start = if w.panel_mode {
-        0
-    } else {
-        match step {
-            1 | 2 | 3 => w.fields.len(),
-            4 => 0,
-            5 => 1,
-            6 => 0,
-            _ => 1,
-        }
-    };
+
     let mut info_lines: Vec<Line<'static>> = Vec::new();
+    let selected_field_hint: Option<String> = (!w.panel_mode && !w.text_editing)
+        .then(|| {
+            sl_rows(channels)
+                .get(w.cursor)
+                .and_then(|r| match r {
+                    SlRow::Field(fi) => w.fields.get(*fi),
+                    SlRow::Action(_) => None,
+                })
+                .map(|f| format!("  {}", f.hint))
+        })
+        .flatten();
 
     if w.panel_mode {
         let st = &channels.deploy_status;
@@ -574,10 +634,6 @@ fn render_snowluma_wizard(
             1 => {
                 let st = &channels.deploy_status;
                 let plat = st.get("platform").cloned().unwrap_or_default();
-                info_lines.push(Line::from(Span::styled(
-                    "  第 1 步 · 环境检测与端口配置",
-                    theme.fg(theme.text).add_modifier(Modifier::BOLD),
-                )));
                 let os = plat
                     .get("os")
                     .and_then(serde_json::Value::as_str)
@@ -590,151 +646,116 @@ fn render_snowluma_wizard(
                     .get("nativeSupported")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
-                let node_ver = st
-                    .pointer("/node/version")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("未检测到");
                 let docker_ok = st
                     .pointer("/docker/available")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                info_lines.push(Line::from(format!(
-                    "  系统：{os} / {arch}（原生发行包{}支持）",
-                    if native_ok { "" } else { "暂" }
+                info_lines.push(Line::from(Span::styled(
+                    "  一键部署 SnowLuma · 保持默认即可，同意协议后一键安装",
+                    theme.fg(theme.text).add_modifier(Modifier::BOLD),
                 )));
-                info_lines.push(Line::from(format!(
-                    "  Node.js：{node_ver}  ·  Docker：{}",
-                    if docker_ok { "可用" } else { "未检测到" }
+                info_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  环境：{os}/{arch} · 原生包{}支持 · Docker {}",
+                        if native_ok { "" } else { "暂不" },
+                        if docker_ok { "可用" } else { "未检测到" }
+                    ),
+                    theme.mute(),
                 )));
+                if st
+                    .get("installed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    info_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  提示：已安装 SnowLuma（版本 {}），继续将覆盖安装并备份配置",
+                            st.get("version")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("未知")
+                        ),
+                        theme.fg(theme.amber),
+                    )));
+                }
+                render_sl_notice(&mut info_lines, channels, theme);
             }
             2 => {
+                let running =
+                    w.job.get("state").and_then(serde_json::Value::as_str) == Some("running");
                 info_lines.push(Line::from(Span::styled(
-                    "  第 2 步 · 安装选项与许可协议（SnowLuma 为非商业许可第三方项目）",
-                    theme.fg(theme.text).add_modifier(Modifier::BOLD),
-                )));
-            }
-            3 => {
-                info_lines.push(Line::from(Span::styled(
-                    "  第 3 步 · OneBot 连接模式与 Blora 渠道配置",
-                    theme.fg(theme.text).add_modifier(Modifier::BOLD),
-                )));
-            }
-            4 => {
-                info_lines.push(Line::from(Span::styled(
-                    "  第 4 步 · 下载、SHA-256 校验与解压安装",
+                    if running {
+                        "  第 2/3 步 · 正在下载与安装 SnowLuma".to_owned()
+                    } else {
+                        "  第 2/3 步 · 部署未在进行（可重试或返回修改配置）".to_owned()
+                    },
                     theme.fg(theme.text).add_modifier(Modifier::BOLD),
                 )));
                 render_sl_progress(&mut info_lines, channels, theme, tick);
-                render_sl_logs(&mut info_lines, channels, theme, 4);
                 render_sl_notice(&mut info_lines, channels, theme);
+                render_sl_logs(&mut info_lines, channels, theme, 8);
             }
-            5 => {
+            _ => {
                 let st = &channels.deploy_status;
                 let running = st
                     .get("running")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let webui_url = st
+                    .get("webuiUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("-");
                 info_lines.push(Line::from(Span::styled(
                     format!(
-                        "  第 5 步 · 启动与 WebUI 就绪（{}）",
-                        if running { "运行中" } else { "未运行" }
+                        "  ✓ 安装完成 · 服务{}",
+                        if running {
+                            "运行中"
+                        } else {
+                            "未运行（可在管理面板启动）"
+                        }
                     ),
                     theme
                         .fg(if running { theme.sage } else { theme.amber })
                         .add_modifier(Modifier::BOLD),
                 )));
-                info_lines.push(Line::from(format!(
-                    "  WebUI 地址：{}",
-                    st.get("webuiUrl")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("-")
-                )));
-                if let Some(pwd) = st.get("webuiPassword").and_then(serde_json::Value::as_str) {
-                    let shown = if w.show_password {
-                        pwd.to_owned()
-                    } else {
-                        "••••••••".to_owned()
-                    };
-                    info_lines.push(Line::from(format!("  初始密码：{shown}")));
-                }
-                render_sl_notice(&mut info_lines, channels, theme);
-                render_sl_logs(&mut info_lines, channels, theme, 3);
-            }
-            6 => {
+                info_lines.push(Line::from(format!("  WebUI 地址：{webui_url}")));
+                let pwd = st
+                    .get("webuiPassword")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let shown = if pwd.is_empty() {
+                    "（未设置）".to_owned()
+                } else if w.show_password {
+                    pwd.to_owned()
+                } else {
+                    "••••••••（选中下方「显示并复制」或按 p）".to_owned()
+                };
+                info_lines.push(Line::from(format!("  WebUI 密码：{shown}")));
                 info_lines.push(Line::from(Span::styled(
-                    "  第 6 步 · 启动并登录 QQ 客户端，在 SnowLuma WebUI 确认账号已接入（自动加载已开启）",
+                    "  接入 QQ：浏览器打开 WebUI 登录（首次建议改密码），在「QQ 进程」页确认 QQ 已接入。",
                     theme.fg(theme.text),
                 )));
                 info_lines.push(Line::from(Span::styled(
-                    "  提示：登录 WebUI 后首次需修改初始密码；QQ 在线后按 t 或选中下方测试连接验证。",
+                    "  验证使用：QQ 上线后点下方「测试 OneBot 连接」，或直接私聊机器人 / 群内 @ 机器人。",
                     theme.mute(),
                 )));
                 render_sl_notice(&mut info_lines, channels, theme);
-            }
-            _ => {
-                let st = &channels.deploy_status;
-                let s = |k: &str| {
-                    st.get(k)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("-")
-                        .to_owned()
-                };
-                info_lines.push(Line::from(Span::styled(
-                    "  ✓ SnowLuma 部署与 Blora 渠道接入已完成！",
-                    theme.fg(theme.sage).add_modifier(Modifier::BOLD),
-                )));
-                info_lines.push(Line::from(format!(
-                    "  WebUI：{}  ·  版本：{}",
-                    s("webuiUrl"),
-                    s("version")
-                )));
-                info_lines.push(Line::from(format!(
-                    "  Blora 渠道 ID：{}  ·  连接模式：{}",
-                    s("channelId"),
-                    s("mode")
-                )));
-                info_lines.push(Line::from(Span::styled(
-                    "  现在可在 QQ 私聊机器人或群内 @ 机器人开始对话；陌生人私聊按策略走配对审批。",
-                    theme.mute(),
-                )));
             }
         }
     }
 
-    // Reserve bottom rows for action buttons / fields interleaved cleanly.
-    let total_area_h = area.height.saturating_sub(2);
-    let rows_list = sl_rows(channels);
-    // Render selectable rows with small info blocks preceding each step's form, and actions at bottom.
+    // 布局：上方信息区 → 可选项列表（字段/按钮按 rows() 顺序连续排布）→ 底部提示行
+    let footer_hint_h: u16 = 2;
+    let list_bottom = area.bottom().saturating_sub(footer_hint_h);
+    let max_info_budget = usize::from(list_bottom.saturating_sub(body_y)).saturating_sub(3);
+    // 第 2/3 步信息较多且行少，优先完整显示进度与指引；第 1 步信息少，给高级字段留足空间
+    let info_cap = if !w.panel_mode && step == 1 {
+        info_lines.len().min(6).min(max_info_budget.max(3))
+    } else {
+        info_lines.len().min(max_info_budget)
+    };
     let mut y = body_y;
-    let max_y = area.bottom();
-
-    // For non-panel wizard, draw field rows after info header; for step 4/5/6/7 draw actions after info.
-    let field_count = if w.panel_mode { 0 } else { w.fields.len() };
-    let render_action_rows = !w.panel_mode && (step == 4 || step == 6);
-
-    let field_area_height = if step == 4 {
-        0
-    } else {
-        (field_count as u16).min(
-            total_area_h
-                .saturating_sub(info_lines.len() as u16 + 2)
-                .max(field_count.min(4) as u16),
-        )
-    };
-
-    // Draw info header lines (clamped).
-    let info_budget = if step == 4 {
-        info_lines
-            .len()
-            .min(total_area_h as usize)
-            .saturating_sub(2)
-    } else if step == 1 || step == 2 || step == 3 {
-        info_lines.len().min(4)
-    } else {
-        info_lines.len().min(total_area_h as usize / 2)
-    };
-    for line in info_lines.iter().take(info_budget) {
-        if y >= max_y {
+    for line in info_lines.iter().take(info_cap) {
+        if y >= list_bottom {
             break;
         }
         frame.render_widget(
@@ -744,72 +765,89 @@ fn render_snowluma_wizard(
         y += 1;
     }
 
-    // Reserve footer lines for action rows.
-    let action_rows_count: usize = rows_list
-        .iter()
-        .filter(|r| matches!(r, SlRow::Action(_)))
-        .count();
-    let footer_budget =
-        (action_rows_count as u16).min(area.bottom().saturating_sub(y).saturating_sub(2));
-    let footer_start_y = area.bottom().saturating_sub(footer_budget);
-
-    // Render form fields in middle window.
-    let fields_capacity = footer_start_y.saturating_sub(y) as usize;
-    if fields_capacity > 0 {
-        let total_fields = field_count.max(1);
-        let vis = fields_capacity.min(total_fields);
-        let cursor_idx = if w.cursor < field_count { w.cursor } else { 0 };
-        let offset = catalog_window_offset(cursor_idx, vis, total_fields);
+    let rows_list = sl_rows(channels);
+    let capacity = list_bottom.saturating_sub(y) as usize;
+    if capacity > 0 && !rows_list.is_empty() {
+        let total = rows_list.len();
+        let vis = capacity.min(total);
+        let cursor = w.cursor.min(total - 1);
+        let offset = catalog_window_offset(cursor, vis, total);
         for pos in 0..vis {
-            if y >= footer_start_y {
-                break;
-            }
-            let idx = offset + pos;
-            let Some(f) = w.fields.get(idx) else { break };
-            let selected = !w.panel_mode && w.cursor == idx;
+            let row_idx = offset + pos;
+            let selected = w.cursor == row_idx;
             let hovered = pointer.is_some_and(|(_, row)| row == y);
-            let line = sl_field_line(
-                f,
-                selected,
-                selected && w.text_editing,
-                theme,
-                area.width as usize,
-            );
+            let style = row_style(selected, theme, hovered);
+            let line = match &rows_list[row_idx] {
+                SlRow::Field(fi) => {
+                    let Some(f) = w.fields.get(*fi) else { continue };
+                    sl_field_line(
+                        f,
+                        selected,
+                        selected && w.text_editing,
+                        theme,
+                        area.width as usize,
+                    )
+                }
+                SlRow::Action(SlAction::ToggleAdvanced) => {
+                    let icon = if w.advanced_expanded { "▾" } else { "▸" };
+                    Line::from(vec![
+                        Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
+                        Span::styled(
+                            format!(
+                                "{icon} {}",
+                                action_label(SlAction::ToggleAdvanced, channels)
+                            ),
+                            theme.fg(theme.text).add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                }
+                SlRow::Action(action) => {
+                    let label = if *action == SlAction::TestConnection && w.testing {
+                        format!("{} 正在测试 OneBot 连接…", spinner(tick))
+                    } else {
+                        action_label(*action, channels)
+                    };
+                    let line_style = if *action == SlAction::Next {
+                        style.add_modifier(Modifier::BOLD).fg(theme.sage)
+                    } else {
+                        style
+                    };
+                    frame.render_widget(
+                        Paragraph::new(ellipsize(
+                            &format!("  [ {label} ]"),
+                            usize::from(area.width),
+                        ))
+                        .style(line_style),
+                        Rect::new(area.x, y, area.width, 1),
+                    );
+                    hits.settings_channel_rows.push((
+                        Rect::new(area.x, y, area.width, 1),
+                        crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(row_idx),
+                    ));
+                    y += 1;
+                    continue;
+                }
+            };
             frame.render_widget(
-                Paragraph::new(line).style(row_style(selected, theme, hovered)),
+                Paragraph::new(line).style(style),
                 Rect::new(area.x, y, area.width, 1),
             );
             hits.settings_channel_rows.push((
                 Rect::new(area.x, y, area.width, 1),
-                crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(idx),
+                crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(row_idx),
             ));
             y += 1;
         }
     }
 
-    // Render action rows in footer slots with clickable hits matching their index in `rows_list`.
-    let mut ay = footer_start_y;
-    for (idx, row_item) in rows_list.iter().enumerate() {
-        if let SlRow::Action(action) = row_item {
-            if ay >= max_y.saturating_sub(1) {
-                break;
-            }
-            let selected = w.cursor == idx;
-            let hovered = pointer.is_some_and(|(_, row)| row == ay);
-            let label = format!("  [ {} ]", action_label(*action, channels));
-            frame.render_widget(
-                Paragraph::new(ellipsize(&label, usize::from(area.width)))
-                    .style(row_style(selected, theme, hovered)),
-                Rect::new(area.x, ay, area.width, 1),
-            );
-            hits.settings_channel_rows.push((
-                Rect::new(area.x, ay, area.width, 1),
-                crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(idx),
-            ));
-            ay += 1;
-        }
+    if let Some(hint) = selected_field_hint
+        && area.bottom().saturating_sub(2) >= body_y
+    {
+        frame.render_widget(
+            Paragraph::new(ellipsize(&hint, usize::from(area.width))).style(theme.mute()),
+            Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1),
+        );
     }
-    let _ = (field_area_height, render_action_rows, action_rows_start);
     let hint_rect = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
     if hint_rect.y < max_y && hint_rect.y >= body_y {
         frame.render_widget(
@@ -817,18 +855,22 @@ fn render_snowluma_wizard(
                 "Enter 执行选中项 · p 显示/复制密码 · u 卸载选项 · r 刷新 · Esc 返回渠道列表"
                     .to_owned()
             } else if w.text_editing {
-                "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴 · 支持直接粘贴文本".to_owned()
+                "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴 · Ctrl+S 确认并一键部署".to_owned()
             } else {
                 match step {
-                    1 | 2 | 3 => format!(
-                        "第 {step}/7 步 {} · Enter 编辑/勾选 · 或选底部按钮进入下一步",
-                        STEP_TITLES[(step - 1) as usize]
-                    ),
-                    4 => "第 4/7 步 下载安装中 · 自动轮询进度 · 完成后自动进入第 5 步".to_owned(),
-                    _ => format!(
-                        "第 {step}/7 步 {} · Enter 执行选中操作 · Esc 返回",
-                        STEP_TITLES[(step - 1) as usize]
-                    ),
+                    1 => "↑↓ 选择 · Enter/←→/空格 修改 · Tab 跳到部署按钮 · Ctrl+S 一键部署 · Esc 返回"
+                        .to_owned(),
+                    2 => {
+                        if w.job.get("state").and_then(serde_json::Value::as_str)
+                            == Some("running")
+                        {
+                            "安装进行中，完成后自动进入「3 接入完成」 · Enter 可取消任务".to_owned()
+                        } else {
+                            "Enter 执行选中操作 · Esc 返回修改配置".to_owned()
+                        }
+                    }
+                    _ => "Enter 执行选中操作 · p 显示/复制密码 · t 测试连接 · Esc 返回渠道列表"
+                        .to_owned(),
                 }
             })
             .style(theme.mute()),
@@ -871,24 +913,44 @@ fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQui
         ChannelsScreen::Deploy => {
             if channels.sl_wizard.panel_mode {
                 vec![
-                    ("进入 7 步部署向导", ChannelsQuick::Save),
+                    ("进入部署向导", ChannelsQuick::Save),
                     ("刷新", ChannelsQuick::Refresh),
                     ("返回列表", ChannelsQuick::Back),
                 ]
             } else if channels.sl_wizard.text_editing {
                 vec![
                     ("确认输入", ChannelsQuick::Save),
-                    ("取消/上一步", ChannelsQuick::Back),
+                    ("取消编辑", ChannelsQuick::Back),
                 ]
-            } else if channels.sl_wizard.step <= 3 {
+            } else if channels.sl_wizard.step == 1 {
                 vec![
-                    ("下一步", ChannelsQuick::Save),
-                    ("上一步/返回", ChannelsQuick::Back),
+                    ("一键部署", ChannelsQuick::Save),
+                    ("返回", ChannelsQuick::Back),
                     ("刷新", ChannelsQuick::Refresh),
                 ]
+            } else if channels.sl_wizard.step == 2 {
+                let running = channels
+                    .sl_wizard
+                    .job
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("running");
+                if running {
+                    vec![
+                        ("管理面板", ChannelsQuick::Back),
+                        ("刷新", ChannelsQuick::Refresh),
+                    ]
+                } else {
+                    vec![
+                        ("重试部署", ChannelsQuick::Save),
+                        ("返回修改", ChannelsQuick::Back),
+                        ("刷新", ChannelsQuick::Refresh),
+                    ]
+                }
             } else {
                 vec![
-                    ("上一步/面板", ChannelsQuick::Back),
+                    ("完成返回列表", ChannelsQuick::Save),
+                    ("管理面板", ChannelsQuick::Back),
                     ("刷新", ChannelsQuick::Refresh),
                 ]
             }
