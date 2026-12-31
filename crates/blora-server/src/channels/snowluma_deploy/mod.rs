@@ -291,8 +291,19 @@ impl SnowLumaDeployManager {
         })
     }
 
-    pub(crate) fn list_releases(&self, mirror: Option<String>) -> Result<Value, String> {
-        let info = release::fetch_release(None, mirror.as_deref(), None, None)?;
+    pub(crate) fn list_releases(
+        &self,
+        mirror: Option<String>,
+        github_repo: Option<String>,
+    ) -> Result<Value, String> {
+        let state = self.supervisor.state_snapshot();
+        let source = release::ReleaseSource {
+            repo: opt_nonempty(github_repo).or_else(|| opt_nonempty(state.github_repo)),
+            mirror: opt_nonempty(mirror).or_else(|| opt_nonempty(state.mirror)),
+            api_base: None,
+            release_base: None,
+        };
+        let info = release::fetch_release(&source, None)?;
         Ok(serde_json::to_value(info).unwrap_or(Value::Null))
     }
 
@@ -314,11 +325,14 @@ impl SnowLumaDeployManager {
         self: &Arc<Self>,
         version: Option<String>,
         mirror: Option<String>,
+        github_repo: Option<String>,
     ) -> Result<JobStatus, String> {
         let mut req = InstallRequest::default();
         let state = self.supervisor.state_snapshot();
         req.version = version;
-        req.mirror = mirror;
+        req.mirror = opt_nonempty(mirror).or_else(|| opt_nonempty(state.mirror.clone()));
+        req.github_repo =
+            opt_nonempty(github_repo).or_else(|| opt_nonempty(state.github_repo.clone()));
         req.mode = state.mode.clone();
         req.channel_id = state
             .channel_id
@@ -378,6 +392,8 @@ impl SnowLumaDeployManager {
         };
 
         let state_snapshot = self.supervisor.state_snapshot();
+        let prev_github_repo = state_snapshot.github_repo.clone();
+        let prev_mirror = state_snapshot.mirror.clone();
         let mut root_dir = req
             .install_root
             .as_deref()
@@ -424,6 +440,14 @@ impl SnowLumaDeployManager {
         next_state.channel_id = Some(req.channel_id.clone());
         next_state.auto_start = req.auto_start;
         next_state.accept_consent = req.accept_eula && req.accept_privacy;
+        next_state.github_repo =
+            opt_nonempty(req.github_repo.clone()).or_else(|| opt_nonempty(prev_github_repo));
+        next_state.mirror = opt_nonempty(req.mirror.clone()).or_else(|| opt_nonempty(prev_mirror));
+        // Persist the source choice immediately so retries and upgrades from the
+        // management panel reuse it even when the download step fails.
+        if next_state.method != "docker" {
+            let _ = self.supervisor.save_state(next_state.clone());
+        }
 
         // Port conflict avoidance (only when not already running our own instance).
         if !self.supervisor.is_running() {
@@ -501,12 +525,13 @@ impl SnowLumaDeployManager {
                 j.progress = 5;
                 j.message = "获取 SnowLuma 发布信息".into();
             });
-            let info = match release::fetch_release(
-                req.version.as_deref(),
-                req.mirror.as_deref(),
-                req.api_base.as_deref(),
-                req.release_base.as_deref(),
-            ) {
+            let source = release::ReleaseSource {
+                repo: next_state.github_repo.clone(),
+                mirror: next_state.mirror.clone(),
+                api_base: req.api_base.clone(),
+                release_base: req.release_base.clone(),
+            };
+            let info = match release::fetch_release(&source, req.version.as_deref()) {
                 Ok(info) => info,
                 Err(err) => {
                     self.fail_job(id, err);
@@ -554,7 +579,7 @@ impl SnowLumaDeployManager {
                 }
                 let asset_for_dl = asset.clone();
                 let archive_for_dl = archive_path.clone();
-                let mirror_for_dl = req.mirror.clone();
+                let mirror_for_dl = next_state.mirror.clone();
                 let dl_cancel = Arc::clone(&cancel_flag);
                 let dl_res = tokio::task::spawn_blocking(move || {
                     release::download_verified(
@@ -925,7 +950,14 @@ fn read_package_version(dir: &FsPath) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn opt_nonempty(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 fn validate_install_request(req: &InstallRequest, upgrade: bool) -> Result<(), String> {
+    if let Some(repo) = opt_nonempty(req.github_repo.clone()) {
+        release::validate_repo(&repo)?;
+    }
     if req.method != "docker" && !req.accept_eula && !upgrade {
         // Consent is checked against accept_eula && accept_privacy; both required for first install.
     }
@@ -988,16 +1020,18 @@ async fn status_handler(
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct ReleasesQuery {
     mirror: Option<String>,
+    #[serde(alias = "github_repo")]
+    github_repo: Option<String>,
 }
 
 async fn releases_handler(
     Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
     Query(query): Query<ReleasesQuery>,
 ) -> axum::response::Response {
-    match mgr.list_releases(query.mirror) {
+    match mgr.list_releases(query.mirror, query.github_repo) {
         Ok(v) => ok_json(v),
         Err(err) => err_resp(StatusCode::BAD_GATEWAY, err),
     }
@@ -1101,13 +1135,15 @@ async fn process_restart(
 struct UpgradeBody {
     version: Option<String>,
     mirror: Option<String>,
+    #[serde(alias = "github_repo")]
+    github_repo: Option<String>,
 }
 
 async fn upgrade_handler(
     Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
     Json(body): Json<UpgradeBody>,
 ) -> axum::response::Response {
-    match mgr.start_upgrade(body.version, body.mirror) {
+    match mgr.start_upgrade(body.version, body.mirror, body.github_repo) {
         Ok(job) => (
             StatusCode::ACCEPTED,
             Json(serde_json::to_value(job).unwrap_or(Value::Null)),

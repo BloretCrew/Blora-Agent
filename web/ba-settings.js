@@ -2177,7 +2177,7 @@
           try {
             const job = await request('/api/snowluma/deploy/upgrade', {
               method: 'POST',
-              body: { mirror: sl.form && sl.form.mirror },
+              body: { mirror: sl.form && sl.form.mirror, githubRepo: sl.form && sl.form.githubRepo },
             });
             sl.job = job;
             sl.mode = 'wizard';

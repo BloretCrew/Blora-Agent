@@ -24,6 +24,7 @@ pub(crate) fn build_install_body(command: &SnowlumaCommands) -> Option<Value> {
             webhook_base_url,
             local_package,
             mirror,
+            github_repo,
             yes_consent,
             ..
         } => {
@@ -41,6 +42,7 @@ pub(crate) fn build_install_body(command: &SnowlumaCommands) -> Option<Value> {
                 "webhookBaseUrl": webhook_base_url,
                 "localPackage": local_package,
                 "mirror": mirror,
+                "githubRepo": github_repo,
                 "acceptEula": yes_consent,
                 "acceptPrivacy": yes_consent,
                 "configPolicy": "overwrite",
@@ -49,10 +51,14 @@ pub(crate) fn build_install_body(command: &SnowlumaCommands) -> Option<Value> {
             }))
         }
         SnowlumaCommands::Upgrade {
-            version, mirror, ..
+            version,
+            mirror,
+            github_repo,
+            ..
         } => Some(json!({
             "version": version,
             "mirror": mirror,
+            "githubRepo": github_repo,
         })),
         _ => None,
     }
@@ -345,6 +351,8 @@ mod tests {
             "lite",
             "--channel-id",
             "sl-one",
+            "--github-repo",
+            "TomyJan/SnowLuma",
             "--yes-consent",
             "--wait",
             "30",
@@ -360,6 +368,7 @@ mod tests {
         assert_eq!(body["mode"], "http-sse");
         assert_eq!(body["flavor"], "lite");
         assert_eq!(body["channelId"], "sl-one");
+        assert_eq!(body["githubRepo"], "TomyJan/SnowLuma");
         assert_eq!(body["acceptEula"], true);
     }
 }

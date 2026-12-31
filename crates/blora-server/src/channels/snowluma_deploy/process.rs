@@ -35,6 +35,8 @@ pub(crate) struct DeployState {
     pub auto_start: bool,
     pub accept_consent: bool,
     pub hook_autoload: bool,
+    pub github_repo: Option<String>,
+    pub mirror: Option<String>,
 }
 
 impl Default for DeployState {
@@ -57,6 +59,8 @@ impl Default for DeployState {
             auto_start: true,
             accept_consent: false,
             hook_autoload: true,
+            github_repo: None,
+            mirror: None,
         }
     }
 }

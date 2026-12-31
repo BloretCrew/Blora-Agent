@@ -340,6 +340,9 @@ pub(crate) enum SnowlumaCommands {
         /// GitHub 镜像/代理前缀。
         #[arg(long)]
         mirror: Option<String>,
+        /// GitHub 仓库（owner/name，默认 SnowLuma/SnowLuma，可指定镜像仓库）。
+        #[arg(long)]
+        github_repo: Option<String>,
         /// 确认同意 SnowLuma 的 EULA 与隐私政策（非交互必需）。
         #[arg(long = "yes-consent")]
         yes_consent: bool,
@@ -361,6 +364,8 @@ pub(crate) enum SnowlumaCommands {
         version: Option<String>,
         #[arg(long)]
         mirror: Option<String>,
+        #[arg(long)]
+        github_repo: Option<String>,
         #[arg(long, default_value_t = 180)]
         wait: u64,
     },

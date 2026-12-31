@@ -10,7 +10,9 @@ use super::platforms::snowluma::{SnowLumaAdapter, callback_token};
 use super::snowluma_deploy::{
     InstallRequest, SnowLumaDeployManager,
     archive::extract_archive,
-    release::{ReleaseAsset, download_verified, pick_asset, sha256_file},
+    release::{
+        ReleaseAsset, ReleaseSource, download_verified, fetch_release, pick_asset, sha256_file,
+    },
 };
 use axum::Json;
 use axum::Router;
@@ -560,6 +562,100 @@ async fn deploy_download_sha256_and_release_pick() {
     let mut bad = asset.clone();
     bad.sha256 = "1".repeat(64);
     assert!(download_verified(&bad, &dest.with_file_name("bad.tar.gz"), None, &|| false).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_release_custom_repo_uses_release_base_and_avoids_api_rate_limit() {
+    let release_json = json!({
+        "tag_name": "v2.4.2",
+        "html_url": "https://github.com/SnowLuma/SnowLuma/releases/tag/v2.4.2",
+        "prerelease": false,
+        "assets": [
+            {
+                "name": "SnowLuma-v2.4.2-linux-x64.tar.gz",
+                "size": 123,
+                "browser_download_url": "https://github.com/SnowLuma/SnowLuma/releases/download/v2.4.2/SnowLuma-v2.4.2-linux-x64.tar.gz",
+                "digest": format!("sha256:{}", "2".repeat(64)),
+            }
+        ]
+    });
+    let bytes = serde_json::to_vec(&release_json).unwrap();
+    let b1 = bytes.clone();
+    let b2 = bytes.clone();
+    let b3 = bytes;
+    // Mirror serves static release.json under its own release_base, while the custom
+    // api_base points to an unreachable port to prove it is never queried.
+    let app = Router::new()
+        .route(
+            "/mirror/v2.4.2/release.json",
+            axum::routing::get(move || {
+                let b = b1.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        )
+        .route(
+            "/mirror/latest/download/release.json",
+            axum::routing::get(move || {
+                let b = b2.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        )
+        .route(
+            "/official/latest/download/release.json",
+            axum::routing::get(move || {
+                let b = b3.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        );
+    let base = spawn_router(app).await;
+
+    // 1) Custom repo without explicit release_base: asset URLs must follow custom repo,
+    //    not browser_download_url from upstream SnowLuma/SnowLuma.
+    let src = ReleaseSource {
+        repo: Some("Someone/SnowLuma-Mirror".into()),
+        api_base: Some("http://127.0.0.1:1".into()),
+        release_base: Some(format!("{base}/mirror")),
+        mirror: None,
+    };
+    let info = tokio::task::spawn_blocking(move || fetch_release(&src, Some("2.4.2")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.tag_name, "v2.4.2");
+    assert_eq!(
+        info.assets[0].download_url,
+        format!("{base}/mirror/v2.4.2/SnowLuma-v2.4.2-linux-x64.tar.gz")
+    );
+    assert_eq!(info.assets[0].sha256, "2".repeat(64));
+
+    // 2) Latest with repo override and unreachable API: resolves via latest/download/release.json.
+    let src_latest = ReleaseSource {
+        repo: Some("Someone/SnowLuma-Mirror".into()),
+        api_base: Some("http://127.0.0.1:1".into()),
+        release_base: Some(format!("{base}/mirror")),
+        mirror: None,
+    };
+    let info_latest = tokio::task::spawn_blocking(move || fetch_release(&src_latest, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info_latest.tag_name, "v2.4.2");
+
+    // 3) Default official repo + custom release_base mirror (ghproxy-style path) works too.
+    let src_default_repo = ReleaseSource {
+        release_base: Some(format!("{base}/official")),
+        api_base: Some("http://127.0.0.1:1".into()),
+        ..Default::default()
+    };
+    let info_official = tokio::task::spawn_blocking(move || fetch_release(&src_default_repo, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info_official.tag_name, "v2.4.2");
+    assert_eq!(
+        info_official.assets[0].download_url,
+        format!("{base}/official/v2.4.2/SnowLuma-v2.4.2-linux-x64.tar.gz")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

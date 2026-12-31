@@ -99,6 +99,7 @@
       acceptPrivacy: false,
       localPackage: '',
       mirror: '',
+      githubRepo: '',
     };
   }
 
@@ -143,6 +144,7 @@
       acceptPrivacy: Boolean(f.acceptPrivacy),
       localPackage: String(f.localPackage || '').trim() || null,
       mirror: String(f.mirror || '').trim() || null,
+      githubRepo: String(f.githubRepo || '').trim() || null,
     };
     return body;
   }
@@ -303,6 +305,7 @@
       + '</select></label>'
       + field('版本号（留空自动获取最新正式版）', 'version', f.version, { placeholder: '如 2.4.2 或 latest' })
       + field('GitHub 镜像/加速前缀（可选）', 'mirror', f.mirror, { placeholder: '如 https://ghproxy.com（留空直连 GitHub）' })
+      + field('GitHub 仓库（可选）', 'githubRepo', f.githubRepo, { placeholder: '默认 SnowLuma/SnowLuma，可填镜像仓库 owner/name' })
       + field('离线安装包路径（可选）', 'localPackage', f.localPackage, { placeholder: '本机 .tar.gz / .zip 路径，填后跳过在线下载' })
       + field('Docker 镜像（Docker 模式使用）', 'dockerImage', f.dockerImage, { placeholder: 'motricseven7/snowluma' })
       + '</div>'

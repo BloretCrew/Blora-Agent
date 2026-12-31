@@ -15,6 +15,69 @@ pub(crate) const DEFAULT_RELEASE_BASE: &str =
     "https://github.com/SnowLuma/SnowLuma/releases/download";
 pub(crate) const DEFAULT_API_BASE: &str = "https://api.github.com";
 
+/// Source configuration for fetching SnowLuma release metadata and assets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReleaseSource {
+    pub repo: Option<String>,
+    pub mirror: Option<String>,
+    pub api_base: Option<String>,
+    pub release_base: Option<String>,
+}
+
+impl ReleaseSource {
+    pub(crate) fn repo_name(&self) -> String {
+        self.repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GITHUB_REPO)
+            .to_owned()
+    }
+
+    pub(crate) fn api_base_url(&self) -> String {
+        self.api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_API_BASE)
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    pub(crate) fn release_base_url(&self) -> String {
+        if let Some(base) = self
+            .release_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return base.trim_end_matches('/').to_owned();
+        }
+        if self.repo_name() == DEFAULT_GITHUB_REPO {
+            return DEFAULT_RELEASE_BASE.to_owned();
+        }
+        format!("https://github.com/{}/releases/download", self.repo_name())
+    }
+}
+
+pub(crate) fn validate_repo(repo: &str) -> Result<(), String> {
+    let repo = repo.trim();
+    let parts: Vec<&str> = repo.split('/').collect();
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if parts.len() != 2 || !parts.iter().all(|p| valid_part(p)) {
+        return Err(format!(
+            "GitHub 仓库格式无效：{repo}（应为 owner/name，例如 SnowLuma/SnowLuma）"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReleaseAsset {
@@ -60,11 +123,43 @@ fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
         .redirects(5)
         .user_agent("Blora-Agent-SnowLuma-Installer")
         .build();
-    let resp = agent
+    let resp = match agent
         .get(url)
         .set("Accept", "application/vnd.github+json, application/json")
         .call()
-        .map_err(|e| format!("请求发布信息失败 ({url}): {e}"))?;
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            // Status must appear near the front: TUI log lines ellipsize long messages.
+            let mut raw = Vec::new();
+            let _ = resp.into_reader().take(8192).read_to_end(&mut raw);
+            let body = String::from_utf8_lossy(&raw);
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| body.trim().chars().take(120).collect());
+            let hint = if code == 403 && detail.to_ascii_lowercase().contains("rate limit") {
+                "GitHub API 匿名限流（当前出口 IP 额度已耗尽）"
+            } else if code == 404 {
+                "仓库或发布不存在、未公开或已下线"
+            } else {
+                ""
+            };
+            let detail = if detail.is_empty() || detail == hint {
+                String::new()
+            } else {
+                format!("：{}", detail.chars().take(120).collect::<String>())
+            };
+            return Err(format!(
+                "请求发布信息失败：HTTP {code} {hint}{detail} ({url})"
+            ));
+        }
+        Err(e) => return Err(format!("请求发布信息失败 ({url}): {e}")),
+    };
     let mut bytes = Vec::new();
     resp.into_reader()
         .take(max_bytes + 1)
@@ -141,46 +236,56 @@ fn parse_checksums(text: &str) -> std::collections::HashMap<String, String> {
 }
 
 pub(crate) fn fetch_release(
+    source: &ReleaseSource,
     version: Option<&str>,
-    mirror: Option<&str>,
-    api_base: Option<&str>,
-    release_base: Option<&str>,
 ) -> Result<ReleaseInfo, String> {
+    let repo = source.repo_name();
+    validate_repo(&repo)?;
     let requested = version
         .map(str::trim)
         .filter(|v| !v.is_empty() && *v != "latest");
-    let api_base = api_base
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_API_BASE)
-        .trim_end_matches('/');
-    let release_base = release_base
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_RELEASE_BASE)
-        .trim_end_matches('/');
+    let api_base = source.api_base_url();
+    let release_base = source.release_base_url();
+    let mirror = source.mirror.as_deref();
 
     let mut assets: Vec<ReleaseAsset> = Vec::new();
     let tag_name: String;
     let html_url: String;
     let prerelease: bool;
 
-    let release_json_url = match requested {
+    // Prefer static release.json download URLs: they avoid api.github.com anonymous
+    // rate limits entirely and follow the redirect to the resolved tag for `latest`.
+    let mut meta_urls: Vec<String> = Vec::new();
+    match requested {
         Some(v) => {
             let tag = if v.starts_with('v') {
                 v.to_owned()
             } else {
                 format!("v{v}")
             };
-            format!("{release_base}/{tag}/release.json")
+            meta_urls.push(format!("{release_base}/{tag}/release.json"));
+            if source.api_base.is_some() {
+                meta_urls.push(format!("{api_base}/repos/{repo}/releases/tags/{tag}"));
+            }
         }
         None => {
-            let tag = "latest".to_owned();
-            format!("{api_base}/repos/{DEFAULT_GITHUB_REPO}/releases/{tag}")
+            meta_urls.push(format!("{release_base}/latest/download/release.json"));
+            meta_urls.push(format!("{api_base}/repos/{repo}/releases/latest"));
         }
-    };
-    let meta_url = apply_mirror(&release_json_url, mirror);
-    let meta_bytes = http_get_bytes(&meta_url, 16 * 1024 * 1024)?;
+    }
+    let mut meta_bytes = None;
+    let mut last_err = String::new();
+    for raw_url in &meta_urls {
+        let meta_url = apply_mirror(raw_url, mirror);
+        match http_get_bytes(&meta_url, 16 * 1024 * 1024) {
+            Ok(bytes) => {
+                meta_bytes = Some(bytes);
+                break;
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    let meta_bytes = meta_bytes.ok_or(last_err)?;
 
     let value: serde_json::Value =
         serde_json::from_slice(&meta_bytes).map_err(|e| format!("解析 release.json 失败: {e}"))?;
@@ -222,11 +327,27 @@ pub(crate) fn fetch_release(
             .get("size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        let raw_url = item
-            .get("browser_download_url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{release_base}/{tag_name}/{name}"));
+        // When a custom repo or release_base is used (e.g. a mirror fork after upstream
+        // disappeared), release.json's browser_download_url still points at the original
+        // upstream repo; resolve assets against the configured release_base instead.
+        let use_custom_base = source
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != DEFAULT_GITHUB_REPO)
+            || source
+                .release_base
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let raw_url = if use_custom_base {
+            format!("{release_base}/{tag_name}/{name}")
+        } else {
+            item.get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{release_base}/{tag_name}/{name}"))
+        };
         let download_url = apply_mirror(&raw_url, mirror);
         let digest = item
             .get("digest")
@@ -362,5 +483,48 @@ mod tests {
             "SnowLuma-v2.4.2-linux-x64-lite.tar.gz"
         );
         assert!(pick_asset(&assets, "2.4.2", "macos", "aarch64", "full").is_none());
+    }
+
+    #[test]
+    fn release_source_urls_follow_custom_repo() {
+        let default_src = ReleaseSource::default();
+        assert_eq!(default_src.repo_name(), "SnowLuma/SnowLuma");
+        assert_eq!(default_src.release_base_url(), DEFAULT_RELEASE_BASE);
+        assert_eq!(default_src.api_base_url(), DEFAULT_API_BASE);
+
+        let fork_src = ReleaseSource {
+            repo: Some(" Someone/Mirror ".into()),
+            ..Default::default()
+        };
+        assert_eq!(fork_src.repo_name(), "Someone/Mirror");
+        assert_eq!(
+            fork_src.release_base_url(),
+            "https://github.com/Someone/Mirror/releases/download"
+        );
+        assert_eq!(fork_src.api_base_url(), DEFAULT_API_BASE);
+
+        let custom_base = ReleaseSource {
+            repo: Some("Someone/Mirror".into()),
+            release_base: Some("https://files.example.com/sl/".into()),
+            api_base: Some("https://ghe.example.com/api/v3/".into()),
+            mirror: None,
+        };
+        assert_eq!(
+            custom_base.release_base_url(),
+            "https://files.example.com/sl"
+        );
+        assert_eq!(custom_base.api_base_url(), "https://ghe.example.com/api/v3");
+    }
+
+    #[test]
+    fn validate_repo_rejects_bad_owner_or_name() {
+        assert!(validate_repo("SnowLuma/SnowLuma").is_ok());
+        assert!(validate_repo("a/b.c-d_e").is_ok());
+        assert!(validate_repo("").is_err());
+        assert!(validate_repo("owner-only").is_err());
+        assert!(validate_repo("a/b/c").is_err());
+        assert!(validate_repo("../etc/passwd").is_err());
+        assert!(validate_repo("owner/..").is_err());
+        assert!(validate_repo("owner/a b").is_err());
     }
 }

@@ -288,6 +288,14 @@ fn build_fields_for_step(
             "可选加速前缀，留空直连 GitHub",
         ),
         field(
+            "github_repo",
+            "GitHub 仓库",
+            keep("github_repo", ""),
+            false,
+            true,
+            "默认 SnowLuma/SnowLuma；官方不可用时填镜像仓库 owner/name",
+        ),
+        field(
             "local_package",
             "离线安装包",
             keep("local_package", ""),
@@ -650,6 +658,7 @@ pub(crate) fn build_install_body(state: &ChannelsState) -> Value {
         "flavor": if lookup("flavor").is_empty() { "full".to_owned() } else { lookup("flavor") },
         "version": opt_of("version"),
         "mirror": opt_of("mirror"),
+        "githubRepo": opt_of("github_repo"),
         "localPackage": opt_of("local_package"),
         "acceptEula": consent,
         "acceptPrivacy": consent,
@@ -737,13 +746,10 @@ fn submit_deploy(settings: &mut SettingsDialog, client: Option<&DaemonClient>, u
     };
     cache_fields(&mut settings.channels);
     let body = if upgrade {
-        let mirror = settings
-            .channels
-            .sl_wizard
-            .field_cache
-            .get("mirror")
-            .cloned();
-        json!({ "version": null, "mirror": mirror })
+        let cache = &settings.channels.sl_wizard.field_cache;
+        let mirror = cache.get("mirror").cloned();
+        let github_repo = cache.get("github_repo").cloned();
+        json!({ "version": null, "mirror": mirror, "githubRepo": github_repo })
     } else {
         build_install_body(&settings.channels)
     };
@@ -1644,10 +1650,12 @@ mod tests {
         set_field(&mut settings, "http_port", "13200");
         set_field(&mut settings, "ws_port", "13001");
         set_field(&mut settings, "snowluma_mode", "http-webhook");
+        set_field(&mut settings, "github_repo", "TomyJan/SnowLuma");
 
         assert!(validate_step(&settings.channels, 1).is_ok());
         let body = build_install_body(&settings.channels);
         assert_eq!(body["mode"], "http-webhook");
+        assert_eq!(body["githubRepo"], "TomyJan/SnowLuma");
         assert_eq!(body["webuiPort"], 15200);
         assert_eq!(body["httpPort"], 13200);
         assert_eq!(body["wsPort"], 13001);
