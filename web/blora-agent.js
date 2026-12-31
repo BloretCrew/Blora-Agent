@@ -822,7 +822,11 @@
       window.addEventListener('ba:group-changed', () => this.renderSidebar());
       window.addEventListener('ba:settings-changed', () => this.renderSidebar());
       document.getElementById('baPickModel')?.addEventListener('click', () => this.openModelLibrary());
-      document.querySelector('#bloraAgentPage .chat-identity')?.addEventListener('click', () => this.toggleContextPanel());
+      const detailsPopover = document.getElementById('baDetails');
+      const identityBtn = document.querySelector('#bloraAgentPage .chat-identity');
+      detailsPopover?.addEventListener('toggle', (event) => {
+        identityBtn?.setAttribute('aria-expanded', String(event.newState === 'open'));
+      });
       document.getElementById('baInput')?.addEventListener('input', ({ target }) => {
         this.syncComposerState();
         this.syncSlashMenu();
@@ -859,7 +863,10 @@
           picker.click();
         }
       });
-      document.getElementById('baContextBtn')?.addEventListener('click', () => this.toggleContextPanel());
+      document.getElementById('baContextBtn')?.addEventListener('click', () => {
+        document.getElementById('baDetails')?.hidePopover?.();
+        this.toggleContextPanel();
+      });
       document.querySelector('[data-ba-context-close]')?.addEventListener('click', () => this.toggleContextPanel(false));
       const logsButton = document.querySelector('[data-ba-open-logs]');
       if (logsButton && hasDesktopBridge()) {
@@ -2060,6 +2067,7 @@
     },
 
     async openModelLibrary() {
+      document.getElementById('baDetails')?.hidePopover?.();
       if (this.modelLibraryDialog || this._modelLibraryOpening) return;
       this._modelLibraryOpening = true;
       try {

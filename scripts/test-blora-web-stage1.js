@@ -153,9 +153,9 @@ async function testRightPanelSwitchBanner() {
 
 function testStageOneMarkup() {
   const html = read('web/index.html');
-  assert.doesNotMatch(html, /id="baDetails"/);
+  assert.match(html, /id="baDetails"[^>]*popover/);
   assert.doesNotMatch(html, /id="baModeSwitch"/);
-  assert.match(html, /id="baSessionBar"/);
+  assert.match(html, /popovertarget="baDetails"/);
   assert.match(html, /id="baContextBtn"/);
   assert.match(html, /aria-controls="baContextPanel"/);
   assert.match(html, /id="baModelPicker"/);
@@ -165,7 +165,7 @@ function testStageOneMarkup() {
   assert.match(agent, /data-model-list/);
   assert.match(agent, /modelPickerLabel/);
   const css = read('web/blora-agent.css');
-  assert.match(css, /\.ba-session-bar\s*\{/);
+  assert.match(css, /#bloraAgentPage #baDetails:popover-open\s*\{/);
   assert.match(css, /\.ba-model-library-split\s*\{/);
   assert.match(css, /\.ba-model-provider-pane\s*\{/);
 }

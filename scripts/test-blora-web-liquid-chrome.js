@@ -19,19 +19,21 @@ const html = read('web/index.html');
 const css = read('web/blora-agent.css');
 const panelJs = read('web/ba-right-panel.js');
 
-// CrewRouter-style header: standalone identity button in heading + separate session toolbar below
+// CrewRouter-style header: standalone identity button with #baDetails popover holding session/model buttons
 assert.ok(!html.includes('class="chat-capsule bui-glass"'), 'single capsule wrapper removed');
 const headingStart = html.indexOf('<div class="chat-heading">');
 const connectorStatusIdx = html.indexOf('id="baConnectorStatus"', headingStart);
 assert.ok(headingStart > 0 && connectorStatusIdx > headingStart);
 const headingHtml = html.slice(headingStart, connectorStatusIdx);
 assert.ok(headingHtml.includes('class="chat-identity"'), 'heading contains chat identity');
-assert.ok(headingHtml.includes('id="baSessionBar"'), 'heading region followed by session bar');
-const barStart = headingHtml.indexOf('id="baSessionBar"');
-assert.ok(barStart > headingHtml.indexOf('</div>'), 'session bar sits outside chat-heading');
-const sessionBarHtml = headingHtml.slice(barStart);
+assert.ok(headingHtml.includes('popovertarget="baDetails"'), 'identity opens #baDetails popover');
+const detailsTag = '<div class="ba-top" id="baDetails" popover>';
+const detailsStart = headingHtml.indexOf(detailsTag);
+assert.ok(detailsStart > headingHtml.indexOf('</div>'), 'baDetails sits outside .chat-heading');
+assert.ok(!headingHtml.slice(0, detailsStart).includes('id="baContextBtn"'), 'context/model buttons are not inside chat-heading');
+const detailsHtml = headingHtml.slice(detailsStart);
 for (const id of ['baContextBtn', 'baContextSummary', 'baModel', 'baModelPicker']) {
-  assert.ok(sessionBarHtml.includes(`id="${id}"`), `session bar contains #${id}`);
+  assert.ok(detailsHtml.includes(`id="${id}"`), `#baDetails contains #${id}`);
 }
 assert.ok(!headingHtml.includes('id="baSettingsBtn"'), 'no settings button cluttering chat heading');
 assert.ok(html.includes('data-open-settings'), 'settings reachable from chat tools menu');
@@ -40,13 +42,15 @@ assert.ok(html.includes('data-open-settings'), 'settings reachable from chat too
 assert.match(html, /class="ba-rp-add-wrap"[\s\S]*?<select id="baRpAdd"[\s\S]*?<\/select>[\s\S]*?class="ba-rp-add-icon"/);
 
 // Rules live in the final liquid section (placed after legacy overrides)
-const liquidSection = css.slice(css.lastIndexOf('BloraDesign3 · 晶液对齐（会话视图最终层）'));
-assert.ok(liquidSection.length > 1000, 'final liquid section exists');
-assert.match(liquidSection, /#bloraAgentPage \.ba-session-bar\s*\{/);
-assert.match(liquidSection, /\.ba-model-picker-label\s*\{[^}]*flex:\s*0 1 auto/);
+// Composer stays a single-row floating pill (CrewRouter classic), not a two-row card
+assert.match(css, /#bloraAgentPage #baComposer\s*\{[^}]*display:\s*flex/);
+assert.match(css, /#bloraAgentPage #baComposer \.chat-plus\s*\{\s*order:\s*1/);
+
+// Right-panel liquid fixes are still kept in the trailing section
+const liquidSection = css.slice(css.indexOf('右侧本机面板'));
+assert.ok(liquidSection.length > 1000, 'right-panel styling section exists');
 assert.match(liquidSection, /#baRpEntries\s*\{[^}]*grid-auto-rows:\s*max-content/);
 assert.match(liquidSection, /#baRpEntries\s*\{[^}]*align-content:\s*start/);
-assert.match(liquidSection, /#bloraAgentPage #baComposer\s*\{[^}]*grid-template-columns/);
 
 // File icon mapping behavior
 const match = panelJs.match(/function fileIconInfo\(entry\) \{[\s\S]*?\n  \}/);
