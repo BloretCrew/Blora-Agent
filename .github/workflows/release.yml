@@ -106,14 +106,13 @@ jobs:
         run: |
           set -euo pipefail
           cd crates/blora-desktop
+          bundles="${{ matrix.bundle }}"
+          if [ "${bundles}" = "dmg" ]; then
+            # Tauri 只打包 dmg 时会清理生成的 .app，同时构建 app 以保留 .app 产物
+            bundles="app,dmg"
+          fi
           tauri build --ci --target "${{ matrix.target }}" \
-            --bundles "${{ matrix.bundle }}" --features host -- --locked 2>&1 | tee /tmp/tauri-build.log
-          {
-            echo "### Tauri bundling log (${{ matrix.name }})"
-            echo '```'
-            grep -i -E "bundl|\.dmg|\.app" /tmp/tauri-build.log | tail -n 40 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+            --bundles "${bundles}" --features host -- --locked
       - name: Package Unix binary
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -147,26 +146,14 @@ jobs:
           PY
           tar -czf "${desktop}.tar.gz" -C "${desktop}" .
           if [ "${{ matrix.bundle }}" = "dmg" ]; then
-            {
-              echo "### macOS bundle diagnostics (${{ matrix.name }})"
-              echo '```'
-              find . -path './.git' -prune -o \( -name '*.dmg' -o -name '*.app' \) -print || true
-              ls -la "target/${{ matrix.target }}/release/bundle" "target/${{ matrix.target }}/release/bundle/macos" "target/${{ matrix.target }}/release/bundle/dmg" || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            dmg="$(find "target/${{ matrix.target }}" -type f -name '*.dmg' -print -quit)"
-            if [ -z "${dmg}" ]; then
-              echo "没有找到生成的 .dmg 文件" >&2
-              exit 1
-            fi
-            app_dir="$(find "target/${{ matrix.target }}" -type d -name '*.app' -maxdepth 5 -print -quit)"
-            if [ -z "${app_dir}" ]; then
-              echo "没有找到生成的 .app 目录" >&2
-              exit 1
-            fi
+            bundle="target/${{ matrix.target }}/release/bundle"
+            dmg="$(find "${bundle}/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+            test -n "${dmg}"
             cp "${dmg}" "blora-desktop-${version}-${{ matrix.name }}.dmg"
+            app_dir="${bundle}/macos/Blora Agent.app"
+            test -d "${app_dir}"
             tar -czf "blora-desktop-${version}-${{ matrix.name }}.app.tar.gz" \
-              -C "$(dirname "${app_dir}")" "$(basename "${app_dir}")"
+              -C "${bundle}/macos" "Blora Agent.app"
           fi
       - name: Package Windows binary
         if: matrix.archive == 'zip'
