@@ -66,13 +66,17 @@ assert.equal(iconOf('package-lock.json').icon, 'lock-closed-16-regular');
 assert.equal(iconOf('main.rs').icon, 'code-20-regular');
 assert.equal(iconOf('README.md').icon, 'document-text-16-regular');
 
-// Brand icon: ICO.jpg everywhere + assistant message avatars use the brand image
-const icoBytes = fs.readFileSync(path.join(root, 'ICO.jpg'));
-const brandBytes = fs.readFileSync(path.join(root, 'web/brand/avatar.jpg'));
-assert.ok(icoBytes.equals(brandBytes), 'web/brand/avatar.jpg matches root ICO.jpg');
-assert.ok(html.includes('<link rel="icon" href="/brand/avatar.jpg" type="image/jpeg" />'));
-assert.ok(html.includes('<link rel="apple-touch-icon" href="/brand/avatar.jpg" />'));
-assert.match(css, /#bloraAgentPage #baThread \.ba-bubble--assistant::before\s*\{[^}]*url\("\/brand\/avatar\.jpg"\)/);
+// Brand icon & name: CrewRouter avatar and name everywhere
+const brandBytes = fs.readFileSync(path.join(root, 'web/brand/avatar.png'));
+assert.deepEqual([...brandBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'web/brand/avatar.png is a PNG');
+assert.ok(html.includes('<link rel="icon" href="/brand/avatar.png" type="image/png" />'));
+assert.ok(html.includes('<link rel="apple-touch-icon" href="/brand/avatar.png" />'));
+assert.ok(html.includes('<title>CrewRouter</title>'));
+assert.ok(html.includes('<span id="baChatName">CrewRouter</span>'));
+assert.ok(read('web/blora-agent.js').includes("document.getElementById('baChatName').textContent = 'CrewRouter';"));
+assert.match(css, /#bloraAgentPage \.chat-avatar\s*\{[^}]*url\("\/brand\/avatar\.png"\)/);
+assert.match(css, /#bloraAgentPage #baThread \.ba-bubble--assistant::before\s*\{[^}]*url\("\/brand\/avatar\.png"\)/);
+assert.match(css, /#bloraAgentPage #baThread \.ba-bubble--assistant[^\n]*\.ba-markdown::before\s*\{[^}]*content: 'CrewRouter'/);
 assert.doesNotMatch(css, /#baThread \.ba-bubble--assistant::before\s*\{[^}]*data:image\/svg\+xml/);
 
 console.log('PASS: BloraDesign3 liquid header, composer and file panel chrome checks');

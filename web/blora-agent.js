@@ -3920,9 +3920,7 @@
     renderHistory(items, titleOf, metaOf) {
       this._disconnectHistoryLoadMore();
       this._lastHistoryArgs = { items, titleOf, metaOf };
-      const activeKey = String(this.activeId ?? '');
-      const active = items.find(item => !item.unbound && String(item.id ?? '') === activeKey);
-      document.getElementById('baChatName').textContent = active ? titleOf(active) : 'Blora Agent';
+      document.getElementById('baChatName').textContent = 'CrewRouter';
       const now = new Date();
       const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
       const timeFormat = this._historyTimeFormat ||= new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', hour12: false });

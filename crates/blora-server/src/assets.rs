@@ -206,10 +206,10 @@ pub(super) async fn vendor_asset(headers: HeaderMap, AxumPath(path): AxumPath<St
     }
 }
 
-const BRAND_AVATAR_JPEG: &[u8] = include_bytes!("../../../web/brand/avatar.jpg");
+const BRAND_AVATAR_PNG: &[u8] = include_bytes!("../../../web/brand/avatar.png");
 
 pub(super) async fn favicon(headers: HeaderMap) -> Response {
-    bytes_response(&headers, "image/jpeg", BRAND_AVATAR_JPEG)
+    bytes_response(&headers, "image/png", BRAND_AVATAR_PNG)
 }
 
 mod vendor_assets {

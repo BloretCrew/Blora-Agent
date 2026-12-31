@@ -2007,7 +2007,7 @@
   height: 42px;
   border-radius: 50%;
   color: white;
-  background: url("/brand/avatar.jpg") center / cover no-repeat, var(--chat-avatar);
+  background: url("/brand/avatar.png") center / cover no-repeat, var(--chat-avatar);
   box-shadow: 0 2px 10px rgb(0 0 0 / 18%);
 }
 #bloraAgentPage .chat-avatar .fluent-icon { width: 22px; height: 22px; }
@@ -2724,10 +2724,10 @@
   box-shadow: var(--g-depth, inset 0 1px 0 rgb(255 255 255 / 16%)), var(--shadow-float, 0 18px 48px rgb(0 0 0 / 34%));
   color: var(--chat-ink);
 }
-#bloraAgentPage #baThread .ba-bubble--assistant::before { content: ''; background: url("/brand/avatar.jpg") center / cover no-repeat, var(--chat-avatar); box-shadow: 0 0 0 .5px var(--chat-line), 0 1px 4px oklch(.3 .05 var(--hue) / .16); width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; position: absolute; left: -37px; bottom: 0; }
+#bloraAgentPage #baThread .ba-bubble--assistant::before { content: ''; background: url("/brand/avatar.png") center / cover no-repeat, var(--chat-avatar); box-shadow: 0 0 0 .5px var(--chat-line), 0 1px 4px oklch(.3 .05 var(--hue) / .16); width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; position: absolute; left: -37px; bottom: 0; }
 #bloraAgentPage #baThread .ba-bubble--assistant:has(+ .ba-bubble--assistant)::before { display: none; }
 #bloraAgentPage #baThread .ba-bubble--assistant:not(.ba-bubble--assistant + .ba-bubble--assistant) { margin-top: 32px; }
-#bloraAgentPage #baThread .ba-bubble--assistant:not(.ba-bubble--assistant + .ba-bubble--assistant) .ba-markdown::before { position: absolute; top: -20px; left: 10px; content: 'Blora Agent'; color: var(--chat-muted); font-size: 12px; white-space: nowrap; }
+#bloraAgentPage #baThread .ba-bubble--assistant:not(.ba-bubble--assistant + .ba-bubble--assistant) .ba-markdown::before { position: absolute; top: -20px; left: 10px; content: 'CrewRouter'; color: var(--chat-muted); font-size: 12px; white-space: nowrap; }
 #bloraAgentPage #baThread .ba-bubble--user::before {
   content: var(--ba-user-initial, '我');
   color: #fff;
