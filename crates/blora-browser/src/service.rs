@@ -235,7 +235,11 @@ impl BrowserSession {
     }
 
     pub async fn apply_op(&self, op: VisualOp) -> std::result::Result<Value, String> {
-        self.call(|reply| Command::ApplyOp { op, reply }).await
+        self.call(|reply| Command::ApplyOp {
+            op: Box::new(op),
+            reply,
+        })
+        .await
     }
 
     pub async fn undo(&self, op_id: String) -> std::result::Result<Value, String> {
@@ -620,7 +624,7 @@ impl BrowserSession {
                     "type",
                     "end",
                     (!descriptor.is_null()).then(|| descriptor.clone()),
-                    (!rect.is_null()).then(|| rect),
+                    (!rect.is_null()).then_some(rect),
                     Some(json!({"x": x, "y": y})),
                     "已完成输入".to_owned(),
                     Some(label),
@@ -1021,7 +1025,10 @@ impl BrowserSession {
                     .map_err(|err| BloraError::Other(format!("invalid visual op: {err}")))?;
                 op.actor = "agent".to_owned();
                 let value = self
-                    .call_blocking(|reply| Command::ApplyOp { op, reply })
+                    .call_blocking(|reply| Command::ApplyOp {
+                        op: Box::new(op),
+                        reply,
+                    })
                     .map_err(BloraError::Other)?;
                 text(value)
             }
@@ -1201,7 +1208,7 @@ enum Command {
         reply: Reply,
     },
     ApplyOp {
-        op: VisualOp,
+        op: Box<VisualOp>,
         reply: Reply,
     },
     Undo {
@@ -1572,7 +1579,7 @@ impl Actor {
             }
             Command::ApplyOp { op, reply } => {
                 self.flush_pending_before_non_type();
-                let result = self.apply_op(op);
+                let result = self.apply_op(*op);
                 self.reply(reply, result);
             }
             Command::Undo { op_id, reply } => {
@@ -1596,21 +1603,15 @@ impl Actor {
                 self.reply(reply, result);
             }
             Command::TabSwitch { tab_id, reply } => {
-                let result = self
-                    .with_browser(|browser| browser.switch_tab(&tab_id))
-                    .map_err(|error| error);
+                let result = self.with_browser(|browser| browser.switch_tab(&tab_id));
                 self.reply(reply, result);
             }
             Command::TabClose { tab_id, reply } => {
-                let result = self
-                    .with_browser(|browser| browser.close_tab(&tab_id))
-                    .map_err(|error| error);
+                let result = self.with_browser(|browser| browser.close_tab(&tab_id));
                 self.reply(reply, result);
             }
             Command::TabList { reply } => {
-                let result = self
-                    .with_browser(|browser| Ok(Value::Array(browser.tabs_value())))
-                    .map_err(|error| error);
+                let result = self.with_browser(|browser| Ok(Value::Array(browser.tabs_value())));
                 self.reply(reply, result);
             }
             Command::AckOps {
@@ -1641,11 +1642,9 @@ impl Actor {
                 kinds,
                 reply,
             } => {
-                let result = self
-                    .with_browser(|browser| {
-                        browser.diagnostics_value(since, limit, kinds.as_deref())
-                    })
-                    .map_err(|error| error);
+                let result = self.with_browser(|browser| {
+                    browser.diagnostics_value(since, limit, kinds.as_deref())
+                });
                 self.reply(reply, result);
             }
             Command::ClearTrace { reply } => {
@@ -1990,7 +1989,6 @@ impl Actor {
             _ => None,
         };
         self.with_browser(|browser| browser.new_tab(normalized.as_deref()))
-            .map_err(|error| error)
     }
 
     fn reapply_edits(&mut self) -> std::result::Result<Value, String> {
@@ -2280,7 +2278,7 @@ impl Actor {
         let descriptor = self
             .with_browser(|browser| browser.probe(x, y))
             .ok()
-            .and_then(|value| if value.is_null() { None } else { Some(value) });
+            .filter(|value| !value.is_null());
         let Some(descriptor) = descriptor else {
             return;
         };
@@ -2700,9 +2698,8 @@ fn bundle_text(bundle: &Bundle) -> String {
             "请把这些修改落实到源码并用 browser 工具验证。结构化编辑 bundle：{}",
             bundle.path
         ),
-        format!(
-            "Agent 可调用 browser action=edits 读取修改，必要时调用 browser action=trace 查看操作过程。"
-        ),
+        "Agent 可调用 browser action=edits 读取修改，必要时调用 browser action=trace 查看操作过程。"
+            .to_owned(),
         String::new(),
         "修改摘要：".to_owned(),
     ];

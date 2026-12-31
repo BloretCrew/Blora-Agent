@@ -671,9 +671,9 @@ async fn deploy_manager_offline_local_package_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let deploy_root = tmp.path().join("snowluma-deploy");
     let script = r#"
-const http = require('http');
+import http from 'node:http';
+import fs from 'node:fs';
 const port = Number(process.env.SNOWLUMA_WEBUI_PORT || 5099);
-const fs = require('fs');
 fs.writeFileSync('process-started.txt', String(process.pid));
 const srv = http.createServer((req, res) => {
   res.writeHead(200, {'Content-Type': 'application/json'});

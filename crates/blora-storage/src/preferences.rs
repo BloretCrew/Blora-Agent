@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn generic_tui_text_value_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("text-pref.sqlite")).unwrap();
+        let store = SqliteStore::open(dir.path().join("text-pref.sqlite")).unwrap();
         assert_eq!(store.tui_text_value("new-session-mode").unwrap(), None);
         store
             .set_tui_text_value("new-session-mode", "agent")

@@ -5,18 +5,13 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateMode {
+    #[default]
     Staged,
     Notify,
     Off,
-}
-
-impl Default for UpdateMode {
-    fn default() -> Self {
-        Self::Staged
-    }
 }
 
 impl std::fmt::Display for UpdateMode {
@@ -44,17 +39,12 @@ impl std::str::FromStr for UpdateMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
+    #[default]
     Stable,
     Beta,
-}
-
-impl Default for UpdateChannel {
-    fn default() -> Self {
-        Self::Stable
-    }
 }
 
 impl std::fmt::Display for UpdateChannel {

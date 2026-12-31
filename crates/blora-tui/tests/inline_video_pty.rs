@@ -182,6 +182,7 @@ impl Harness {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.path().join("home").join("config")).unwrap();
         std::fs::write(project.join("demo.mp4"), b"not a real video").unwrap();
         write_gif(&project.join("anim.gif"));
         let poster = root.path().join("poster.png");
@@ -244,6 +245,8 @@ fi"#,
         command.env("PTY_CHILD_MODE", "1");
         command.env("PTY_CHILD_HOME", root.path().join("home"));
         command.env("PTY_CHILD_WORKSPACE", &project);
+        command.env("HOME", root.path().join("home"));
+        command.env("XDG_CONFIG_HOME", root.path().join("home").join("config"));
         command.env("BLORA_HOME", root.path().join("home"));
         command.env("BLORA_LOCALE", "zh-CN");
         command.env("BLORA_TRANSLATION_BASE_URL", "http://127.0.0.1:1");
@@ -382,6 +385,7 @@ fn pty_child_main() {
     std::fs::create_dir_all(&home).unwrap();
     let store = blora_storage::SqliteStore::open(home.join("state.sqlite")).unwrap();
     let runtime = blora_runtime::Runtime::new(store);
+    runtime.complete_tui_onboarding(1).unwrap();
     blora_tui::run(&runtime, &workspace).unwrap();
     std::process::exit(0);
 }

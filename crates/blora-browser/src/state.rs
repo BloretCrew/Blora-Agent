@@ -75,14 +75,14 @@ impl Journal {
     pub fn mark_ops(&mut self, ids: &[String], status: &str, note: Option<&str>) -> Vec<VisualOp> {
         let mut changed = Vec::new();
         for op in &mut self.ops {
-            if ids.is_empty() || ids.iter().any(|id| id == &op.id) {
-                if matches!(op.status.as_str(), "draft" | "sent" | "stale") {
-                    op.status = status.to_owned();
-                    if let Some(note) = note {
-                        op.note = Some(note.to_owned());
-                    }
-                    changed.push(op.clone());
+            if (ids.is_empty() || ids.iter().any(|id| id == &op.id))
+                && matches!(op.status.as_str(), "draft" | "sent" | "stale")
+            {
+                op.status = status.to_owned();
+                if let Some(note) = note {
+                    op.note = Some(note.to_owned());
                 }
+                changed.push(op.clone());
             }
         }
         changed
