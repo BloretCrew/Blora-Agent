@@ -10,7 +10,9 @@ use super::super::adapter::{
     AdapterError, AdapterRunContext, ApprovalPrompt, BoxFuture, ChannelAdapter, ChannelEvent,
     ChannelState, ChatTarget, ChatType, InboundMessage, SendReceipt, chunk_text, truncate,
 };
-use super::super::ws_util::{ReadOutcome, connect_ws, read_message, send_binary, set_read_timeout};
+use super::super::ws_util::{
+    ReadOutcome, connect_ws, read_message, send_binary, set_ws_read_timeout,
+};
 use api::{FeishuApi, FeishuApiError};
 use base64::Engine as _;
 use blora_types::channels::ChannelConfig;
@@ -609,8 +611,7 @@ impl FeishuAdapter {
                 }
             };
             let mut ws_cfg = client_cfg.clone();
-            let connected = connect_ws(&ws_url, &[], 4 * 1024 * 1024);
-            let mut conn = match connected {
+            let mut ws = match connect_ws(&ws_url, &[], 4 * 1024 * 1024) {
                 Ok(c) => c,
                 Err(err) => {
                     on_reconnect(Some(format!("WS 握手失败: {err}")));
@@ -621,7 +622,7 @@ impl FeishuAdapter {
                 }
             };
             backoff_idx = 0;
-            set_read_timeout(&conn.tcp, Duration::from_millis(200));
+            set_ws_read_timeout(&ws, Duration::from_millis(200));
             on_online();
 
             let mut last_ping = Instant::now();
@@ -630,19 +631,19 @@ impl FeishuAdapter {
 
             let session_error: Option<String> = loop {
                 if *stop.borrow() {
-                    let _ = conn.ws.close(None);
+                    let _ = ws.close(None);
                     return Ok(());
                 }
 
                 if last_ping.elapsed() >= last_ping_interval {
                     let ping = build_ping_frame(ws_cfg.service_id);
-                    if let Err(err) = send_binary(&mut conn.ws, ping.encode()) {
+                    if let Err(err) = send_binary(&mut ws, ping.encode()) {
                         break Some(err);
                     }
                     last_ping = Instant::now();
                 }
 
-                match read_message(&mut conn.ws) {
+                match read_message(&mut ws) {
                     ReadOutcome::Timeout => {
                         // Reconnect if no inbound traffic for too long (missed pongs).
                         if last_recv.elapsed()
@@ -660,7 +661,7 @@ impl FeishuAdapter {
                     }
                     ReadOutcome::Ping(bytes) => {
                         last_recv = Instant::now();
-                        let _ = conn.ws.send(Message::Pong(bytes.into()));
+                        let _ = ws.send(Message::Pong(bytes.into()));
                         continue;
                     }
                     ReadOutcome::Closed(reason) => {
@@ -687,7 +688,7 @@ impl FeishuAdapter {
                                     key: "type".into(),
                                     value: "pong".into(),
                                 }];
-                                let _ = send_binary(&mut conn.ws, pong.encode());
+                                let _ = send_binary(&mut ws, pong.encode());
                             } else if htype == "pong" && !frame.payload.is_empty() {
                                 if let Ok(pong) = serde_json::from_slice::<Value>(&frame.payload) {
                                     if let Some(v) =
@@ -758,7 +759,7 @@ impl FeishuAdapter {
                             Ok(v) => v,
                             Err(_) => {
                                 let ack = build_ack_frame(&frame, None);
-                                let _ = send_binary(&mut conn.ws, ack.encode());
+                                let _ = send_binary(&mut ws, ack.encode());
                                 continue;
                             }
                         };
@@ -823,7 +824,7 @@ impl FeishuAdapter {
                         }
 
                         let ack = build_ack_frame(&frame, sync_response.as_ref());
-                        if let Err(err) = send_binary(&mut conn.ws, ack.encode()) {
+                        if let Err(err) = send_binary(&mut ws, ack.encode()) {
                             break Some(err);
                         }
                     }

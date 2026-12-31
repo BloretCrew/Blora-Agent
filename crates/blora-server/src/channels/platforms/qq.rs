@@ -18,7 +18,7 @@ use super::super::adapter::{
     ChatTarget, ChatType, InboundMessage, PlatformPermissionsCallback, SendOptions, SendReceipt,
     chunk_text, truncate,
 };
-use super::super::ws_util::{connect_ws, http_agent, send_text, set_read_timeout};
+use super::super::ws_util::{connect_ws, http_agent, send_text, set_ws_read_timeout};
 use base64::Engine;
 use blora_types::channels::{
     ChannelConfig, ChannelPermissionInfo, ChannelPermissionStatus, ChannelStore, GroupStore,
@@ -2552,13 +2552,12 @@ fn run_ws_session_blocking(
         "QQ 正在连接 WebSocket 网关"
     );
     let access_token = api.access_token(false)?;
-    let conn = connect_ws(&ws_url, &[], 16 * 1024 * 1024).map_err(|e| AdapterError {
+    let mut ws = connect_ws(&ws_url, &[], 16 * 1024 * 1024).map_err(|e| AdapterError {
         message: format!("连接 QQ WebSocket 失败: {e}"),
         retryable: true,
         session_expired: false,
     })?;
-    let mut ws = conn.ws;
-    set_read_timeout(&conn.tcp, Duration::from_millis(100));
+    set_ws_read_timeout(&ws, Duration::from_millis(100));
 
     let mut last_seq: Option<i64> = None;
     let mut hb_interval_ms: u64 = 45_000;
@@ -2594,7 +2593,7 @@ fn run_ws_session_blocking(
                             .and_then(Value::as_u64)
                             .unwrap_or(45_000)
                             .clamp(3_000, 300_000);
-                        set_read_timeout(&conn.tcp, Duration::from_millis(120));
+                        set_ws_read_timeout(&ws, Duration::from_millis(120));
                         let sess = shared
                             .session
                             .lock()

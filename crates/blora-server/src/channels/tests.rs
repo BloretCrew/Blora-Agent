@@ -1495,11 +1495,14 @@ fn start_qq_ws_mock(ws_listener: std::net::TcpListener) -> QqWsMockHandle {
         };
         let Some(stream) = stream else { return };
         stream
-            .set_read_timeout(Some(Duration::from_millis(60)))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let Ok(mut ws) = tungstenite::accept(stream) else {
             return;
         };
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
         let _ = ws.send(WsMessage::Text(
             json!({"op": 10, "d": {"heartbeat_interval": 30000}})
                 .to_string()
@@ -1609,11 +1612,14 @@ fn start_qq_ws_intent_mock(
                         .set_nonblocking(false)
                         .expect("set ws stream blocking");
                     stream
-                        .set_read_timeout(Some(Duration::from_millis(60)))
+                        .set_read_timeout(Some(Duration::from_secs(10)))
                         .unwrap();
                     let Ok(mut ws) = tungstenite::accept(stream) else {
                         continue;
                     };
+                    ws.get_ref()
+                        .set_read_timeout(Some(Duration::from_millis(60)))
+                        .unwrap();
                     let _ = ws.send(WsMessage::Text(
                         json!({"op": 10, "d": {"heartbeat_interval": 30000}})
                             .to_string()

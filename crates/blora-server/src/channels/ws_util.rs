@@ -25,6 +25,15 @@ pub(crate) enum WsStream {
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
+impl WsStream {
+    pub(crate) fn set_read_timeout(&self, timeout: Duration) {
+        let _ = match self {
+            Self::Plain(s) => s.set_read_timeout(Some(timeout)),
+            Self::Tls(s) => s.sock.set_read_timeout(Some(timeout)),
+        };
+    }
+}
+
 impl Read for WsStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -50,7 +59,7 @@ impl Write for WsStream {
     }
 }
 
-fn connect_tcp(ws_url: &str, allow_plain_ws: bool) -> Result<(WsStream, TcpStream), String> {
+fn connect_tcp(ws_url: &str, allow_plain_ws: bool) -> Result<WsStream, String> {
     let parsed = url::Url::parse(ws_url).map_err(|e| format!("URL 无效: {e}"))?;
     let scheme = parsed.scheme();
     let host = parsed
@@ -100,8 +109,7 @@ fn connect_tcp(ws_url: &str, allow_plain_ws: bool) -> Result<(WsStream, TcpStrea
         .map_err(|e| format!("设置超时失败: {e}"))?;
 
     if !is_tls {
-        let clone = tcp.try_clone().map_err(|e| e.to_string())?;
-        return Ok((WsStream::Plain(tcp), clone));
+        return Ok(WsStream::Plain(tcp));
     }
 
     let mut root_store = rustls::RootCertStore::empty();
@@ -113,28 +121,21 @@ fn connect_tcp(ws_url: &str, allow_plain_ws: bool) -> Result<(WsStream, TcpStrea
         .map_err(|e| format!("无效 TLS 主机名 ({bare_host}): {e}"))?;
     let tls_conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
-    let clone = tcp.try_clone().map_err(|e| e.to_string())?;
-    Ok((
-        WsStream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, tcp))),
-        clone,
-    ))
+    Ok(WsStream::Tls(Box::new(rustls::StreamOwned::new(
+        tls_conn, tcp,
+    ))))
 }
 
 /// Connect a raw HTTP(S) stream for SSE/long-lived streaming requests.
-pub(crate) fn connect_http_stream(url: &str) -> Result<(WsStream, TcpStream), String> {
+pub(crate) fn connect_http_stream(url: &str) -> Result<WsStream, String> {
     connect_tcp(url, true)
-}
-
-pub(crate) struct ConnectedWs {
-    pub ws: WebSocket<WsStream>,
-    pub tcp: TcpStream,
 }
 
 pub(crate) fn connect_ws(
     ws_url: &str,
     extra_headers: &[(&str, &str)],
     max_bytes: usize,
-) -> Result<ConnectedWs, String> {
+) -> Result<WebSocket<WsStream>, String> {
     connect_ws_with_options(ws_url, extra_headers, max_bytes, false)
 }
 
@@ -143,8 +144,8 @@ pub(crate) fn connect_ws_with_options(
     extra_headers: &[(&str, &str)],
     max_bytes: usize,
     allow_plain_ws: bool,
-) -> Result<ConnectedWs, String> {
-    let (stream, tcp) = connect_tcp(ws_url, allow_plain_ws)?;
+) -> Result<WebSocket<WsStream>, String> {
+    let stream = connect_tcp(ws_url, allow_plain_ws)?;
     let mut request = ws_url
         .into_client_request()
         .map_err(|e| format!("构建握手请求失败: {e}"))?;
@@ -161,11 +162,12 @@ pub(crate) fn connect_ws_with_options(
         .max_frame_size(Some(max_bytes));
     let (ws, _resp) = tungstenite::client::client_with_config(request, stream, Some(config))
         .map_err(|err| format!("WebSocket 握手失败: {err}"))?;
-    Ok(ConnectedWs { ws, tcp })
+    Ok(ws)
 }
 
-pub(crate) fn set_read_timeout(tcp: &TcpStream, timeout: Duration) {
-    let _ = tcp.set_read_timeout(Some(timeout));
+/// Set the read timeout on the underlying socket actually owned by `ws`.
+pub(crate) fn set_ws_read_timeout(ws: &WebSocket<WsStream>, timeout: Duration) {
+    ws.get_ref().set_read_timeout(timeout);
 }
 
 pub(crate) fn send_text<S: Read + Write>(ws: &mut WebSocket<S>, text: &str) -> Result<(), String> {

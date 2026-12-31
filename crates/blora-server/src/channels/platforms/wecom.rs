@@ -8,7 +8,7 @@ use super::super::adapter::{
     ChatTarget, ChatType, InboundMessage, SendReceipt,
 };
 use super::super::ws_util::{
-    ReadOutcome, connect_ws, read_message, send_text, set_read_timeout, sleep_interruptible,
+    ReadOutcome, connect_ws, read_message, send_text, set_ws_read_timeout, sleep_interruptible,
 };
 use blora_types::channels::ChannelConfig;
 use serde_json::{Value, json};
@@ -179,9 +179,8 @@ fn run_session_blocking(
     on_online: &dyn Fn(),
     on_reconnect: &dyn Fn(Option<String>),
 ) -> Result<(), AdapterError> {
-    let conn = connect_ws(ws_url, &[], 4 * 1024 * 1024).map_err(AdapterError::retryable)?;
-    let mut ws = conn.ws;
-    set_read_timeout(&conn.tcp, Duration::from_millis(80));
+    let mut ws = connect_ws(ws_url, &[], 4 * 1024 * 1024).map_err(AdapterError::retryable)?;
+    set_ws_read_timeout(&ws, Duration::from_millis(80));
 
     let sub_req_id = format!("sub-{}", uuid::Uuid::new_v4().simple());
     let sub = json!({

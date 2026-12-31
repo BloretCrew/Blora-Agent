@@ -6,7 +6,7 @@
 use super::super::super::adapter::{AdapterError, AdapterRunContext, ChannelState};
 use super::super::super::ws_util::{
     ReadOutcome, connect_http_stream, connect_ws_with_options, read_message, send_text,
-    set_read_timeout,
+    set_ws_read_timeout,
 };
 use super::SnowLumaShared;
 use super::parse::is_onebot_event;
@@ -219,8 +219,8 @@ pub(crate) fn run_forward_ws_blocking(
         true,
     )
     .map_err(|e| AdapterError::retryable(format!("连接 SnowLuma WebSocket 失败: {e}")))?;
-    let mut ws = conn.ws;
-    set_read_timeout(&conn.tcp, Duration::from_millis(100));
+    let mut ws = conn;
+    set_ws_read_timeout(&ws, Duration::from_millis(100));
     let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
     let link = Arc::new(WsLink::new(
         LinkRole::Universal,
@@ -560,9 +560,9 @@ pub(crate) fn run_sse_blocking(
     let url = format!("{base}/_events");
     let parsed = url::Url::parse(&url)
         .map_err(|e| AdapterError::fatal(format!("SnowLuma SSE 地址无效: {e}")))?;
-    let (mut stream, tcp) = connect_http_stream(&url)
+    let mut stream = connect_http_stream(&url)
         .map_err(|e| AdapterError::retryable(format!("连接 SnowLuma SSE 失败: {e}")))?;
-    set_read_timeout(&tcp, Duration::from_secs(15));
+    stream.set_read_timeout(Duration::from_secs(15));
     let host_header = match parsed.port() {
         Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("127.0.0.1")),
         None => parsed.host_str().unwrap_or("127.0.0.1").to_owned(),
@@ -645,7 +645,7 @@ pub(crate) fn run_sse_blocking(
     let chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    set_read_timeout(&tcp, Duration::from_millis(200));
+    stream.set_read_timeout(Duration::from_millis(200));
     shared.set_status(ChannelState::Online, None);
     tracing::info!(channel = %shared.channel_id, url = %url, "SnowLuma HTTP SSE 已连接");
 
