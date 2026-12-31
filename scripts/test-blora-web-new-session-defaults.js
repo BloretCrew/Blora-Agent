@@ -116,8 +116,9 @@ function fakeElement(id) {
   };
 }
 
-function agentHarness() {
+function agentHarness(initialStorage = {}) {
   const elements = new Map();
+  const store = new Map(Object.entries(initialStorage));
   for (const id of ['baModel', 'baModelPicker', 'baPermission', 'baAgentMode', 'baContextSummary', 'baContextBtn', 'baInput', 'baComposer']) {
     elements.set(id, fakeElement(id));
   }
@@ -144,7 +145,11 @@ function agentHarness() {
     document,
     Dom: { escapeHtml: value => String(value ?? '') },
     t: value => value,
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: {
+      getItem: key => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+    },
     setTimeout,
     clearTimeout,
     setInterval,
@@ -187,6 +192,19 @@ async function testComposerAppliesNewSessionDefaults() {
   assert.equal(page.localPermission, 'acceptEdits');
   assert.equal(page.selectedModel(), 'crewrouter::anthropic/claude-sonnet-4');
   assert.equal(page._resolveSessionModelId(), 'crewrouter::anthropic/claude-sonnet-4');
+
+  // The saved user mode is authoritative: a default mode must not replace it.
+  const { page: savedModePage } = agentHarness({ baAgentMode: 'agent' });
+  savedModePage.agentMode = 'agent';
+  savedModePage._newSessionDefaults = {
+    new_session_mode: 'work',
+    new_session_permission_mode: 'acceptEdits',
+    new_session_provider: 'crewrouter',
+    new_session_model: 'anthropic/claude-sonnet-4',
+  };
+  savedModePage.applyNewSessionDefaultsToComposer();
+  assert.equal(savedModePage.agentMode, 'agent');
+  assert.equal(savedModePage.localPermission, 'acceptEdits');
 
   // A default that is missing from the fetched list is still kept so the first
   // run uses the configured model.

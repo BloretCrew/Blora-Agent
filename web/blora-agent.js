@@ -4420,10 +4420,21 @@
       }
     },
 
+    _hasUserSelectedAgentMode() {
+      try {
+        return ['code', 'work', 'agent', 'group'].includes(localStorage.getItem('baAgentMode'));
+      } catch (_) {
+        return false;
+      }
+    },
+
     applyNewSessionDefaultsToComposer(prefs = this._newSessionDefaults) {
       const p = prefs || {};
       const mode = String(p.new_session_mode || '').trim();
-      if (['code', 'work', 'agent'].includes(mode)) {
+      // The configured default mode only seeds a composer the user has never
+      // chosen a mode for; starting a new conversation must not switch the
+      // mode the user is currently using.
+      if (['code', 'work', 'agent'].includes(mode) && !this._hasUserSelectedAgentMode()) {
         this.agentMode = mode;
         this.renderAgentMode();
       }
