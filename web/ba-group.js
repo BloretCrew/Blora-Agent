@@ -196,26 +196,6 @@
   }
 
   function ensureEntry() {
-    const sidebar = document.getElementById('baHistory');
-    if (!sidebar) return;
-    if (!document.getElementById('baGroupNavBtn')) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = 'baGroupNavBtn';
-      btn.className = 'ba-group-nav';
-      btn.textContent = 'Group 群聊';
-      btn.hidden = true;
-      btn.addEventListener('click', () => open());
-      const filter = sidebar.querySelector('.ba-history__filter');
-      const list = document.getElementById('baHistoryList');
-      if (filter && filter.parentNode === sidebar) {
-        filter.insertAdjacentElement('afterend', btn);
-      } else if (list) {
-        list.insertAdjacentElement('beforebegin', btn);
-      } else {
-        sidebar.appendChild(btn);
-      }
-    }
     ensureModeOption();
   }
 
@@ -252,8 +232,6 @@
   }
 
   function setEntryVisibility(online) {
-    const btn = document.getElementById('baGroupNavBtn');
-    if (btn) btn.hidden = !online;
     ensureModeOption();
     if (!online && state.open) {
       render();

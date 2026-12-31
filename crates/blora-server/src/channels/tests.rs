@@ -1454,7 +1454,7 @@ async fn web_settings_static_assets_are_served_and_linked_in_index() {
     assert!(html.contains("/ba-settings.css"));
     assert!(html.contains("/ba-group.js"));
     assert!(html.contains("/ba-group.css"));
-    assert!(html.contains("id=\"baSettingsBtn\""));
+    assert!(html.contains("data-open-settings"));
 }
 
 // ---------------------------------------------------------------------------

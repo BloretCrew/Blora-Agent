@@ -471,7 +471,7 @@ mod tests {
         assert!(super::INDEX_HTML.contains("/ba-group.js"));
         assert!(super::INDEX_HTML.contains("/ba-group.css"));
         assert!(super::INDEX_HTML.contains("data-open-channels"));
-        assert!(super::INDEX_HTML.contains("id=\"baSettingsBtn\""));
+        assert!(super::INDEX_HTML.contains("data-open-settings"));
         assert!(super::BA_SETTINGS_JS.contains("window.BloraSettings"));
         assert!(super::BA_SETTINGS_JS.contains("✦"));
         assert!(super::BA_SETTINGS_CSS.contains(".ba-settings-shell"));

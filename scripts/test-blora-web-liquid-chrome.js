@@ -19,16 +19,22 @@ const html = read('web/index.html');
 const css = read('web/blora-agent.css');
 const panelJs = read('web/ba-right-panel.js');
 
-// Header capsule structure
-assert.match(html, /class="chat-capsule bui-glass"/);
-const capsuleStart = html.indexOf('class="chat-capsule bui-glass"');
-const capsuleEnd = html.indexOf('id="baConnectorStatus"', capsuleStart);
-assert.ok(capsuleStart > 0 && capsuleEnd > capsuleStart);
-const capsuleHtml = html.slice(capsuleStart, capsuleEnd);
+// CrewRouter-style header: standalone identity button in heading + separate session toolbar below
+assert.ok(!html.includes('class="chat-capsule bui-glass"'), 'single capsule wrapper removed');
+const headingStart = html.indexOf('<div class="chat-heading">');
+const connectorStatusIdx = html.indexOf('id="baConnectorStatus"', headingStart);
+assert.ok(headingStart > 0 && connectorStatusIdx > headingStart);
+const headingHtml = html.slice(headingStart, connectorStatusIdx);
+assert.ok(headingHtml.includes('class="chat-identity"'), 'heading contains chat identity');
+assert.ok(headingHtml.includes('id="baSessionBar"'), 'heading region followed by session bar');
+const barStart = headingHtml.indexOf('id="baSessionBar"');
+assert.ok(barStart > headingHtml.indexOf('</div>'), 'session bar sits outside chat-heading');
+const sessionBarHtml = headingHtml.slice(barStart);
 for (const id of ['baContextBtn', 'baContextSummary', 'baModel', 'baModelPicker']) {
-  assert.ok(capsuleHtml.includes(`id="${id}"`), `capsule contains #${id}`);
+  assert.ok(sessionBarHtml.includes(`id="${id}"`), `session bar contains #${id}`);
 }
-assert.ok(capsuleHtml.includes('class="chat-identity"'), 'capsule contains chat identity');
+assert.ok(!headingHtml.includes('id="baSettingsBtn"'), 'no settings button cluttering chat heading');
+assert.ok(html.includes('data-open-settings'), 'settings reachable from chat tools menu');
 
 // Right panel add wrapper keeps the native select + hidden input contract
 assert.match(html, /class="ba-rp-add-wrap"[\s\S]*?<select id="baRpAdd"[\s\S]*?<\/select>[\s\S]*?class="ba-rp-add-icon"/);

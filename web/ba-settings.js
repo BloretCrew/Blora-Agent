@@ -2620,7 +2620,7 @@
           open('channels');
           return;
         }
-        const settingsBtn = target.closest('#baSettingsBtn');
+        const settingsBtn = target.closest('#baSettingsBtn, [data-open-settings]');
         if (settingsBtn) {
           event.preventDefault();
           open('channels');
