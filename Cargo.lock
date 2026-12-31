@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "blora-agent-worker"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-events",
  "blora-model",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "blora-auth"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "blora-automation"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-browser",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "blora-browser"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-types",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "blora-catalog"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-types",
  "dirs 6.0.0",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "blora-cli"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-crewrouter",
  "blora-desktop",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "blora-content"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "blora-context"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-content",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "blora-crewrouter"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-types",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "blora-desktop"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "dirs 6.0.0",
  "fs4",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "blora-events"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-content",
  "blora-types",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "blora-exec"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-content",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "blora-github"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-crewrouter",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "blora-harness"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-policy",
  "blora-types",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "blora-imagine"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-types",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "blora-lsp"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-types",
  "dirs 6.0.0",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "blora-model"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-auth",
  "blora-catalog",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "blora-model-test"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-model",
  "blora-types",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "blora-policy"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-types",
  "globset",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "blora-ptc"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-types",
  "serde_json",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "blora-runtime"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-catalog",
  "blora-content",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "blora-sdk"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-content",
  "blora-events",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "blora-sdk-protocol"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-model",
  "blora-sdk",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "blora-server"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "blora-session"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-content",
  "blora-events",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "blora-storage"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-content",
  "blora-events",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "blora-tools"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-automation",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "blora-tui"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "blora-catalog",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "blora-types"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "chrono",
  "serde",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "blora-ui-lang"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "chrono",
  "serde",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "blora-ui-protocol"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "blora-updater"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-desktop",
  "blora-types",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "blora-web"
-version = "27.0.0-beta.5"
+version = "27.0.0-beta.6"
 dependencies = [
  "blora-crewrouter",
  "blora-types",

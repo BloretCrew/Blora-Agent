@@ -1,6 +1,6 @@
 {
   "name": "@bloret-crew/blora-connector",
-  "version": "27.0.0-beta.5",
+  "version": "27.0.0-beta.6",
   "description": "Deprecated forwarding package for the blora-connector CLI shipped by @bloret-crew/blora-agent-sdk",
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -16,7 +16,7 @@
     "node": ">=18.17"
   },
   "dependencies": {
-    "@bloret-crew/blora-agent-sdk": "27.0.0-beta.5"
+    "@bloret-crew/blora-agent-sdk": "27.0.0-beta.6"
   },
   "deprecated": "Use the blora-connector binary shipped by @bloret-crew/blora-agent-sdk.",
   "repository": {
