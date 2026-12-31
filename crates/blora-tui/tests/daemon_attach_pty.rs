@@ -1135,7 +1135,17 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                 assert!(Instant::now() < deadline, "PTY delegate did not complete");
                 std::thread::sleep(Duration::from_millis(50));
             }
-            send_to_pty(&mut writer, b"/agents all\r");
+            // The initial session switch drops terminal input until the first
+            // view lands and clears the startup status line; wait for that
+            // before typing so the slash command is not swallowed.
+            wait_for_absent(&rx, &mut parser, "Daemon 主界面");
+            submit_slash_command(
+                &mut writer,
+                &rx,
+                &mut parser,
+                "/agents all",
+                "子代理 · 共享工作区",
+            );
             wait_for("completed", &mut parser);
             press_until_screen(
                 &mut writer,
@@ -1279,7 +1289,9 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         }
         wait_for("other client event", &mut parser);
         send_to_pty(&mut writer, b"/edit edit.txt\r");
-        wait_for("edit.txt", &mut parser);
+        // Wait for the editor status bar: the composer echoes "/edit edit.txt"
+        // before Enter opens the editor, so "edit.txt" alone races the arrows.
+        wait_for("^S保存", &mut parser);
         for _ in 0..6 {
             send_to_pty(&mut writer, b"\x1b[C");
         }
@@ -2095,6 +2107,54 @@ fn press_until_screen(
     }
     panic!(
         "prompt {needle:?} did not appear:\n{}",
+        parser.screen().contents()
+    );
+}
+
+fn wait_for_absent(rx: &mpsc::Receiver<Vec<u8>>, parser: &mut vt100::Parser, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !parser.screen().contents().contains(needle) {
+            return;
+        }
+        if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+            parser.process(&bytes);
+        }
+    }
+    panic!("{needle:?} never cleared: {}", parser.screen().contents());
+}
+
+fn submit_slash_command(
+    writer: &mut Box<dyn Write + Send>,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    parser: &mut vt100::Parser,
+    command: &str,
+    ready: &str,
+) {
+    send_to_pty(writer, command.as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let screen = parser.screen().contents();
+        if screen.contains(ready) {
+            return;
+        }
+        // Only resend Enter while the composer still holds the command, so an
+        // accepted command never leaks extra keys into the opened panel.
+        if screen.contains(command) {
+            send_to_pty(writer, b"\r");
+        }
+        let until = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < until {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(50)) {
+                parser.process(&bytes);
+            }
+            if parser.screen().contents().contains(ready) {
+                return;
+            }
+        }
+    }
+    panic!(
+        "slash command {command:?} did not reach {ready:?}:\n{}",
         parser.screen().contents()
     );
 }
