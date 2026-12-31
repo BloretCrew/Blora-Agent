@@ -3315,7 +3315,7 @@ impl Ui {
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         if right.open_daemon_media(std::path::PathBuf::from(&path), bytes) {
                             sidebar.set_drawer(crate::view::MobileDrawer::Right);
-                            *status = format!("预览 {path} · 点击放大 / Space 播放 · Esc 返回");
+                            status.clear();
                         } else {
                             *status = format!("无法打开媒体文件：{path}");
                         }
