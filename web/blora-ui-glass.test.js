@@ -380,3 +380,31 @@ test('runtime reconciliation keeps the droplet element and its rim lens attached
   assert.equal(drop.style.translate, '100.0px 4.0px');
   assert.equal(rim.style.getPropertyValue('--lens'), rimLens, 'rim refraction lens stays attached');
 });
+
+test('chat glass capsules (.bui-glass-capsule) mount a refraction lens and skip hidden nodes', () => {
+  const { context, document, body } = buildSandbox();
+  const host = document.createElement('div');
+  body.appendChild(host);
+  const pill = document.createElement('button');
+  pill.className = 'blora-button bui-glass-capsule';
+  pill.offsetWidth = 220; pill.offsetHeight = 34;
+  host.appendChild(pill);
+  const notice = document.createElement('div');
+  notice.className = 'ba-notice bui-glass-capsule';
+  notice.offsetWidth = 640; notice.offsetHeight = 44;
+  host.appendChild(notice);
+  const hiddenPill = document.createElement('button');
+  hiddenPill.className = 'bui-glass-capsule';
+  hiddenPill.hidden = true;
+  host.appendChild(hiddenPill);
+
+  context.BloraUIGlass.scanAll(document);
+  assert.match(pill.style.getPropertyValue('--lens'), /^url\(#bui-lens-\d+\)$/);
+  assert.match(notice.style.getPropertyValue('--lens'), /^url\(#bui-lens-\d+\)$/);
+  assert.notEqual(pill.style.getPropertyValue('--lens'), notice.style.getPropertyValue('--lens'));
+  assert.equal(hiddenPill.style.getPropertyValue('--lens'), '');
+
+  pill.hidden = true;
+  context.BloraUIGlass.scanAll(document);
+  assert.equal(pill.style.getPropertyValue('--lens'), '', 'lens detaches once capsule is hidden');
+});

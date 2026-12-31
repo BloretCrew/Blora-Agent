@@ -5589,7 +5589,7 @@
       const html = (() => {
       if (message.role === 'recap') return this.recapHtml(message);
       if (message.role === 'system') {
-        return `<div class="ba-notice${message._new ? ' cr-fade-in' : ''}">${this.renderRich(message.content || '')}</div>`;
+        return `<div class="ba-notice bui-glass-capsule${message._new ? ' cr-fade-in' : ''}">${this.renderRich(message.content || '')}</div>`;
       }
       if (message.role === 'reasoning') {
         return this.reasoningHtml(message);

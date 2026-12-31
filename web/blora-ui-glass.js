@@ -22,6 +22,7 @@
 
   const NS = 'http://www.w3.org/2000/svg';
   const PANEL_SELECTOR = '.bui-glass';
+  const CAPSULE_SELECTOR = '.bui-glass-capsule';
   const MENU_SELECTOR = '.bui-popover__panel, .blora-select__popup, .blora-dropdown__menu';
   const SEGMENT_SELECTOR = '.bui-segmented';
   const ITEM_SELECTOR = '.bui-segment';
@@ -324,6 +325,10 @@
       if (!box.isConnected) state.boxes.delete(box);
     }
     scope.querySelectorAll(PANEL_SELECTOR).forEach((el) => { if (isVisible(el)) mountLens(el, 'panel'); });
+    scope.querySelectorAll(CAPSULE_SELECTOR).forEach((el) => {
+      if (isVisible(el)) mountLens(el, 'capsule');
+      else if (state.lenses.has(el)) unmountLens(el);
+    });
     scope.querySelectorAll(MENU_SELECTOR).forEach((el) => { if (isVisible(el)) mountLens(el, 'menu'); });
     // Custom-element <blora-select> popups live in shadow DOM: style them with
     // the official liquid menu recipe and mount the same edge lens on open.
@@ -446,7 +451,7 @@
       // rescan subtrees that actually introduce glass/menu/segment/select roots,
       // and prune disconnected lenses cheaply on removals.
       const CANDIDATE_SELECTOR = [
-        PANEL_SELECTOR, MENU_SELECTOR, SEGMENT_SELECTOR, 'blora-select', '.bui-ui', '.lg-glass',
+        PANEL_SELECTOR, CAPSULE_SELECTOR, MENU_SELECTOR, SEGMENT_SELECTOR, 'blora-select', '.bui-ui', '.lg-glass',
       ].join(',');
       state.mo = new MutationObserver((records) => {
         let dirtyRoots = [];

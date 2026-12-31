@@ -672,16 +672,37 @@
   background: color-mix(in srgb, var(--blora-color-text, #000) 8%, transparent);
 }
 
-.ba-notice {
+/* 系统/切换提示：晶液玻璃条（无描边、--g-depth 高光 + 软阴影、边缘折射透镜优先） */
+#bloraAgentPage .ba-notice {
+  position: relative;
+  isolation: isolate;
   align-self: flex-start;
+  width: fit-content;
   max-width: min(760px, 100%);
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--blora-color-text-muted, var(--muted-foreground)) 8%, transparent);
-  color: var(--blora-color-text-muted, var(--muted-foreground));
-  font-size: 12px;
-  line-height: 1.5;
+  box-sizing: border-box;
+  padding: 9px 15px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--g-tint-unfocused, rgb(247 248 250 / 55%));
+  box-shadow: var(--g-depth, inset 0 1px 1px rgb(255 255 255 / 55%)), 0 8px 24px -12px oklch(.28 .07 var(--hue, 200) / .22);
+  -webkit-backdrop-filter: var(--g-fallback, blur(16px));
+  backdrop-filter: var(--lens, var(--g-fallback, blur(16px)));
+  color: var(--text-2, var(--chat-muted, var(--muted-foreground)));
+  font-size: 12.5px;
+  line-height: 1.55;
   white-space: pre-wrap;
+}
+@media (prefers-reduced-transparency: reduce) {
+  #bloraAgentPage .ba-notice {
+    background: var(--sheet, var(--chat-bg));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+:root[data-translucency="off"] #bloraAgentPage .ba-notice {
+  background: var(--g-tint-unfocused);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .ba-card {
@@ -1271,6 +1292,51 @@
 #bloraAgentPage .ba-session-bar .blora-button:disabled { opacity: .55; cursor: default; }
 #bloraAgentPage .ba-session-bar .fluent-icon { flex: none; }
 #bloraAgentPage #baModelPicker { max-inline-size: min(26rem, 48vw); }
+
+/* 身份浮层里的会话/模型选择器：液态玻璃胶囊（透镜优先、无描边、--g-depth 高光与软阴影） */
+#bloraAgentPage #baDetails :is(#baContextBtn, #baModelPicker) {
+  --blora-button-bg: transparent;
+  --blora-button-bd: transparent;
+  --blora-button-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-height: 34px;
+  max-width: min(22rem, 100%);
+  padding-inline: 13px;
+  border: 0;
+  border-radius: var(--lg-radius-pill, 999px);
+  background: var(--g-tint-bar, var(--chat-glass));
+  color: var(--chat-ink, var(--text));
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  box-shadow: var(--g-depth, inset 0 1px 1px rgb(255 255 255 / 50%)), 0 6px 18px -10px oklch(.28 .07 var(--hue, 200) / .28);
+  -webkit-backdrop-filter: var(--g-fallback, blur(16px));
+  backdrop-filter: var(--lens, var(--g-fallback, blur(16px)));
+  transition: background-color .18s var(--ease-out, ease), box-shadow .2s var(--ease-out, ease), scale .25s var(--spring-soft, ease);
+}
+#bloraAgentPage #baDetails :is(#baContextBtn, #baModelPicker):hover {
+  border-color: transparent;
+  background: var(--g-tint, var(--chat-glass));
+  color: var(--chat-ink, var(--text));
+  box-shadow: var(--g-depth, inset 0 1px 1px rgb(255 255 255 / 50%)), 0 8px 22px -10px oklch(.28 .07 var(--hue, 200) / .32);
+}
+#bloraAgentPage #baDetails :is(#baContextBtn, #baModelPicker) .fluent-icon { flex: none; }
+@media (prefers-reduced-transparency: reduce) {
+  #bloraAgentPage #baDetails :is(#baContextBtn, #baModelPicker) {
+    background: var(--sheet);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+:root[data-translucency="off"] #bloraAgentPage #baDetails :is(#baContextBtn, #baModelPicker) {
+  background: var(--g-tint-bar);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 
 .ba-model-library-dialog::part(panel) { max-width: min(68rem, calc(100vw - 2rem)); }
 .ba-model-library { display: flex; flex-direction: column; gap: 1rem; min-height: 0; }
