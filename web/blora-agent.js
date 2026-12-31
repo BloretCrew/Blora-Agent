@@ -2080,6 +2080,7 @@
       const modal = Dialog.showModal({
         title: t('模型库'),
         content: `<div class="ba-model-library">`
+          + `<div class="ba-model-crew-hint" data-crew-hint hidden></div>`
           + `<div id="baModelLibraryFilterHost"></div>`
           + `<div class="ba-model-library-split">`
           + `<nav class="ba-model-provider-pane" aria-label="${escape(t('供应商'))}">`
@@ -2094,6 +2095,20 @@
       });
       this.modelLibraryDialog = modal.element;
       modal.element.classList.add('ba-model-library-dialog');
+      let connectAfterClose = false;
+      const crewHint = modal.element.querySelector('[data-crew-hint]');
+      fetch('/api/crewrouter/connection', { credentials: 'same-origin' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(info => {
+          if (!crewHint || !crewHint.isConnected || info?.connected === true) return;
+          crewHint.hidden = false;
+          setHTML(crewHint, `<span>${escape(t('尚未连接 CrewRouter 模型服务，列表仅包含本机与 PassPort 模型。'))}</span><button type="button" class="blora-button" data-variant="outline" data-size="sm" data-crew-connect>${escape(t('连接 CrewRouter'))}</button>`);
+          crewHint.querySelector('[data-crew-connect]')?.addEventListener('click', () => {
+            connectAfterClose = true;
+            modal.element.close('connect');
+          });
+        })
+        .catch(() => {});
       const list = modal.element.querySelector('[data-model-list]');
       const providerList = modal.element.querySelector('[data-provider-list]');
       const providerTitle = modal.element.querySelector('[data-provider-title]');
@@ -2405,6 +2420,7 @@
         this.modelLibraryDialog = null;
         document.body.classList.remove('ba-model-library-active');
         document.getElementById('baModelPicker')?.focus();
+        if (connectAfterClose) setTimeout(() => { this.openConnectCenter().catch(() => {}); }, 0);
       });
       document.body.classList.add('ba-model-library-active');
       render();

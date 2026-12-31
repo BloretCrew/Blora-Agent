@@ -1340,6 +1340,8 @@
 
 .ba-model-library-dialog::part(panel) { max-width: min(68rem, calc(100vw - 2rem)); }
 .ba-model-library { display: flex; flex-direction: column; gap: 1rem; min-height: 0; }
+.ba-model-crew-hint { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 10px 12px; border-radius: 10px; font-size: 13px; color: var(--blora-color-text-muted, var(--muted-foreground)); background: color-mix(in srgb, var(--blora-color-bg-elevated, var(--card)) 80%, transparent); border: 1px solid var(--blora-color-border, var(--border)); }
+.ba-model-crew-hint[hidden] { display: none; }
 .ba-model-library-split { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 12px; height: min(62dvh, 560px); min-height: 0; }
 .ba-model-provider-pane {
   min-width: 0;
