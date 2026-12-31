@@ -381,6 +381,9 @@ async fn snowluma_http_sse_receives_stream_and_posts_actions() {
             let conn_stop = stop_flag.clone();
             let action_tx_conn = action_tx.clone();
             std::thread::spawn(move || {
+                if stream.set_nonblocking(false).is_err() {
+                    return;
+                }
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

@@ -631,6 +631,7 @@ async fn wecom_mock_ws_subscribe_callback_and_passive_reply() {
             }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -882,6 +883,7 @@ async fn feishu_mock_rest_ws_event_card_ack_and_reply_fallback() {
             }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();

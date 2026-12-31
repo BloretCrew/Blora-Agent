@@ -268,6 +268,22 @@ pub(super) fn split_in(
     }
 }
 
+/// A wide glyph painted by the underlying sheet may straddle the drawer's
+/// left edge. Clearing only the drawer leaves its leading half behind, and
+/// the terminal then swallows the drawer's first character on that row.
+fn clear_wide_left_edge(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    let Some(x) = area.x.checked_sub(1) else {
+        return;
+    };
+    for y in area.y..area.bottom() {
+        if let Some(cell) = buf.cell_mut((x, y))
+            && unicode_width::UnicodeWidthStr::width(cell.symbol()) > 1
+        {
+            cell.set_symbol(" ");
+        }
+    }
+}
+
 pub(super) fn render_panels(
     frame: &mut Frame<'_>,
     model: &FrameModel<'_>,
@@ -314,6 +330,7 @@ pub(super) fn render_panels(
         );
         dim_region(frame.buffer_mut(), dismiss, progress * 0.68, theme);
         frame.render_widget(ratatui::widgets::Clear, panel_area);
+        clear_wide_left_edge(frame.buffer_mut(), panel_area);
         frame.render_widget(Block::default().style(theme.base()), panel_area);
         if let Some(panel) = model.right_panel {
             panel.set_mobile_area(Some(panel_area));

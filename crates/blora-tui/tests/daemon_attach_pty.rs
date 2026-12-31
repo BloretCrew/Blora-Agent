@@ -824,7 +824,7 @@ fn recovery_pty(main_tui: bool) {
         wait_for("Blora daemon viewer", &mut parser);
         writer.write_all(b"\r").unwrap();
         writer.flush().unwrap();
-        wait_for("interrupted run", &mut parser);
+        wait_for("有中断的 run", &mut parser);
         writer.write_all(b"!").unwrap();
         writer.flush().unwrap();
         wait_for("请先按 h", &mut parser);
@@ -836,7 +836,7 @@ fn recovery_pty(main_tui: bool) {
         wait_for("请确认已逐项检查", &mut parser);
         writer.write_all(b"y").unwrap();
         writer.flush().unwrap();
-        wait_for("已记录你声明检查过", &mut parser);
+        wait_for("已记录核对结果", &mut parser);
         writer.write_all(b"r").unwrap();
         writer.write_all(b"reviewed replacement run").unwrap();
         writer.write_all(b"\r").unwrap();
@@ -1142,7 +1142,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                 &rx,
                 &mut parser,
                 b"\r",
-                &format!("父会话 {session_id}"),
+                &format!("父会话 {}", &session_id[..session_id.len().min(16)]),
             );
             press_until_screen(&mut writer, &rx, &mut parser, b"p", "0 running · 1 total");
             press_until_screen(&mut writer, &rx, &mut parser, b"r", "恢复 prompt");
