@@ -1,8 +1,14 @@
-# Blora Agent
+# Blora Agent <picture><img align="left" src="/docs/Bloriko.png" width="34%" alt="" /></picture>
 
-从零实现的本地优先 Agent Harness，覆盖 **Code**、**Work** 和 **Agent** 三种工作模式。
+Bloret's Harness。Blora Agent 是 [CrewRouter](github.com/BloretCrew/Blora-Agent) 的一部分。Blora Agent 包括 TUI, Web, Desktop 以及 SDK。
 
-**许可证：GNU GPL v3 或更高版本。** 见 [`LICENSE`](LICENSE)。
+![Repository size](https://img.shields.io/github/repo-size/BloretCrew/Blora-Agent?style=social&label=Repository%20size)
+![Stars](https://img.shields.io/github/stars/BloretCrew/Blora-Agent?style=social&label=Stars)
+[![npm](https://img.shields.io/npm/v/@bloret-crew%2Fblora-agent?style=flat-square&label=npm&logo=npm&logoColor=white)](https://www.npmjs.com/package/@bloret-crew/blora-agent)
+![License](https://img.shields.io/github/license/BloretCrew/Blora-Agent?label=License)
+[![Latest version](https://img.shields.io/github/v/release/BloretCrew/Blora-Agent?label=Latest%20version)](https://github.com/BloretCrew/Blora-Agent/releases)
+
+<img width="1087" height="824" alt="image" src="https://github.com/user-attachments/assets/54539979-10cd-48fa-a67b-8dfe6d83443e" />
 
 ## 能力
 
