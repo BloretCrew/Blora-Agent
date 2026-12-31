@@ -330,6 +330,7 @@ mod tests {
             updated_at: "2026-11-26T01:00:00Z".to_owned(),
             last_sequence: 17,
             run_status: Some("waiting_input".to_owned()),
+            has_user_input: false,
         }];
         let output = output::format_daemon_session_list(&sessions);
         assert_eq!(output, "ses_list  active  code  -  seq=17");

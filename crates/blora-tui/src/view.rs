@@ -2307,6 +2307,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 1,
                 latest_run_status: None,
+                has_user_input: true,
             })
             .collect()
     }

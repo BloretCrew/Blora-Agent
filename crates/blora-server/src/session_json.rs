@@ -18,6 +18,7 @@ pub(super) struct SessionListItem {
     pub(crate) last_sequence: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) run_status: Option<String>,
+    pub(crate) has_user_input: bool,
 }
 
 #[derive(Serialize)]

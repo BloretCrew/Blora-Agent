@@ -171,6 +171,7 @@ fn sessions(count: usize) -> Vec<blora_storage::SessionSummary> {
             updated_at: chrono::Utc::now(),
             last_sequence: index as u64,
             latest_run_status: None,
+            has_user_input: true,
         })
         .collect()
 }

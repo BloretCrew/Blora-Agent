@@ -145,61 +145,47 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Archive untitled sessions that only carry creation/configuration events.
+    /// Events are append-only (enforced by triggers), so pruning archives rows
+    /// instead of deleting them; session lists filter out `Archived` rows.
     pub fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(BloraError::storage)?;
-        let ids: Vec<String> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT s.id
-                     FROM sessions s
-                     WHERE (?1 IS NULL OR s.id != ?1)
-                       AND s.parent_session_id IS NULL
-                       AND s.title IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM events e
-                           WHERE e.session_id = s.id
-                             AND (e.sequence > 1 OR e.event_type != 'session.created')
-                       )
-                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM run_requests rr WHERE rr.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM checkpoints cp WHERE cp.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM subagents sa WHERE sa.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM approvals ap WHERE ap.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM session_files sf WHERE sf.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM todos td WHERE td.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM workflows wf WHERE wf.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM steers st WHERE st.session_id = s.id)
-                       AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = s.id)",
-                )
-                .map_err(BloraError::storage)?;
-            let rows = stmt
-                .query_map(params![keep.map(SessionId::as_str)], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(BloraError::storage)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(BloraError::storage)?);
-            }
-            out
-        };
-        let mut removed = 0usize;
-        for id in &ids {
-            tx.execute(
-                "UPDATE workspaces SET last_session_id = NULL WHERE last_session_id = ?1",
-                params![id],
+        let conn = self.lock();
+        let now = self.clock.now().to_rfc3339();
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET status = 'archived', updated_at = ?2
+                 WHERE status = 'active'
+                   AND (?1 IS NULL OR id != ?1)
+                   AND parent_session_id IS NULL
+                   AND (title IS NULL OR trim(title) = '' OR title = 'tui')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM events e
+                       WHERE e.session_id = sessions.id
+                         AND e.event_type NOT IN (
+                             'session.created',
+                             'routing.changed',
+                             'mode.changed',
+                             'permission.changed',
+                             'plan.mode.changed',
+                             'skill.changed'
+                         )
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM run_requests rr WHERE rr.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM checkpoints cp WHERE cp.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.child_session_id = sessions.id OR a.parent_session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM approvals ap WHERE ap.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM attachments at WHERE at.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM artifacts ar WHERE ar.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM goals gl WHERE gl.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM workflows wf WHERE wf.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM steers st WHERE st.session_id = sessions.id)
+                   AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = sessions.id)",
+                params![keep.map(SessionId::as_str), now],
             )
             .map_err(BloraError::storage)?;
-            tx.execute("DELETE FROM events WHERE session_id = ?1", params![id])
-                .map_err(BloraError::storage)?;
-            removed += tx
-                .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-                .map_err(BloraError::storage)?;
-        }
-        tx.commit().map_err(BloraError::storage)?;
-        Ok(removed)
+        Ok(changed)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
@@ -255,7 +241,11 @@ impl SqliteStore {
                             ) THEN 'waiting_input'
                             ELSE (SELECT r.status FROM runs r WHERE r.session_id = s.id
                                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                        END
+                        END,
+                        EXISTS (
+                            SELECT 1 FROM events ui
+                            WHERE ui.session_id = s.id AND ui.event_type = 'user.input'
+                        )
                  FROM sessions s
                  ORDER BY s.updated_at DESC",
             )
@@ -272,6 +262,7 @@ impl SqliteStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, bool>(9)?,
                 ))
             })
             .map_err(BloraError::storage)?;
@@ -287,6 +278,7 @@ impl SqliteStore {
                 updated_at,
                 last_sequence,
                 latest_run_status,
+                has_user_input,
             ) = row.map_err(BloraError::storage)?;
             out.push(SessionSummary {
                 id: SessionId::parse(&id)?,
@@ -301,6 +293,7 @@ impl SqliteStore {
                 updated_at: parse_time(&updated_at)?,
                 last_sequence: u64::try_from(last_sequence).unwrap_or(0),
                 latest_run_status,
+                has_user_input,
             });
         }
         Ok(out)

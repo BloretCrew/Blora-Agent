@@ -1261,6 +1261,7 @@
           if (this.connectorId) localStorage.setItem(`baWorkspace:${this.connectorId}`, this.selectedWorkspaceId || '');
         } catch (_) {}
         this.renderContextSummary();
+        this.renderSidebar();
       });
       const add = document.createElement('button');
       add.type = 'button';
@@ -3904,9 +3905,24 @@
     renderSidebar() {
       if (this.isSettingsOpen()) return;
       this.applySidebarChrome('history', t('本机会话'));
+      const activeKey = String(this.activeId ?? '');
+      const isUntitled = title => !title || !String(title).trim() || String(title).trim() === 'tui';
+      const normPath = value => String(value || '').replace(/\/+$/, '') || '/';
+      const selectedWorkspacePath = (this.workspaces || []).find(item => item.id === this.selectedWorkspaceId)?.path || '';
+      const threads = (Array.isArray(this.threads) ? this.threads : []).filter(item => {
+        if (!item || String(item.id ?? '') === activeKey) return true;
+        if (item.status === 'archived') return false;
+        const title = String(item.title || '').trim();
+        const parentId = item.parent_session_id || item.parentThreadId || '';
+        if (parentId && (isUntitled(title) || title.startsWith('[recap') || title.startsWith('subagent:'))) return false;
+        if (item.has_user_input === false && !item.runStatus && isUntitled(title)) return false;
+        if (this.mode !== 'imagine' && this.agentMode && item.mode && item.mode !== this.agentMode) return false;
+        if (selectedWorkspacePath && item.workspacePath && normPath(item.workspacePath) !== normPath(selectedWorkspacePath)) return false;
+        return true;
+      });
       this.renderHistory(
-        Array.isArray(this.threads) ? this.threads : [],
-        item => item.title || t('本机会话'),
+        threads,
+        item => (isUntitled(item.title) ? t('未命名会话') : String(item.title).trim()),
         item => item.workspacePath || t('本机电脑')
       );
     },

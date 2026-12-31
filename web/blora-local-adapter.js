@@ -620,6 +620,8 @@
       workspaceId,
       workspacePath: session.workspace_path,
       title: session.title || '',
+      parent_session_id: session.parent_session_id || null,
+      has_user_input: session.has_user_input === true,
       mode: session.mode || 'code',
       agentMode: session.mode || 'code',
       status: session.status || 'idle',

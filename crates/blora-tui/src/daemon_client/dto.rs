@@ -27,6 +27,8 @@ pub struct DaemonSessionSummary {
     pub last_sequence: u64,
     #[serde(default)]
     pub run_status: Option<String>,
+    #[serde(default)]
+    pub has_user_input: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

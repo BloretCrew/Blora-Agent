@@ -123,7 +123,10 @@ impl SessionPicker {
         let hide_empty = crate::settings::hide_empty_sessions();
         let mut visible_sessions: Vec<&SessionSummary> = sessions
             .iter()
-            .filter(|session| !crate::view::is_hidden_child_session(session))
+            .filter(|session| {
+                session.status != blora_types::SessionStatus::Archived
+                    && !crate::view::is_hidden_child_session(session)
+            })
             .collect();
         // Keep the currently opened child session addressable so reopening the
         // picker on a child session highlights it instead of silently jumping
@@ -408,6 +411,7 @@ mod tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                has_user_input: true,
             })
             .collect::<Vec<_>>();
         let mut picker = PickerCoordinator::new(1).open(&sessions, None);
@@ -455,6 +459,7 @@ mod tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                has_user_input: true,
             })
             .collect::<Vec<_>>();
         let mut picker = SessionPicker::new(&sessions, None, 1);
@@ -823,6 +828,7 @@ impl SessionPickerBackend for crate::daemon_client::DaemonClient {
                         .with_timezone(&chrono::Utc),
                     last_sequence: summary.last_sequence,
                     latest_run_status: summary.run_status,
+                    has_user_input: summary.has_user_input,
                 })
             })
             .collect()
@@ -1381,6 +1387,7 @@ mod coordinator_tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                has_user_input: true,
             })
             .collect();
         let mut index = 0;
@@ -1462,6 +1469,7 @@ mod coordinator_tests {
             last_sequence: 0,
             updated_at: chrono::Utc::now(),
             latest_run_status: None,
+            has_user_input: true,
         }];
         let mut picker = coordinator.open(&sessions, None);
         let opened = picker.generation;
@@ -1487,6 +1495,7 @@ mod coordinator_tests {
             last_sequence: 0,
             updated_at: chrono::Utc::now(),
             latest_run_status: None,
+            has_user_input: true,
         }];
         let picker = coordinator.open(&sessions, None);
         let generation = picker.generation;
@@ -1557,6 +1566,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 0,
                 latest_run_status: None,
+                has_user_input: true,
             }],
         };
         let coordinator = PickerCoordinator::new(2);
@@ -1591,6 +1601,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 0,
                 latest_run_status: None,
+                has_user_input: true,
             }],
         };
         let coordinator = PickerCoordinator::new(8);
@@ -1655,6 +1666,7 @@ mod coordinator_tests {
             last_sequence: 0,
             updated_at: chrono::Utc::now(),
             latest_run_status: None,
+            has_user_input: true,
         };
         let parent = make("main", None);
         let recap = make("[recap] summary", Some(&parent_id));
@@ -1690,6 +1702,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 1,
                 latest_run_status: None,
+                has_user_input: true,
             }],
         };
         let coordinator = PickerCoordinator::new(8);

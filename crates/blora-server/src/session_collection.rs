@@ -199,6 +199,7 @@ pub(super) async fn list_sessions(
             updated_at: session.updated_at.to_rfc3339(),
             last_sequence: session.last_sequence,
             run_status: session.latest_run_status.clone(),
+            has_user_input: session.has_user_input,
         })
         .collect();
     Ok(Json(out))

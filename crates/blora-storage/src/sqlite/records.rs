@@ -205,6 +205,7 @@ pub struct SessionSummary {
     pub updated_at: DateTime<Utc>,
     pub last_sequence: u64,
     pub latest_run_status: Option<String>,
+    pub has_user_input: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

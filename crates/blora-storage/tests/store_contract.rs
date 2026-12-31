@@ -198,3 +198,118 @@ fn runtime_accepts_an_in_memory_store_trait_object() {
         .unwrap();
     assert_eq!(runtime.last_sequence(&session).unwrap(), 1);
 }
+
+use blora_events::{ModeChanged, RoutingChanged};
+use blora_types::SessionId;
+fn create_untitled(store: &SqliteStore) -> SessionId {
+    store
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: "/work".to_owned(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn prune_removes_config_only_sessions_and_list_flags_user_input() {
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    // Sessions that only received initial routing / mode configuration have
+    // last_sequence > 1, but are still empty conversations.
+    let config_only = create_untitled(&store);
+    store
+        .append(NewEvent::new(
+            config_only.clone(),
+            KnownPayload::RoutingChanged(RoutingChanged {
+                from_provider: None,
+                to_provider: "crewrouter".to_owned(),
+                from_model: None,
+                to_model: "model-1".to_owned(),
+            }),
+        ))
+        .unwrap();
+    store
+        .append(NewEvent::new(
+            config_only.clone(),
+            KnownPayload::ModeChanged(ModeChanged {
+                from: Mode::Code,
+                to: Mode::Agent,
+            }),
+        ))
+        .unwrap();
+
+    let kept_empty = create_untitled(&store);
+    store
+        .append(NewEvent::new(
+            kept_empty.clone(),
+            KnownPayload::RoutingChanged(RoutingChanged {
+                from_provider: None,
+                to_provider: "crewrouter".to_owned(),
+                from_model: None,
+                to_model: "model-1".to_owned(),
+            }),
+        ))
+        .unwrap();
+
+    let with_input = create_untitled(&store);
+    store
+        .append(NewEvent::new(
+            with_input.clone(),
+            KnownPayload::UserInput(UserInput {
+                text: "hello".to_owned(),
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+
+    let named_empty = store
+        .create_session(CreateSession {
+            title: Some("已命名草稿".to_owned()),
+            workspace_path: "/work".to_owned(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+
+    let summaries = store.list_sessions().unwrap();
+    let by_id = |id: &SessionId| {
+        summaries
+            .iter()
+            .find(|row| row.id == *id)
+            .unwrap_or_else(|| panic!("missing session {id}"))
+    };
+    assert!(by_id(&config_only).last_sequence > 1);
+    assert!(!by_id(&config_only).has_user_input);
+    assert!(by_id(&with_input).has_user_input);
+
+    let removed = store
+        .prune_empty_sessions(Some(&kept_empty))
+        .expect("prune SQL must succeed against real schema");
+    assert_eq!(removed, 1);
+
+    let after = store.list_sessions().unwrap();
+    let status_of = |id: &SessionId| after.iter().find(|row| row.id == *id).map(|row| row.status);
+    assert_eq!(
+        status_of(&config_only),
+        Some(blora_types::SessionStatus::Archived)
+    );
+    assert_eq!(
+        status_of(&kept_empty),
+        Some(blora_types::SessionStatus::Active)
+    );
+    assert_eq!(
+        status_of(&with_input),
+        Some(blora_types::SessionStatus::Active)
+    );
+    assert_eq!(
+        status_of(&named_empty),
+        Some(blora_types::SessionStatus::Active)
+    );
+    assert_eq!(
+        store.prune_empty_sessions(Some(&kept_empty)).unwrap(),
+        0,
+        "already-archived sessions are not pruned twice"
+    );
+}

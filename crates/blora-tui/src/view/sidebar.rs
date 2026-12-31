@@ -288,8 +288,12 @@ pub(crate) fn is_empty_session(
     projection.map_or_else(
         || {
             summary.is_some_and(|session| {
-                session.last_sequence <= 1
-                    && session.title.is_none()
+                !session.has_user_input
+                    && session
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .map_or(true, |title| title.is_empty() || title == "tui")
                     && session.latest_run_status.is_none()
                     && session.parent_session_id.is_none()
             })
@@ -372,6 +376,8 @@ fn sidebar_session_indices(
         .filter(|(index, session)| {
             Path::new(&session.workspace_path) == workspace
                 && (session.mode == mode || *index == active_index)
+                && (session.status != blora_types::SessionStatus::Archived
+                    || *index == active_index)
                 && (*index == active_index
                     || (!is_hidden_child_session(session)
                         && (!hide_empty || !is_empty_session(None, Some(session)))))
@@ -570,6 +576,41 @@ impl SidebarState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_empty_session_ignores_config_events_and_sequence() {
+        let session = SessionSummary {
+            id: blora_types::SessionId::generate(),
+            parent_session_id: None,
+            title: None,
+            workspace_path: "/work".to_owned(),
+            mode: Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            updated_at: chrono::Utc::now(),
+            last_sequence: 4,
+            latest_run_status: None,
+            has_user_input: false,
+        };
+        assert!(is_empty_session(None, Some(&session)));
+
+        let with_input = SessionSummary {
+            has_user_input: true,
+            ..session.clone()
+        };
+        assert!(!is_empty_session(None, Some(&with_input)));
+
+        let named = SessionSummary {
+            title: Some("草稿".to_owned()),
+            ..session.clone()
+        };
+        assert!(!is_empty_session(None, Some(&named)));
+
+        let tui_placeholder = SessionSummary {
+            title: Some("tui".to_owned()),
+            ..session
+        };
+        assert!(is_empty_session(None, Some(&tui_placeholder)));
+    }
 
     #[test]
     fn drawer_closes_only_when_its_layout_threshold_is_crossed() {

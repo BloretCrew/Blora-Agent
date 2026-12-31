@@ -187,6 +187,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             last_sequence: 0,
             latest_run_status: None,
+            has_user_input: true,
         };
         let mut title = WindowTitle::default();
         assert_eq!(
@@ -209,6 +210,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             last_sequence: 0,
             latest_run_status: None,
+            has_user_input: true,
         };
         let mut title = WindowTitle::default();
         let mut output = Vec::new();
