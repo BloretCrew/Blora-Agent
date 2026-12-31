@@ -715,14 +715,23 @@ fn lan_daemon_start_uses_saved_network_settings_and_requires_access_token() {
         Err(ureq::Error::Status(status, _)) => status,
         Err(error) => panic!("request failed: {error}"),
     };
-    assert_eq!(status(ureq::get(&url).call()), 401);
+    // Fresh connection per request: pooled keep-alive sockets can surface
+    // EINVAL on macOS when reused across requests.
+    let raw_agent = ureq::AgentBuilder::new().max_idle_connections(0).build();
+    assert_eq!(status(raw_agent.get(&url).call()), 401);
     assert_eq!(
-        status(ureq::get(&url).set("Authorization", "Bearer wrong").call()),
+        status(
+            raw_agent
+                .get(&url)
+                .set("Authorization", "Bearer wrong")
+                .call()
+        ),
         401
     );
     assert_eq!(
         status(
-            ureq::get(&url)
+            raw_agent
+                .get(&url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .call()
         ),
@@ -731,7 +740,10 @@ fn lan_daemon_start_uses_saved_network_settings_and_requires_access_token() {
 
     // Browser login via one-time pairing code: form POST sets an HttpOnly
     // session cookie, the code is single-use, and revoking sessions kills it.
-    let browser = ureq::AgentBuilder::new().redirects(0).build();
+    let browser = ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .build();
     let login_url = format!("http://127.0.0.1:{port}/api/lan-login");
     let origin = format!("http://127.0.0.1:{port}");
     let pairing_view = client

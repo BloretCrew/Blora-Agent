@@ -5313,6 +5313,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fake_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
@@ -5323,6 +5324,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn video_attachments_and_markdown_render_posters_and_fallbacks() {
         let _lock = crate::video::test_tool_lock();
@@ -5521,6 +5523,7 @@ mod tests {
         assert_eq!(cache.visible_image_targets(24, 0)[0].1.cells, updated.cells);
     }
 
+    #[cfg(unix)]
     #[test]
     fn imagine_video_attachments_render_poster_and_caption() {
         let _lock = crate::video::test_tool_lock();

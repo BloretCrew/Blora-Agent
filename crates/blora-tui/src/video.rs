@@ -896,7 +896,6 @@ pub(crate) fn test_tool_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn sample_probe() -> &'static str {
         r#"{"streams":[{"width":1280,"height":720,"duration":"12.500000","r_frame_rate":"30000/1001"}],"format":{"duration":"12.500000"}}"#
@@ -953,7 +952,9 @@ mod tests {
         assert_eq!(format_duration(3_723_000), "1:02:03");
     }
 
+    #[cfg(unix)]
     fn fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
@@ -962,6 +963,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn fake_ffprobe_and_ffmpeg_produce_a_rendered_poster() {
         let dir = tempfile::tempdir().unwrap();
@@ -1044,6 +1046,7 @@ mod tests {
         assert_eq!(frame.rows, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn video_playback_reads_raw_frames_and_encodes_with_same_id() {
         let _lock = test_tool_lock();

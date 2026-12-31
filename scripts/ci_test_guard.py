@@ -179,6 +179,11 @@ def summarize(log_paths, stall_notes):
             emit_error(f"failure: {name}", body)
     for note in stall_notes:
         emit_error("test watchdog stall", note)
+    if not failures_by_bin and not failed_names and not stall_notes:
+        for path in log_paths:
+            if os.path.exists(path):
+                emit_error("test command failed without test summary", tail_log(path, 30))
+                break
 
 
 def progress_tail(path, prefix="[agent_403]", max_lines=12):

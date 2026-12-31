@@ -105,8 +105,11 @@ pub(super) fn connect_with_tokens(
             control_token,
             ..Connection::default()
         })),
+        // Disable pooling: reusing an idle connection to the daemon can hit
+        // EINVAL (os error 22) on macOS when reading the next response.
         agent: ureq::AgentBuilder::new()
             .redirects(0)
+            .max_idle_connections(0)
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(30))
             .build(),

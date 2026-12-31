@@ -413,6 +413,7 @@ fn pasted_video_attachment_renders_poster_and_click_opens_external_player() {
             .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("mp4")),
         "pasted video path should be stored as an attachment"
     );
+    harness.drain(Duration::from_millis(300));
     let (x, y) = harness
         .caption_position("▶ demo.mp4")
         .expect("caption row should be visible");
@@ -420,7 +421,6 @@ fn pasted_video_attachment_renders_poster_and_click_opens_external_player() {
         !harness.model.requests.lock().unwrap().is_empty(),
         "submitting a pasted video should reach the model"
     );
-    harness.drain(Duration::from_millis(300));
     harness.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
     assert!(
         harness.wait_for(
@@ -434,8 +434,13 @@ fn pasted_video_attachment_renders_poster_and_click_opens_external_player() {
         harness.screen()
     );
     assert!(
-        harness.screen().contains("正在打开视频：demo.mp4")
-            || harness.screen().contains("正在打开视频")
+        harness.wait_for(
+            |harness| harness.screen().contains("正在打开视频：demo.mp4")
+                || harness.screen().contains("正在打开视频"),
+            Duration::from_secs(5)
+        ),
+        "expected the open status message:\n{}",
+        harness.screen()
     );
 }
 
