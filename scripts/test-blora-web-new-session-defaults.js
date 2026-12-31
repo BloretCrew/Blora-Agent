@@ -259,8 +259,33 @@ async function testComposerAppliesNewSessionDefaults() {
   assert.equal(page.modelDisplayName(page.selectedModel()), 'crewrouter · 11111111…');
 }
 
+
+async function testStartNewKeepsCurrentMode() {
+  // Mode inherited from an opened thread (not yet persisted to localStorage)
+  // must survive clicking "新对话" even when the configured default is code.
+  const { page } = agentHarness();
+  page.agentMode = 'agent';
+  page.loadNewSessionDefaults = async () => ({
+    new_session_mode: 'code',
+    new_session_permission_mode: 'auto',
+  });
+  page.loadHistory = async () => {};
+  page.fadeThreadOut = async () => {};
+  await page.startNew();
+  assert.equal(page.agentMode, 'agent');
+
+  const { page: workPage } = agentHarness({ baAgentMode: 'agent' });
+  workPage.agentMode = 'work';
+  workPage.loadNewSessionDefaults = async () => ({ new_session_mode: 'code' });
+  workPage.loadHistory = async () => {};
+  workPage.fadeThreadOut = async () => {};
+  await workPage.startNew();
+  assert.equal(workPage.agentMode, 'work');
+}
+
 (async () => {
   await testLocalAdapterModelsIncludeCrewRouter();
+  await testStartNewKeepsCurrentMode();
   await testComposerAppliesNewSessionDefaults();
   console.log('web new-session defaults regression checks passed');
 })().catch(error => {

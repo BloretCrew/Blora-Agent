@@ -4282,10 +4282,11 @@
       this.confirmedBypassFor = null;
       const defaults = await this.loadNewSessionDefaults();
       if (defaults && (defaults.new_session_mode || defaults.new_session_permission_mode || defaults.new_session_model)) {
-        this.applyNewSessionDefaultsToComposer(defaults);
+        this.applyNewSessionDefaultsToComposer(defaults, { preserveMode: true });
       } else {
         this.syncLocalPermission('auto');
       }
+      this.renderAgentMode();
       this.localStopped = false;
       this.localSequence = 0;
       this.renderConnectorStatus();
@@ -4316,13 +4317,13 @@
       }
     },
 
-    applyNewSessionDefaultsToComposer(prefs = this._newSessionDefaults) {
+    applyNewSessionDefaultsToComposer(prefs = this._newSessionDefaults, options = {}) {
       const p = prefs || {};
       const mode = String(p.new_session_mode || '').trim();
-      // The configured default mode only seeds a composer the user has never
-      // chosen a mode for; starting a new conversation must not switch the
-      // mode the user is currently using.
-      if (['code', 'work', 'agent'].includes(mode) && !this._hasUserSelectedAgentMode()) {
+      // The configured default mode only seeds a composer on initial open when
+      // the user has never chosen a mode. Starting a new conversation must never
+      // change the mode currently shown in the composer (Agent stays Agent).
+      if (!options.preserveMode && ['code', 'work', 'agent'].includes(mode) && !this._hasUserSelectedAgentMode()) {
         this.agentMode = mode;
         this.renderAgentMode();
       }
