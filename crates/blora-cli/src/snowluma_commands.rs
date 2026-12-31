@@ -280,7 +280,7 @@ pub(crate) fn deploy_for_channel(
     let client = daemon_client(home)?;
     if !args.yes_consent {
         return Err(
-            "SnowLuma --deploy 需添加 `--yes-consent` 确认同意其 EULA 与隐私政策（非商业许可，详见 https://github.com/SnowLuma/SnowLuma 的 EULA.md）"
+            "SnowLuma --deploy 需添加 `--yes-consent` 确认同意其 EULA 与隐私政策（非商业许可，详见 https://github.com/TomyJan/SnowLuma 的 EULA.md）"
                 .into(),
         );
     }

@@ -305,14 +305,14 @@
       + '</select></label>'
       + field('版本号（留空自动获取最新正式版）', 'version', f.version, { placeholder: '如 2.4.2 或 latest' })
       + field('GitHub 镜像/加速前缀（可选）', 'mirror', f.mirror, { placeholder: '如 https://ghproxy.com（留空直连 GitHub）' })
-      + field('GitHub 仓库（可选）', 'githubRepo', f.githubRepo, { placeholder: '默认 SnowLuma/SnowLuma，可填镜像仓库 owner/name' })
+      + field('GitHub 仓库（可选）', 'githubRepo', f.githubRepo, { placeholder: '默认 TomyJan/SnowLuma（原主仓库已停更），一般无需修改' })
       + field('离线安装包路径（可选）', 'localPackage', f.localPackage, { placeholder: '本机 .tar.gz / .zip 路径，填后跳过在线下载' })
       + field('Docker 镜像（Docker 模式使用）', 'dockerImage', f.dockerImage, { placeholder: 'motricseven7/snowluma' })
       + '</div>'
       + '<div class="ba-settings-consent-box">'
       + '<h4>许可协议</h4>'
       + '<p>SnowLuma 是独立第三方项目，采用<strong>源码可见非商业许可</strong>（非 OSI 开源许可），与腾讯/QQ 无隶属或授权关系。商业使用或公开发布修改版需事先取得书面授权。</p>'
-      + '<p class="ba-settings-muted">协议原文：EULA.md · PRIVACY.md · LICENSE（<code>https://github.com/SnowLuma/SnowLuma</code>）</p>'
+      + '<p class="ba-settings-muted">协议原文：EULA.md · PRIVACY.md · LICENSE（<code>https://github.com/TomyJan/SnowLuma</code>）</p>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="acceptEula"' + (f.acceptEula ? ' checked' : '') + '><span>我已阅读并同意 SnowLuma《最终用户许可协议》（EULA）</span></label>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="acceptPrivacy"' + (f.acceptPrivacy ? ' checked' : '') + '><span>我已阅读并同意 SnowLuma《隐私政策》（PRIVACY）</span></label>'
       + '</div></section>';

@@ -610,7 +610,7 @@ async fn fetch_release_custom_repo_uses_release_base_and_avoids_api_rate_limit()
     let base = spawn_router(app).await;
 
     // 1) Custom repo without explicit release_base: asset URLs must follow custom repo,
-    //    not browser_download_url from upstream SnowLuma/SnowLuma.
+    //    not stale upstream browser_download_url stored in mirrored metadata.
     let src = ReleaseSource {
         repo: Some("Someone/SnowLuma-Mirror".into()),
         api_base: Some("http://127.0.0.1:1".into()),

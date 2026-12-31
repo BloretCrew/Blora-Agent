@@ -293,7 +293,7 @@ fn build_fields_for_step(
             keep("github_repo", ""),
             false,
             true,
-            "默认 SnowLuma/SnowLuma；官方不可用时填镜像仓库 owner/name",
+            "默认 TomyJan/SnowLuma（原主仓库已停更下线），一般无需修改",
         ),
         field(
             "local_package",

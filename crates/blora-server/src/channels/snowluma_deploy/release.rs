@@ -10,9 +10,11 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-pub(crate) const DEFAULT_GITHUB_REPO: &str = "SnowLuma/SnowLuma";
+/// Upstream `SnowLuma/SnowLuma` is no longer publicly available (404); default to the
+/// mirror repository that retains official release assets and metadata.
+pub(crate) const DEFAULT_GITHUB_REPO: &str = "TomyJan/SnowLuma";
 pub(crate) const DEFAULT_RELEASE_BASE: &str =
-    "https://github.com/SnowLuma/SnowLuma/releases/download";
+    "https://github.com/TomyJan/SnowLuma/releases/download";
 pub(crate) const DEFAULT_API_BASE: &str = "https://api.github.com";
 
 /// Source configuration for fetching SnowLuma release metadata and assets.
@@ -72,7 +74,7 @@ pub(crate) fn validate_repo(repo: &str) -> Result<(), String> {
     };
     if parts.len() != 2 || !parts.iter().all(|p| valid_part(p)) {
         return Err(format!(
-            "GitHub 仓库格式无效：{repo}（应为 owner/name，例如 SnowLuma/SnowLuma）"
+            "GitHub 仓库格式无效：{repo}（应为 owner/name，例如 TomyJan/SnowLuma）"
         ));
     }
     Ok(())
@@ -235,6 +237,21 @@ fn parse_checksums(text: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
+/// Mirrored release.json keeps `browser_download_url` pointing at the original
+/// upstream repo. Only trust it when it already lives under `release_base`;
+/// otherwise resolve the asset from `release_base` so downloads hit the selected repo.
+fn asset_raw_url(
+    release_base: &str,
+    tag_name: &str,
+    name: &str,
+    browser_url: Option<&str>,
+) -> String {
+    browser_url
+        .filter(|u| u.starts_with(&format!("{release_base}/")))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{release_base}/{tag_name}/{name}"))
+}
+
 pub(crate) fn fetch_release(
     source: &ReleaseSource,
     version: Option<&str>,
@@ -327,27 +344,13 @@ pub(crate) fn fetch_release(
             .get("size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        // When a custom repo or release_base is used (e.g. a mirror fork after upstream
-        // disappeared), release.json's browser_download_url still points at the original
-        // upstream repo; resolve assets against the configured release_base instead.
-        let use_custom_base = source
-            .repo
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty() && s != DEFAULT_GITHUB_REPO)
-            || source
-                .release_base
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-        let raw_url = if use_custom_base {
-            format!("{release_base}/{tag_name}/{name}")
-        } else {
+        let raw_url = asset_raw_url(
+            &release_base,
+            &tag_name,
+            &name,
             item.get("browser_download_url")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{release_base}/{tag_name}/{name}"))
-        };
+                .and_then(serde_json::Value::as_str),
+        );
         let download_url = apply_mirror(&raw_url, mirror);
         let digest = item
             .get("digest")
@@ -488,7 +491,7 @@ mod tests {
     #[test]
     fn release_source_urls_follow_custom_repo() {
         let default_src = ReleaseSource::default();
-        assert_eq!(default_src.repo_name(), "SnowLuma/SnowLuma");
+        assert_eq!(default_src.repo_name(), "TomyJan/SnowLuma");
         assert_eq!(default_src.release_base_url(), DEFAULT_RELEASE_BASE);
         assert_eq!(default_src.api_base_url(), DEFAULT_API_BASE);
 
@@ -518,7 +521,7 @@ mod tests {
 
     #[test]
     fn validate_repo_rejects_bad_owner_or_name() {
-        assert!(validate_repo("SnowLuma/SnowLuma").is_ok());
+        assert!(validate_repo("TomyJan/SnowLuma").is_ok());
         assert!(validate_repo("a/b.c-d_e").is_ok());
         assert!(validate_repo("").is_err());
         assert!(validate_repo("owner-only").is_err());
@@ -527,4 +530,41 @@ mod tests {
         assert!(validate_repo("owner/..").is_err());
         assert!(validate_repo("owner/a b").is_err());
     }
+
+    #[test]
+    fn default_source_uses_mirror_and_rewrites_upstream_asset_urls() {
+        let src = ReleaseSource::default();
+        assert_eq!(src.repo_name(), "TomyJan/SnowLuma");
+        let release_base = src.release_base_url();
+        assert_eq!(
+            release_base,
+            "https://github.com/TomyJan/SnowLuma/releases/download"
+        );
+        // Backed-up metadata still carries upstream browser_download_url -> rewritten.
+        assert_eq!(
+            asset_raw_url(
+                &release_base,
+                "v2.4.2",
+                "a.tar.gz",
+                Some("https://github.com/SnowLuma/SnowLuma/releases/download/v2.4.2/a.tar.gz"),
+            ),
+            "https://github.com/TomyJan/SnowLuma/releases/download/v2.4.2/a.tar.gz"
+        );
+        // Metadata URL already under release_base is preserved.
+        assert_eq!(
+            asset_raw_url(
+                &release_base,
+                "v2.4.2",
+                "a.tar.gz",
+                Some(&format!("{release_base}/v2.4.2/a.tar.gz"))
+            ),
+            format!("{release_base}/v2.4.2/a.tar.gz")
+        );
+        // Missing browser_download_url falls back to release_base layout.
+        assert_eq!(
+            asset_raw_url(&release_base, "v2.4.2", "a.tar.gz", None),
+            format!("{release_base}/v2.4.2/a.tar.gz")
+        );
+    }
 }
+
