@@ -1221,7 +1221,13 @@ pub fn render_mobile_drawer(
     };
     let progress = progress.clamp(0.0, 1.0);
     dim_region(frame.buffer_mut(), terminal, (1.0 - progress) * 0.68, theme);
-    let width = ((terminal.width as f64 * progress).round() as u16).clamp(1, terminal.width.max(1));
+    let max_width = if side == MobileDrawer::Left && terminal.width >= 20 {
+        terminal.width.saturating_sub(4).min(40)
+    } else {
+        terminal.width
+    };
+    let target_width = max_width.min(terminal.width).max(1);
+    let width = ((target_width as f64 * progress).round() as u16).clamp(1, target_width);
     let area = match side {
         MobileDrawer::Left => Rect::new(terminal.x, terminal.y, width, terminal.height),
         MobileDrawer::Right => Rect::new(
@@ -1267,18 +1273,20 @@ pub fn render_mobile_drawer(
             hits.mobile_left_rows.clear();
             let sidebar_area = area;
             let mut left_hits = HitMap::default();
-            frame.render_widget(Block::default().style(theme.on_glass()), area);
+            frame.render_widget(ratatui::widgets::Clear, sidebar_area);
+            frame.render_widget(Block::default().style(theme.base()), sidebar_area);
             render_sidebar(frame, sidebar_area, model, theme, &mut left_hits);
             hits.mobile_left_rows = left_hits.sidebar_rows;
-            let close = Rect::new(area.x, area.y, 1, 1);
-            frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
+            let close = Rect::new(area.right().saturating_sub(2), area.y, 1, 1);
+            frame.render_widget(
+                Paragraph::new("×").style(theme.fg(theme.rose).bg(theme.bg)),
+                close,
+            );
             hits.mobile_drawer_close = Some(close);
             hits.mobile_drawer_dismiss = Some(Rect::new(
-                area.right().saturating_sub(1),
+                area.right(),
                 area.y,
-                terminal
-                    .right()
-                    .saturating_sub(area.right().saturating_sub(1)),
+                terminal.right().saturating_sub(area.right()),
                 area.height,
             ));
         }

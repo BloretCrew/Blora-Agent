@@ -1685,6 +1685,36 @@ mod tests {
     }
 
     #[test]
+    fn left_drawer_clears_background_text_and_leaves_dismiss_margin() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        model.input = "底层草稿文字不应透出到侧边栏";
+        model.mobile_drawer = MobileDrawer::Left;
+        model.drawer_progress = 1.0;
+
+        for (width, height) in [(36, 32), (40, 24), (64, 30)] {
+            let (terminal, hits) = sidebar_frame(width, height, &model);
+            let rendered = frame_text(&terminal);
+            assert!(
+                !rendered.contains("底层草稿文字"),
+                "{width}x{height}: {rendered}"
+            );
+            assert!(rendered.contains("Blora"));
+            assert!(rendered.contains("最近会话"));
+
+            let close = hits.mobile_drawer_close.expect("drawer close button");
+            assert!(close.x > 1 && close.x < width - 1);
+            assert_eq!(hits.hit(close.x, close.y), Some(Hit::MobileDrawerClose));
+            assert_eq!(
+                hits.hit(width - 1, height / 2),
+                Some(Hit::MobileDrawerDismiss)
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(1, 1)].bg, Theme::current().bg);
+        }
+    }
+
+    #[test]
     fn zero_width_right_drawer_keeps_close_inside_frame() {
         let sidebar = SidebarState::default();
         let mut model = sidebar_model(&[], &sidebar);
@@ -1741,7 +1771,8 @@ mod tests {
         terminal
             .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
             .unwrap();
-        assert_eq!(hits.hit(0, 0), Some(Hit::MobileDrawerClose));
+        let close = hits.mobile_drawer_close.expect("left drawer close button");
+        assert_eq!(hits.hit(close.x, close.y), Some(Hit::MobileDrawerClose));
         assert_eq!(hits.hit(39, 12), Some(Hit::MobileDrawerDismiss));
         assert_eq!(hits.hit(20, 10), None);
 
