@@ -68,8 +68,10 @@ pub(crate) mod channels_dialog;
 mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
+#[cfg(test)]
+pub(crate) use session_dialogs::render_settings_page;
 pub(crate) use session_dialogs::{
-    render_harness_dialog, render_permission_dialog, render_settings_dialog, render_settings_page,
+    render_harness_dialog, render_permission_dialog, render_settings_dialog,
     render_settings_page_with_options,
 };
 mod sidebar;
@@ -1722,7 +1724,9 @@ mod tests {
         model.right_panel = Some(&panel);
         model.mobile_drawer = MobileDrawer::Right;
         let (_, hits) = sidebar_frame(24, 10, &model);
-        assert!(hits.mobile_drawer_close.unwrap().right() <= 24);
+        let close = hits.mobile_drawer_close.expect("drawer close button");
+        assert!(close.right() <= 24);
+        assert_eq!(hits.hit(close.x, close.y), Some(Hit::MobileDrawerClose));
     }
 
     #[test]
@@ -1781,8 +1785,10 @@ mod tests {
         terminal
             .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
             .unwrap();
-        assert_eq!(hits.hit(0, 0), Some(Hit::MobileDrawerClose));
-        assert_eq!(hits.hit(0, 12), None);
+        let close = hits.mobile_drawer_close.expect("right drawer close button");
+        assert_eq!(hits.hit(close.x, close.y), Some(Hit::MobileDrawerClose));
+        assert_eq!(hits.hit(0, 12), Some(Hit::MobileDrawerDismiss));
+        assert_eq!(hits.hit(20, 12), None);
 
         model.mobile_drawer = MobileDrawer::None;
         terminal

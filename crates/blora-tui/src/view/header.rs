@@ -68,8 +68,30 @@ pub fn render_header(
     model: &FrameModel<'_>,
     theme: &Theme,
     hits: &mut HitMap,
+    left_toggle: bool,
+    right_toggle: bool,
 ) {
-    let inner = inset(area);
+    let outer = inset(area);
+    let mut inner = outer;
+    if left_toggle && outer.width >= 4 {
+        let rect = Rect::new(outer.x, outer.y, 2, 1);
+        frame.render_widget(
+            Paragraph::new("≡ ").style(theme.fg(theme.rose).bg(theme.bg)),
+            rect,
+        );
+        hits.mobile_left_toggle = Some(rect);
+        inner.x = inner.x.saturating_add(3);
+        inner.width = inner.width.saturating_sub(3);
+    }
+    if right_toggle && outer.width >= 4 {
+        let rect = Rect::new(outer.right().saturating_sub(2), outer.y, 2, 1);
+        frame.render_widget(
+            Paragraph::new("◧").style(theme.fg(theme.rose).bg(theme.bg)),
+            rect,
+        );
+        hits.mobile_right_toggle = Some(rect);
+        inner.width = inner.width.saturating_sub(3);
+    }
     let session = model
         .projection
         .and_then(|projection| projection.session.as_ref());
@@ -211,16 +233,6 @@ pub fn render_header(
             last.style = hover_bg(hits.harness, harness_style);
         }
     }
-    if inner.width < 60 {
-        hits.session_picker = header_item(
-            &mut left,
-            left_area,
-            separator,
-            &i18n::tr("dialog.sessions", "会话"),
-            theme.fg(theme.text_dim),
-            false,
-        );
-    }
     hits.mode = header_item(
         &mut left,
         left_area,
@@ -238,7 +250,12 @@ pub fn render_header(
             last.style = hover_bg(hits.mode, theme.fg(theme.sage));
         }
     }
-    let navigation = format!("‹ {counter} ›");
+    let compact_nav = inner.width < 48;
+    let navigation = if compact_nav {
+        format!("‹{counter}›")
+    } else {
+        format!("‹ {counter} ›")
+    };
     if let Some(nav) = header_item(
         &mut left,
         left_area,
@@ -247,7 +264,7 @@ pub fn render_header(
         theme.dim(),
         false,
     ) {
-        let arrow_w = if nav.width >= 5 { 2 } else { 1 };
+        let arrow_w = (if compact_nav { 1 } else { 2 }).min(nav.width);
         hits.prev_session = Some(Rect::new(nav.x, nav.y, arrow_w, 1));
         hits.next_session = Some(Rect::new(
             nav.right().saturating_sub(arrow_w),

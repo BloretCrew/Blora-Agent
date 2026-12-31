@@ -900,7 +900,6 @@ pub(super) fn route_drawer_hover(
         }
         Some(view::Hit::MobilePanelTab(_)) => {
             panel.event(event, runtime, workspace);
-            animate_drawer_close(animation, now);
             DrawerHoverEvent::DelegatePanel
         }
         _ => DrawerHoverEvent::Continue,
@@ -1146,7 +1145,6 @@ pub(super) fn mobile_drawer_mouse_action(
         }
         Some(view::Hit::MobileLeftToggle) => return MobileDrawerMouseAction::OpenLeft,
         Some(view::Hit::MobileRightToggle) => return MobileDrawerMouseAction::OpenRight,
-        Some(view::Hit::MobilePanelTab(_)) => return MobileDrawerMouseAction::DelegatePanel,
         Some(
             view::Hit::TrafficClose | view::Hit::TrafficMinimize | view::Hit::TrafficOpenBrowser,
         ) => return MobileDrawerMouseAction::Continue,
@@ -1154,6 +1152,7 @@ pub(super) fn mobile_drawer_mouse_action(
     }
     match drawer {
         view::MobileDrawer::Left => match hit {
+            Some(view::Hit::MobilePanelTab(_)) => MobileDrawerMouseAction::DelegatePanel,
             Some(view::Hit::SidebarSession(index)) => {
                 MobileDrawerMouseAction::SelectSession(*index)
             }
@@ -1169,6 +1168,7 @@ pub(super) fn mobile_drawer_mouse_action(
             _ => MobileDrawerMouseAction::Consume,
         },
         view::MobileDrawer::Right => match hit {
+            Some(view::Hit::MobilePanelTab(_)) => MobileDrawerMouseAction::DelegateRightPanel,
             Some(view::Hit::MobilePanelClose(_) | view::Hit::MobilePanelAction) => {
                 MobileDrawerMouseAction::DelegateRightPanel
             }
@@ -1372,6 +1372,10 @@ mod mobile_drawer_mouse_tests {
         assert_eq!(
             mobile_drawer_mouse_action(MobileDrawer::Right, Some(&Hit::SidebarSession(3))),
             Action::Consume
+        );
+        assert_eq!(
+            mobile_drawer_mouse_action(MobileDrawer::Right, Some(&Hit::MobilePanelTab(Tab::Chat))),
+            Action::DelegateRightPanel
         );
         assert_eq!(
             mobile_drawer_mouse_action(MobileDrawer::Left, Some(&Hit::Hint(HintAction::New))),

@@ -154,6 +154,7 @@ impl HitMap {
                 return Some(match action {
                     crate::right_panel::Action::Tab(tab) => Hit::MobilePanelTab(*tab),
                     crate::right_panel::Action::Close(tab) => Hit::MobilePanelClose(*tab),
+                    crate::right_panel::Action::CloseDrawer => Hit::MobileDrawerClose,
                     crate::right_panel::Action::Collapse => Hit::MobileDrawerClose,
                     _ => Hit::MobilePanelAction,
                 });

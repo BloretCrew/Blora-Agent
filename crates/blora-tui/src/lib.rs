@@ -51,6 +51,7 @@ mod project_picker;
 mod provider_dialog;
 mod provider_jobs;
 mod run_result;
+#[cfg(test)]
 pub(crate) use project_picker::project_paths;
 use provider_dialog::{open_provider_dialog, startup_account};
 mod question;

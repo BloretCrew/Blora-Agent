@@ -43,7 +43,7 @@ pub(super) fn draw(
         } else {
             theme.fg(theme.text_dim)
         };
-        let reserve = if *tab == Tab::Info { 0 } else { 2 };
+        let reserve = if mobile || *tab == Tab::Info { 0 } else { 2 };
         let icon = match tab {
             Tab::Info => "ⓘ ",
             Tab::Files => "▤ ",
@@ -70,11 +70,19 @@ pub(super) fn draw(
             rect,
         );
         hits.push((rect, Action::Tab(*tab)));
-        if *tab != Tab::Info && rect.width >= 2 && (mobile || selected || hovered) {
+        if !mobile && *tab != Tab::Info && rect.width >= 2 && (selected || hovered) {
             let close = Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1);
             frame.render_widget(Paragraph::new("×").style(style), close);
             close_hits.push((close, Action::Close(*tab)));
         }
+    }
+    if mobile && inner.width >= 4 {
+        let close = Rect::new(inner.right().saturating_sub(2), inner.y, 2, 1);
+        frame.render_widget(
+            Paragraph::new(" ×").style(theme.fg(theme.rose).bg(theme.bg)),
+            close,
+        );
+        close_hits.push((close, Action::CloseDrawer));
     }
     close_hits.reverse();
     close_hits.append(&mut hits);
@@ -109,10 +117,15 @@ mod tests {
             })
             .unwrap();
 
-        assert!(matches!(hits[0].1, Action::Close(Tab::Chat)));
-        assert!(matches!(hits[1].1, Action::Close(Tab::Files)));
-        assert!(matches!(hits[2].1, Action::Tab(Tab::Info)));
-        assert!(matches!(hits[3].1, Action::Tab(Tab::Files)));
-        assert!(matches!(hits[4].1, Action::Tab(Tab::Chat)));
+        assert_eq!(hits.len(), 4);
+        assert!(matches!(hits[0].1, Action::CloseDrawer));
+        assert!(matches!(hits[1].1, Action::Tab(Tab::Info)));
+        assert!(matches!(hits[2].1, Action::Tab(Tab::Files)));
+        assert!(matches!(hits[3].1, Action::Tab(Tab::Chat)));
+        assert!(
+            hits[1..]
+                .iter()
+                .all(|(rect, _)| rect.right() <= hits[0].0.x)
+        );
     }
 }

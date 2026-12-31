@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Block, Paragraph};
 
-use super::{FrameModel, HitMap, MobileDrawer, Theme, render_mobile_drawer};
+use super::{FrameModel, HitMap, MobileDrawer, Theme, dim_region, render_mobile_drawer};
 
 pub(super) struct FrameGeometry {
     pub terminal: Rect,
@@ -273,9 +273,7 @@ pub(super) fn render_panels(
     model: &FrameModel<'_>,
     terminal_area: Rect,
     area: Rect,
-    header: Rect,
     right_narrow: bool,
-    narrow: bool,
     drawer: MobileDrawer,
     theme: &Theme,
     hits: &mut HitMap,
@@ -290,23 +288,64 @@ pub(super) fn render_panels(
             hits.side_tool_summary_rows = panel.chat_tool_rows();
             return;
         }
-        if drawer == MobileDrawer::Right {
-            let progress = model.drawer_progress.clamp(0.0, 1.0);
-            let width = (terminal_area.width as f64 * progress)
-                .round()
-                .clamp(0.0, f64::from(terminal_area.width)) as u16;
-            let panel_area = Rect::new(
-                terminal_area.right().saturating_sub(width),
-                terminal_area.y,
-                width,
-                terminal_area.height,
-            );
-            frame.render_widget(ratatui::widgets::Clear, panel_area);
-            frame.render_widget(Block::default().style(theme.base()), panel_area);
+    }
+
+    if drawer == MobileDrawer::Right {
+        let progress = model.drawer_progress.clamp(0.0, 1.0);
+        let target_width = if terminal_area.width >= 20 {
+            terminal_area.width.saturating_sub(4).min(48)
+        } else {
+            terminal_area.width
+        };
+        let width = (target_width as f64 * progress)
+            .round()
+            .clamp(0.0, f64::from(target_width)) as u16;
+        let panel_area = Rect::new(
+            terminal_area.right().saturating_sub(width),
+            terminal_area.y,
+            width,
+            terminal_area.height,
+        );
+        let dismiss = Rect::new(
+            terminal_area.x,
+            terminal_area.y,
+            panel_area.x.saturating_sub(terminal_area.x),
+            terminal_area.height,
+        );
+        dim_region(frame.buffer_mut(), dismiss, progress * 0.68, theme);
+        frame.render_widget(ratatui::widgets::Clear, panel_area);
+        frame.render_widget(Block::default().style(theme.base()), panel_area);
+        if let Some(panel) = model.right_panel {
             panel.set_mobile_area(Some(panel_area));
             panel.draw(frame, model, panel_area);
             hits.mobile_drawer_actions = panel.mobile_hits();
-        } else if !right_narrow {
+            hits.side_tool_summary_rows = panel.chat_tool_rows();
+        }
+        hits.mobile_drawer_dismiss = Some(dismiss);
+        // Mirror the tab-bar close control; fall back to a cell inside the terminal when
+        // the panel (or its tab bar) is not wide enough to paint it yet.
+        let close_from_tabs = hits
+            .mobile_drawer_actions
+            .iter()
+            .find_map(|(rect, action)| {
+                matches!(action, crate::right_panel::Action::CloseDrawer).then_some(*rect)
+            });
+        let close = close_from_tabs.unwrap_or_else(|| {
+            let x = panel_area
+                .right()
+                .saturating_sub(1)
+                .min(terminal_area.right().saturating_sub(1).max(terminal_area.x));
+            Rect::new(x, terminal_area.y, 1, 1)
+        });
+        if close_from_tabs.is_none() {
+            frame.render_widget(
+                Paragraph::new("×").style(theme.fg(theme.rose).bg(theme.bg)),
+                close,
+            );
+        }
+        hits.mobile_drawer_close = Some(close);
+    } else if let Some(panel) = model.right_panel {
+        if !right_narrow {
             panel.set_mobile_area(None);
             panel.draw(frame, model, area);
         } else {
@@ -314,18 +353,7 @@ pub(super) fn render_panels(
         }
         hits.side_tool_summary_rows = panel.chat_tool_rows();
     }
-    if drawer == MobileDrawer::None {
-        if narrow {
-            let toggle = Rect::new(header.x, header.y, 1, 1);
-            frame.render_widget(Paragraph::new("≡").style(theme.fg(theme.rose)), toggle);
-            hits.mobile_left_toggle = Some(toggle);
-        }
-        if right_narrow {
-            let toggle = Rect::new(header.right().saturating_sub(1), header.y, 1, 1);
-            frame.render_widget(Paragraph::new("◧").style(theme.fg(theme.rose)), toggle);
-            hits.mobile_right_toggle = Some(toggle);
-        }
-    }
+
     if drawer != MobileDrawer::None {
         render_mobile_drawer(
             frame,

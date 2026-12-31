@@ -78,7 +78,17 @@ pub(super) fn draw_with_intro(
     if let Some(sidebar) = sidebar {
         render_sidebar(frame, sidebar, model, &theme, &mut hits);
     }
-    render_header(frame, header, model, &theme, &mut hits);
+    let show_left_toggle = drawer != MobileDrawer::Left && (narrow || drawer != MobileDrawer::None);
+    let show_right_toggle = drawer != MobileDrawer::Right && right_narrow;
+    render_header(
+        frame,
+        header,
+        model,
+        &theme,
+        &mut hits,
+        show_left_toggle,
+        show_right_toggle,
+    );
     frame_layout::render_sidebar_chrome(
         frame, workspace, sidebar, narrow, model, &theme, &mut hits,
     );
@@ -152,9 +162,7 @@ pub(super) fn draw_with_intro(
         model,
         terminal_area,
         area,
-        header,
         right_narrow,
-        narrow,
         drawer,
         &theme,
         &mut hits,

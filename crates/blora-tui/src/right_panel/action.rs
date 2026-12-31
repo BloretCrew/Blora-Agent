@@ -34,6 +34,7 @@ pub(crate) enum Action {
     Tab(Tab),
     Close(Tab),
     Collapse,
+    CloseDrawer,
     Restore,
     File(usize),
     Document(PathBuf),
@@ -116,6 +117,7 @@ impl super::RightPanel {
                 self.collapsed = true;
                 self.focused = false;
             }
+            Action::CloseDrawer => {}
             Action::Restore => self.collapsed = false,
             Action::File(index) => {
                 self.focused = true;

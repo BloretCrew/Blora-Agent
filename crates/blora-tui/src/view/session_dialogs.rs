@@ -366,6 +366,7 @@ fn render_settings_hint(frame: &mut Frame<'_>, hint: Rect, hint_text: &str, them
 }
 
 /// Settings rendered as a page in the main conversation area instead of a modal.
+#[cfg(test)]
 pub fn render_settings_page(
     frame: &mut Frame<'_>,
     area: Rect,

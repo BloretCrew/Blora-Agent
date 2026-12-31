@@ -6,7 +6,6 @@
 use super::*;
 use ratatui::widgets::Paragraph;
 use std::path::Path;
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidebarCacheKey {
@@ -320,16 +319,18 @@ pub(crate) fn canvas_regions(area: Rect) -> (Option<Rect>, Rect) {
     )
 }
 
-fn sidebar_list_heights(height: u16) -> (usize, usize) {
+fn sidebar_list_heights(height: u16, project_count: usize) -> (usize, usize) {
     let available = height.saturating_sub(11) as usize;
-    let projects = (available / 3).clamp(1, 4);
+    let max_projects = (available / 3).clamp(1, 4).min(available);
+    let projects = project_count.max(1).min(max_projects);
     (projects, available.saturating_sub(projects))
 }
 
-fn sidebar_group_heights(height: u16) -> (usize, usize) {
+fn sidebar_group_heights(height: u16, group_count: usize) -> (usize, usize) {
     let available = height.saturating_sub(11) as usize;
-    let groups = (available / 3).clamp(1, 4);
-    (groups, available.saturating_sub(groups).max(1))
+    let max_groups = (available / 3).clamp(1, 4).min(available);
+    let groups = group_count.max(1).min(max_groups);
+    (groups, available.saturating_sub(groups))
 }
 
 pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
@@ -490,7 +491,7 @@ impl SidebarState {
         let projects = &cache.projects;
         let indices = &cache.indices;
         if mode == Mode::Group {
-            let (group_height, dm_height) = sidebar_group_heights(height);
+            let (group_height, dm_height) = sidebar_group_heights(height, cache.groups.len());
             if self.workspace.as_ref() != Some(&path) || mode_changed {
                 self.sessions = 0;
                 self.projects = 0;
@@ -517,7 +518,7 @@ impl SidebarState {
             self.workspace = Some(path);
             return;
         }
-        let (project_height, session_height) = sidebar_list_heights(height);
+        let (project_height, session_height) = sidebar_list_heights(height, cache.projects.len());
         if self.workspace.as_ref() != Some(&path) {
             self.sessions = 0;
             if let Some(position) = projects.iter().position(|(project, _)| project == &path) {
@@ -768,7 +769,7 @@ pub fn render_sidebar(
     } else {
         let projects = &cache.projects;
         let indices = &cache.indices;
-        let (project_height, session_height) = sidebar_list_heights(area.height);
+        let (project_height, session_height) = sidebar_list_heights(area.height, projects.len());
         hits.sidebar_projects = Some(Rect::new(
             area.x,
             area.y + 7,
@@ -847,7 +848,7 @@ pub fn render_sidebar(
             theme,
             hits,
         );
-        if indices.is_empty() {
+        if indices.is_empty() && session_height > 0 {
             sidebar_row(
                 frame,
                 row(9 + project_height as u16),
@@ -951,9 +952,9 @@ fn render_group_sidebar_lists(
     hits: &mut HitMap,
 ) {
     let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 3, 1);
-    let (group_height, dm_height) = sidebar_group_heights(area.height);
     let groups = &cache.groups;
     let dms = &cache.dms;
+    let (group_height, dm_height) = sidebar_group_heights(area.height, groups.len());
     hits.sidebar_projects = Some(Rect::new(
         area.x,
         area.y + 7,
@@ -1219,86 +1220,40 @@ pub fn render_mobile_drawer(
     let Some(side) = (drawer != MobileDrawer::None).then_some(drawer) else {
         return;
     };
+    if side == MobileDrawer::Right {
+        // Right drawer is rendered by `render_panels` and owns its backdrop and close control.
+        return;
+    }
     let progress = progress.clamp(0.0, 1.0);
     dim_region(frame.buffer_mut(), terminal, (1.0 - progress) * 0.68, theme);
-    let max_width = if side == MobileDrawer::Left && terminal.width >= 20 {
+    let max_width = if terminal.width >= 20 {
         terminal.width.saturating_sub(4).min(40)
     } else {
         terminal.width
     };
     let target_width = max_width.min(terminal.width).max(1);
     let width = ((target_width as f64 * progress).round() as u16).clamp(1, target_width);
-    let area = match side {
-        MobileDrawer::Left => Rect::new(terminal.x, terminal.y, width, terminal.height),
-        MobileDrawer::Right => Rect::new(
-            terminal.right().saturating_sub(width),
-            terminal.y,
-            width,
-            terminal.height,
-        ),
-        MobileDrawer::None => return,
-    };
-    if progress >= 0.75 || side == MobileDrawer::Right {
-        let close = Rect::new(
-            if side == MobileDrawer::Right {
-                area.x.min(terminal.right().saturating_sub(1))
-            } else {
-                area.x
-            },
-            area.y,
-            1,
-            1,
-        );
-        hits.mobile_drawer_close = Some(close);
-        hits.mobile_drawer_dismiss = match side {
-            MobileDrawer::Left => Some(Rect::new(
-                area.right().saturating_sub(1),
-                area.y,
-                terminal
-                    .right()
-                    .saturating_sub(area.right().saturating_sub(1)),
-                area.height,
-            )),
-            MobileDrawer::Right => Some(Rect::new(
-                terminal.x,
-                terminal.y,
-                area.x.saturating_sub(terminal.x),
-                terminal.height,
-            )),
-            MobileDrawer::None => None,
-        };
+    let area = Rect::new(terminal.x, terminal.y, width, terminal.height);
+    if progress < 0.75 {
+        return;
     }
-    if side == MobileDrawer::Left {
-        if progress >= 0.75 {
-            hits.mobile_left_rows.clear();
-            let sidebar_area = area;
-            let mut left_hits = HitMap::default();
-            frame.render_widget(ratatui::widgets::Clear, sidebar_area);
-            frame.render_widget(Block::default().style(theme.base()), sidebar_area);
-            render_sidebar(frame, sidebar_area, model, theme, &mut left_hits);
-            hits.mobile_left_rows = left_hits.sidebar_rows;
-            let close = Rect::new(area.right().saturating_sub(2), area.y, 1, 1);
-            frame.render_widget(
-                Paragraph::new("×").style(theme.fg(theme.rose).bg(theme.bg)),
-                close,
-            );
-            hits.mobile_drawer_close = Some(close);
-            hits.mobile_drawer_dismiss = Some(Rect::new(
-                area.right(),
-                area.y,
-                terminal.right().saturating_sub(area.right()),
-                area.height,
-            ));
-        }
-    } else if progress >= 0.75 {
-        let close = Rect::new(area.x, area.y, 1, 1);
-        frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
-        hits.mobile_drawer_close = Some(close);
-        hits.mobile_drawer_dismiss = Some(Rect::new(
-            terminal.x,
-            terminal.y,
-            area.x.saturating_sub(terminal.x),
-            terminal.height,
-        ));
-    }
+
+    hits.mobile_left_rows.clear();
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Block::default().style(theme.base()), area);
+    let mut left_hits = HitMap::default();
+    render_sidebar(frame, area, model, theme, &mut left_hits);
+    hits.mobile_left_rows = left_hits.sidebar_rows;
+    let close = Rect::new(area.right().saturating_sub(2), area.y, 1, 1);
+    frame.render_widget(
+        Paragraph::new("×").style(theme.fg(theme.rose).bg(theme.bg)),
+        close,
+    );
+    hits.mobile_drawer_close = Some(close);
+    hits.mobile_drawer_dismiss = Some(Rect::new(
+        area.right(),
+        area.y,
+        terminal.right().saturating_sub(area.right()),
+        area.height,
+    ));
 }
