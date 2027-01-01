@@ -49,6 +49,10 @@ ureq.workspace = true
 url.workspace = true
 uuid.workspace = true
 webpki-roots = "1"
+bardecoder = { version = "0.5", default-features = false, features = ["default", "fail-on-warnings"] }
+image024 = { version = "0.24.9", package = "image", default-features = false }
+xz2 = "0.1.7"
+x11rb = { version = "0.14.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "signal", "process"] }

@@ -75,6 +75,7 @@ TUI 采用 **3 步安装向导 + 精简管理面板**（安装无需打开浏览
 3. **精简部署管理面板**（日常维护只看 4 个主操作）：
    - 默认只展示：**打开 SnowLuma 后台（浏览器自动登录）**、**测试 OneBot 连接**、**刷新状态**、**更多管理（启停 / 升级 / 密码 / 卸载）**。
    - 打开 WebUI 默认使用 `webuiAutoLoginUrl`：SnowLuma 启动时会将同源登录辅助页 `blora-login.html` 写入其 `client/` 目录，链接密码放在 URL hash（不会发送给服务器，页面读取后立即清除地址栏），登录成功后写入官方 `snowluma_token` 并跳转后台；若账号已修改密码或开启 2FA，辅助页提供密码 / 验证码输入框手动登录。
+   - **Linux 自动托管 QQ 客户端**：SnowLuma 本身只是注入器，必须有一个 NTQQ (`qq`) 进程接入后才会启动 OneBot 端口（默认 3001）。Blora 在 Linux 启动原生 SnowLuma 时会自动准备并拉起官方 QQ 客户端：优先使用本机已安装的 QQ，未安装时从腾讯官方 `linuxConfig.js` 获取最新 RPM，通过官方 `UrlSign/GetSign` 签名接口下载并纯 Rust 解压到部署目录 `qq/QQ/`；无桌面会话时自动启动 `Xvfb` 提供虚拟显示；通过 `NODE_OPTIONS` 预加载脚本让 SnowLuma 执行注入的进程派生 QQ 作为直接子进程（兼容 `kernel.yama.ptrace_scope=1` 的父子 ptrace 限制），并在 QQ 初始化完成后自动重试注入。抓屏解码得到的 QQ 登录二维码链接会作为 `qqRuntime.qrLoginUrl` 返回，TUI 面板直接显示可扫二维码，扫码确认后 SnowLuma 自动开启 OneBot 监听，Blora 渠道自动上线。若环境没有 `Xvfb`（`xorg-x11-server-Xvfb` / `xvfb`），需安装该包或在有桌面的环境中运行。
    - 若 5099 被占用导致 SnowLuma 自动换用其他端口（如 5107），Blora 会从子进程监听日志识别真实端口并展示正确的 `webuiUrl`，进程通过生命周期互斥锁与 PID 文件避免重复拉起。
    - 按 `m` 或选中「更多管理」展开启动/停止/重启、重新配置、升级、回滚（存在上一版本时）、复制地址/密码与卸载；卸载仍可独立按 `u` 展开确认项。
 

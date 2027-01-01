@@ -6,6 +6,7 @@
 pub(crate) mod archive;
 pub(crate) mod config;
 pub(crate) mod process;
+pub(crate) mod qq_runtime;
 pub(crate) mod release;
 
 use super::manager::ChannelManager;
@@ -275,6 +276,7 @@ impl SnowLumaDeployManager {
             "httpPort": state.http_port,
             "wsPort": state.ws_port,
             "webuiPassword": state.webui_password,
+            "qqRuntime": self.supervisor.qq_runtime_snapshot(),
             "autoStart": state.auto_start,
             "installDir": state.install_dir,
             "deployRoot": self.supervisor.deploy_root(),

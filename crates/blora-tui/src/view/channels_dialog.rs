@@ -631,10 +631,21 @@ fn render_snowluma_wizard(
                 theme.fg(theme.amber),
             )));
         }
-        info_lines.push(Line::from(Span::styled(
-            "  登录后：确认本机 QQ 已登录，在 WebUI「QQ 进程」页确认账号已接入，回来按 t 测试连接。",
-            theme.fg(theme.text),
-        )));
+        let has_qr = st
+            .pointer("/qqRuntime/qrLoginUrl")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_qr {
+            info_lines.push(Line::from(Span::styled(
+                "  QQ 已自动拉起并注入：请用手机 QQ 扫描右侧二维码登录，扫码后渠道自动上线。",
+                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+            )));
+        } else if running {
+            info_lines.push(Line::from(Span::styled(
+                "  登录后：确认 QQ 已在后台加载并登录（也可按 o 打开 WebUI 扫码），回来按 t 测试连接。",
+                theme.fg(theme.text),
+            )));
+        }
         if w.manage_open {
             if let Some(pwd) = st.get("webuiPassword").and_then(serde_json::Value::as_str) {
                 let shown = if w.show_password {
@@ -772,6 +783,54 @@ fn render_snowluma_wizard(
     }
 
     // 布局：上方信息区 → 可选项列表（字段/按钮按 rows() 顺序连续排布）→ 底部提示行
+    let qr_login_url = channels
+        .deploy_status
+        .pointer("/qqRuntime/qrLoginUrl")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let qr_rows: Vec<String> = qr_login_url.map(qr_halfblock_rows).unwrap_or_default();
+    let mut draw_qq_qr = false;
+    if w.panel_mode
+        && qr_login_url.is_some()
+        && qr_rows.len() >= 8
+        && area.width >= 86
+    {
+        let qr_h = qr_rows.len();
+        let box_w = (qr_rows[0].chars().count() as u16).saturating_add(2);
+        let box_h = (qr_h as u16).saturating_add(2);
+        let footer_h = 2u16;
+        if area.y.saturating_add(box_h) < area.bottom().saturating_sub(footer_h) {
+            draw_qq_qr = true;
+            let left = area.right().saturating_sub(box_w + 1);
+            let top = area.y;
+            frame.render_widget(
+                Paragraph::new("用手机 QQ 扫码登录")
+                    .style(theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+                Rect::new(left, top, box_w, 1),
+            );
+            let bg_rect = Rect::new(left, top + 1, box_w, box_h - 1);
+            frame.render_widget(Block::default().style(Style::default().bg(Color::White)), bg_rect);
+            let lines: Vec<Line<'static>> = qr_rows
+                .into_iter()
+                .map(|row| {
+                    Line::from(Span::styled(
+                        row,
+                        Style::default().fg(Color::Black).bg(Color::White),
+                    ))
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(Color::White)),
+                Rect::new(left + 1, top + 1, box_w.saturating_sub(2), box_h.saturating_sub(1)),
+            );
+        }
+    }
+
+    let content_width = if draw_qq_qr {
+        area.width.saturating_sub(48).max(40)
+    } else {
+        area.width
+    };
     let footer_hint_h: u16 = 2;
     let list_bottom = area.bottom().saturating_sub(footer_hint_h);
     let max_info_budget = usize::from(list_bottom.saturating_sub(body_y)).saturating_sub(3);
@@ -788,7 +847,7 @@ fn render_snowluma_wizard(
         }
         frame.render_widget(
             Paragraph::new(line.clone()),
-            Rect::new(area.x, y, area.width, 1),
+            Rect::new(area.x, y, content_width, 1),
         );
         y += 1;
     }

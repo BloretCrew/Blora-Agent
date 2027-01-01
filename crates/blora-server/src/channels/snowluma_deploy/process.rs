@@ -192,6 +192,7 @@ pub(crate) struct ProcessSupervisor {
     bound_webui_url: Arc<Mutex<Option<String>>>,
     pid_path: PathBuf,
     process_lock_path: PathBuf,
+    qq_runtime: super::qq_runtime::QqRuntime,
     pub(crate) log_path: PathBuf,
     pub(crate) operation_lock_path: PathBuf,
 }
@@ -223,6 +224,7 @@ impl ProcessSupervisor {
             bound_webui_url: Arc::new(Mutex::new(bound_webui_url)),
             pid_path,
             process_lock_path: deploy_root.join("snowluma-process.lock"),
+            qq_runtime: super::qq_runtime::QqRuntime::new(&deploy_root),
             log_path,
             operation_lock_path: deploy_root.join(".deploy.lock"),
         }
@@ -373,6 +375,15 @@ impl ProcessSupervisor {
             envs.push(("SNOWLUMA_ACCEPT_EULA".to_owned(), "1".to_owned()));
             envs.push(("SNOWLUMA_ACCEPT_PRIVACY".to_owned(), "1".to_owned()));
         }
+        if let Ok(Some(qq_envs)) = self.qq_runtime.prepare_for_start() {
+            for (k, v) in qq_envs {
+                if let Some(existing) = envs.iter_mut().find(|(ek, _)| *ek == k) {
+                    existing.1 = v;
+                } else {
+                    envs.push((k, v));
+                }
+            }
+        }
         Ok((node, vec![entry.to_string_lossy().to_string()], envs))
     }
 
@@ -421,6 +432,7 @@ impl ProcessSupervisor {
             state.version.as_deref().unwrap_or("?"),
             release_dir.display()
         ));
+        cleanup_orphan_snowluma_groups(release_dir);
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .current_dir(&data_dir)
@@ -428,6 +440,11 @@ impl ProcessSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -574,6 +591,7 @@ impl ProcessSupervisor {
     }
 
     fn stop_locked(&self) -> Result<(), String> {
+        self.qq_runtime.stop();
         *self
             .bound_webui_url
             .lock()
@@ -647,6 +665,10 @@ impl ProcessSupervisor {
         }
         let state = self.state_snapshot();
         format!("http://{}:{}", state.webui_host, state.webui_port)
+    }
+
+    pub(crate) fn qq_runtime_snapshot(&self) -> serde_json::Value {
+        self.qq_runtime.status_snapshot()
     }
 
     pub(crate) fn auto_login_url(&self) -> Option<String> {
@@ -784,6 +806,7 @@ fn terminate_pid(pid: u32) {
             std::thread::sleep(Duration::from_millis(200));
         }
         if pid_alive(pid) {
+            let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
             let _ = kill(target, Signal::SIGKILL);
         }
     }
@@ -797,11 +820,59 @@ fn terminate_pid(pid: u32) {
     }
 }
 
+fn cleanup_orphan_snowluma_groups(entry: &Path) {
+    #[cfg(unix)]
+    {
+        let needle = entry.to_string_lossy().into_owned();
+        let mut kill_pids = Vec::new();
+        for dir in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid_str) = dir.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<i32>() else {
+                continue;
+            };
+            if pid == std::process::id() as i32 {
+                continue;
+            }
+            let Ok(cmdline) = fs::read_to_string(dir.path().join("cmdline")) else {
+                continue;
+            };
+            if !cmdline.contains(&needle) {
+                continue;
+            }
+            if let Ok(stat) = fs::read_to_string(dir.path().join("stat")) {
+                // stat fields: pid (comm) state ppid pgrp ...
+                let pgrp = stat
+                    .rsplit_once(')')
+                    .map(|(_, rest)| rest)
+                    .and_then(|rest| rest.split_whitespace().nth(2))
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0);
+                if pgrp > 1 {
+                    kill_pids.push(pgrp);
+                }
+            }
+        }
+        kill_pids.sort_unstable();
+        kill_pids.dedup();
+        for pgid in kill_pids {
+            use nix::sys::signal::{Signal, kill};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(-pgid), Signal::SIGTERM);
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = kill(Pid::from_raw(-pgid), Signal::SIGKILL);
+        }
+    }
+}
+
 fn terminate_process(child: &mut Child, pid: u32) {
     #[cfg(unix)]
     {
         use nix::sys::signal::{Signal, kill};
         use nix::unistd::Pid;
+        // Kill the whole process group first so SnowLuma's forked app child dies too.
+        let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGTERM);
         let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
     }
     #[cfg(windows)]
@@ -819,6 +890,12 @@ fn terminate_process(child: &mut Child, pid: u32) {
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
             Err(_) => break,
         }
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();

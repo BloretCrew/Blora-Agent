@@ -403,9 +403,23 @@
         : '自动生成中（启动后显示）')
       + '</span>'
       + '</div>'
+      + renderQqQrBox(state)
       + '<p class="ba-settings-hint">进入下一步后点击「打开 SnowLuma WebUI」即可在浏览器中自动登录（无需手动输入密码）。初始密码仅作备用；若手动改密后自动登录失效，可在登录页输入新密码。</p>'
       + '</section>'
       + renderLogs(state.logs);
+  }
+
+  function renderQqQrBox(state) {
+    const s = (state && state.status) || {};
+    const qr = s.qqRuntime && s.qqRuntime.qrLoginUrl;
+    if (!qr) return '';
+    return '<section class="ba-settings-card ba-settings-form-section" data-sl-qq-qr>'
+      + '<div class="ba-connect-card__head"><strong>QQ 扫码登录</strong>'
+      + badge('已自动拉起 QQ', 'ok', false) + '</div>'
+      + '<p class="ba-settings-hint">Blora 已自动安装并拉起 QQ 完成注入。请用手机 QQ 打开下方链接或扫码（也可刷新后重新获取最新二维码）：</p>'
+      + '<p><a href="' + escapeHtml(qr) + '" target="_blank" rel="noopener">' + escapeHtml(qr) + '</a></p>'
+      + '<p class="ba-settings-muted">扫码确认登录后，SnowLuma 会自动开启 OneBot 服务，Blora 渠道将自动从「重连中」变为「在线」。</p>'
+      + '</section>';
   }
 
   function renderStepQq(state) {
@@ -552,6 +566,7 @@
       + renderNotice(state)
       + testHtml
       + renderStatusSummary(state)
+      + renderQqQrBox(state)
       + (running ? '<p class="ba-settings-hint">登录后台无需手动输密码：点击上方「打开 SnowLuma WebUI（自动登录）」直接进入，然后在「QQ 进程」页确认 QQ 已接入。初始密码仅在自动登录失败时备用。</p>' : '')
       + '<div class="ba-settings-actions ba-sl-actions-row">' + actions.join('') + '</div>'
       + renderUninstallBox(uninstallPanel)

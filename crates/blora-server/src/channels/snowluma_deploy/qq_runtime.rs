@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! Managed Linux QQ runtime for SnowLuma.
+//!
+//! SnowLuma only starts OneBot listeners once a QQ process is injected and a
+//! QQ account is online. Under Linux Yama (`ptrace_scope=1`), sibling processes
+//! cannot ptrace each other, so QQ is spawned as a direct child of the SnowLuma
+//! process that runs the injector via a small `NODE_OPTIONS` preload script.
+//! Xvfb supplies a virtual display when none exists; QR login URLs are decoded
+//! from the X11 screen using a runtime-loaded `libX11.so.6`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const QQ_CONFIG_URL: &str = "https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/linuxConfig.js";
+const QQ_SIGN_URL: &str =
+    "https://im.qq.com/http2rpc/gotrpc/noauth/trpc.qqntv2.urlsign.UrlSign/GetSign";
+const X_PRELOAD_FILE: &str = "blora-qq-preload.mjs";
+
+const QQ_PRELOAD_MJS: &str = r#"
+// Only run inside the SnowLuma process that performs ptrace injection
+// (SNOWLUMA_UPDATE_ROOT is set on the real application child process).
+if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && !globalThis.__bloraQqSpawned) {
+  globalThis.__bloraQqSpawned = true;
+  const { spawn } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const bin = process.env.BLORA_QQ_BIN;
+  const args = JSON.parse(process.env.BLORA_QQ_ARGS || '[]');
+  const logFd = fs.openSync(process.env.BLORA_QQ_LOG, 'a');
+  let child = spawn(bin, args, { env: process.env, stdio: ['ignore', logFd, logFd] });
+  fs.writeSync(1, `[Blora] spawned managed QQ pid=${child.pid} from pid=${process.pid}\n`);
+
+  // Retry OneBot WebUI login+load periodically in case early auto-load ran
+  // before QQ finished booting its wrapper.node runtime.
+  const host = process.env.SNOWLUMA_WEBUI_HOST || '127.0.0.1';
+  const port = process.env.SNOWLUMA_WEBUI_PORT || 5099;
+  const base = `http://${host}:${port}`;
+  const pwd = process.env.SNOWLUMA_WEBUI_BOOTSTRAP_PASSWORD || '';
+  setInterval(async () => {
+    try {
+      if (!pwd || !child.pid) return;
+      const res = await fetch(`${base}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pwd })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!data || !data.token) return;
+      const listRes = await fetch(`${base}/api/processes`, { headers: { 'x-snowluma-token': data.token } });
+      const listData = await listRes.json().catch(() => ({}));
+      const list = (listData && listData.list) || [];
+      for (const p of list) {
+        if (!p.injected && p.status !== 'connected') {
+          await fetch(`${base}/api/processes/${p.pid}/load`, {
+            method: 'POST',
+            headers: { 'x-snowluma-token': data.token }
+          }).catch(() => {});
+        }
+      }
+    } catch {}
+  }, 15000).unref();
+  process.on('exit', () => { try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+}
+"#;
+
+pub(crate) struct QqRuntime {
+    root: PathBuf,
+    qq_dir: PathBuf,
+    data_dir: PathBuf,
+    preload_path: PathBuf,
+    log_path: PathBuf,
+    state: Mutex<QqRuntimeState>,
+}
+
+struct QqRuntimeState {
+    xvfb: Option<Child>,
+    display: String,
+    started: bool,
+    bootstrapping: bool,
+    last_error: Option<String>,
+    last_qr_url: Option<String>,
+    last_qr_checked: Option<Instant>,
+}
+
+impl QqRuntime {
+    pub(crate) fn new(deploy_root: &Path) -> Self {
+        let qq_root = deploy_root.join("qq");
+        Self {
+            root: deploy_root.to_path_buf(),
+            qq_dir: qq_root.join("QQ"),
+            data_dir: qq_root.join("profile"),
+            preload_path: qq_root.join(X_PRELOAD_FILE),
+            log_path: deploy_root.join("logs").join("qq-client.log"),
+            state: Mutex::new(QqRuntimeState {
+                xvfb: None,
+                display: String::new(),
+                started: false,
+                bootstrapping: false,
+                last_error: None,
+                last_qr_url: None,
+                last_qr_checked: None,
+            }),
+        }
+    }
+
+    pub(crate) fn prepare_for_start(&self) -> Result<Option<Vec<(String, String)>>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        self.prepare_linux()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_linux(&self) -> Result<Option<Vec<(String, String)>>, String> {
+        let bin = self.find_or_install_qq()?;
+        let display = self.ensure_x_display()?;
+        std::fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("创建 QQ 数据目录失败: {e}"))?;
+        if let Some(parent) = self.log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Some(parent) = self.preload_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建 QQ 脚本目录失败: {e}"))?;
+        }
+        std::fs::write(&self.preload_path, QQ_PRELOAD_MJS)
+            .map_err(|e| format!("写入 QQ 托管脚本失败: {e}"))?;
+
+        let profile_str = self.data_dir.to_string_lossy().to_string();
+        let args = serde_json::to_string(&vec![
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-crash-reporter",
+            "--disable-breakpad",
+            &format!("--user-data-dir={profile_str}"),
+        ])
+        .unwrap_or_else(|_| "[]".to_owned());
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.started = true;
+            st.display = display.clone();
+            st.last_error = None;
+        }
+
+        let mut envs = vec![
+            ("BLORA_QQ_MANAGED".to_owned(), "1".to_owned()),
+            ("BLORA_QQ_BIN".to_owned(), bin.to_string_lossy().to_string()),
+            ("BLORA_QQ_ARGS".to_owned(), args),
+            (
+                "BLORA_QQ_LOG".to_owned(),
+                self.log_path.to_string_lossy().to_string(),
+            ),
+            ("SNOWLUMA_HOOK_AUTOLOAD".to_owned(), "1".to_owned()),
+            ("SNOWLUMA_HOOK_AUTOLOAD_ALL".to_owned(), "1".to_owned()),
+        ];
+        if !display.is_empty() {
+            envs.push(("DISPLAY".to_owned(), display));
+        }
+        envs.push((
+            "NODE_OPTIONS".to_owned(),
+            format!("--import={}", self.preload_path.display()),
+        ));
+        Ok(Some(envs))
+    }
+
+    fn find_or_install_qq(&self) -> Result<PathBuf, String> {
+        let local_bin = self.qq_dir.join("qq");
+        if local_bin.is_file() {
+            return Ok(local_bin);
+        }
+        if let Some(system_qq) = find_system_qq() {
+            return Ok(system_qq);
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.bootstrapping {
+                return Err("正在下载并安装官方 QQ 客户端，请稍后重试".to_owned());
+            }
+            st.bootstrapping = true;
+        }
+        let result = install_qq_from_official(&self.root, &self.qq_dir);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.bootstrapping = false;
+        match result {
+            Ok(bin) => {
+                st.last_error = None;
+                Ok(bin)
+            }
+            Err(err) => {
+                st.last_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_x_display(&self) -> Result<String, String> {
+        let existing = std::env::var("DISPLAY").unwrap_or_default();
+        if !existing.trim().is_empty() {
+            let socket = existing
+                .strip_prefix(':')
+                .and_then(|d| d.split('.').next())
+                .map(|n| format!("/tmp/.X11-unix/X{n}"));
+            if socket.as_deref().is_none_or(|p| Path::new(p).exists()) {
+                return Ok(existing);
+            }
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(child) = st.xvfb.as_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return Ok(st.display.clone());
+                }
+            }
+        }
+        for num in 91..110 {
+            let sock = format!("/tmp/.X11-unix/X{num}");
+            if Path::new(&sock).exists() {
+                continue;
+            }
+            let spawn = Command::new("Xvfb")
+                .arg(format!(":{num}"))
+                .args(["-screen", "1280x800x24", "-nolisten", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(child) = spawn {
+                std::thread::sleep(Duration::from_millis(600));
+                if Path::new(&sock).exists() {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.display = format!(":{num}");
+                    st.xvfb = Some(child);
+                    return Ok(st.display.clone());
+                }
+            }
+        }
+        Err("无法启动虚拟显示 Xvfb（请安装 xorg-x11-server-Xvfb / xvfb）".to_owned())
+    }
+
+    pub(crate) fn status_snapshot(&self) -> serde_json::Value {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let installed = self.qq_dir.join("qq").is_file() || find_system_qq().is_some();
+        if st.started
+            && st
+                .last_qr_checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            st.last_qr_checked = Some(Instant::now());
+            let display = if st.display.is_empty() {
+                ":91".to_owned()
+            } else {
+                st.display.clone()
+            };
+            if let Some(url) = read_qr_url_from_display(&display) {
+                st.last_qr_url = Some(url);
+            }
+        }
+        serde_json::json!({
+            "supported": cfg!(target_os = "linux"),
+            "managed": st.started,
+            "qqInstalled": installed,
+            "display": st.display,
+            "bootstrapping": st.bootstrapping,
+            "qrLoginUrl": st.last_qr_url,
+            "lastError": st.last_error,
+        })
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.started = false;
+        if let Some(mut xvfb) = st.xvfb.take() {
+            let _ = xvfb.kill();
+            let _ = xvfb.wait();
+        }
+    }
+}
+
+fn find_system_qq() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/QQ/qq",
+        "/usr/bin/qq",
+        "/usr/local/bin/qq",
+        "/opt/qq/qq",
+        "/usr/share/qq/qq",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let p = dir.join("qq");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .build()
+}
+
+fn install_qq_from_official(root: &Path, qq_dir: &Path) -> Result<PathBuf, String> {
+    let (arch_key, _) = match std::env::consts::ARCH {
+        "x86_64" => ("x64", "x64DownloadUrl"),
+        "aarch64" => ("arm64", "armDownloadUrl"),
+        other => {
+            return Err(format!(
+                "架构 {other} 不支持自动安装 Linux QQ，请手动安装官方 QQ 客户端"
+            ));
+        }
+    };
+    let cfg_key = if arch_key == "arm64" {
+        "armDownloadUrl"
+    } else {
+        "x64DownloadUrl"
+    };
+    let agent = http_agent();
+    let cfg_text = agent
+        .get(QQ_CONFIG_URL)
+        .call()
+        .map_err(|e| format!("获取官方 QQ 下载信息失败: {e}"))?
+        .into_string()
+        .map_err(|e| format!("读取官方 QQ 配置失败: {e}"))?;
+    let start = cfg_text.find('{').ok_or("官方 QQ 配置格式异常")?;
+    let end = cfg_text.rfind('}').ok_or("官方 QQ 配置格式异常")?;
+    let json: serde_json::Value = serde_json::from_str(&cfg_text[start..=end])
+        .map_err(|e| format!("解析官方 QQ 配置失败: {e}"))?;
+    let url = json
+        .get(cfg_key)
+        .and_then(|v| v.get("rpm"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("官方 QQ 配置未提供 RPM 下载地址")?;
+
+    let sign_body = serde_json::json!({ "url": url });
+    let sign_resp: serde_json::Value = agent
+        .post(QQ_SIGN_URL)
+        .set("Content-Type", "application/json")
+        .set(
+            "x-oidb",
+            "{\"uint32_command\":\"0x9b8e\",\"uint32_service_type\":1}",
+        )
+        .send_json(sign_body)
+        .map_err(|e| format!("获取 QQ 下载签名失败: {e}"))?
+        .into_json()
+        .map_err(|e| format!("解析 QQ 下载签名失败: {e}"))?;
+    let signed_url = sign_resp
+        .pointer("/data/url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(url)
+        .to_owned();
+
+    let download_dir = root.join("qq-downloads");
+    std::fs::create_dir_all(&download_dir).map_err(|e| format!("创建 QQ 下载目录失败: {e}"))?;
+    let rpm_path = download_dir.join(format!("qq-{arch_key}.rpm"));
+    if !rpm_path.is_file() {
+        let tmp = download_dir.join(format!("qq-{arch_key}.part"));
+        let resp = agent
+            .get(&signed_url)
+            .call()
+            .map_err(|e| format!("下载官方 QQ 安装包失败: {e}"))?;
+        let mut out =
+            std::fs::File::create(&tmp).map_err(|e| format!("创建 QQ 临时文件失败: {e}"))?;
+        io::copy(&mut resp.into_reader(), &mut out)
+            .map_err(|e| format!("写入 QQ 安装包失败: {e}"))?;
+        out.sync_all()
+            .map_err(|e| format!("保存 QQ 安装包失败: {e}"))?;
+        std::fs::rename(&tmp, &rpm_path).map_err(|e| format!("提交 QQ 安装包失败: {e}"))?;
+    }
+
+    let staging = root.join(format!("qq-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| format!("创建 QQ 解压目录失败: {e}"))?;
+    extract_rpm_cpio(&rpm_path, &staging).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        format!("解压官方 QQ 安装包失败: {e}")
+    })?;
+    let unpacked = staging.join("opt").join("QQ");
+    if !unpacked.join("qq").is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("官方 QQ 安装包内未找到 opt/QQ/qq 主程序".to_owned());
+    }
+    if let Some(parent) = qq_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_dir_all(qq_dir);
+    std::fs::rename(&unpacked, qq_dir)
+        .or_else(|_| copy_dir_recursive(&unpacked, qq_dir))
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!("安装 QQ 到目标目录失败: {e}")
+        })?;
+    let _ = std::fs::remove_dir_all(&staging);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(qq_dir.join("qq"), std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(qq_dir.join("qq"))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::set_permissions(&target, entry.metadata()?.permissions())?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_rpm_cpio(rpm_path: &Path, dest: &Path) -> Result<(), String> {
+    let data = std::fs::read(rpm_path).map_err(|e| e.to_string())?;
+    let mut pos = 96usize;
+    for hdr_idx in 0..2 {
+        if pos + 16 > data.len() {
+            return Err("RPM 头部不完整".to_owned());
+        }
+        let ilen = u32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let dlen = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        let mut size = 16 + ilen * 16 + dlen;
+        if hdr_idx == 0 {
+            size = size.div_ceil(8) * 8;
+        }
+        pos += size;
+    }
+    if pos >= data.len() {
+        return Err("RPM 缺少 cpio payload".to_owned());
+    }
+    let mut decoder = xz2::read::XzDecoder::new(&data[pos..]);
+    let mut cpio = Vec::new();
+    decoder
+        .read_to_end(&mut cpio)
+        .map_err(|e| format!("xz 解压失败: {e}"))?;
+    extract_newc_cpio(&cpio, dest)
+}
+
+use std::io::Read;
+
+fn extract_newc_cpio(cpio: &[u8], dest: &Path) -> Result<(), String> {
+    let mut pos = 0usize;
+    while pos + 110 <= cpio.len() {
+        let magic = &cpio[pos..pos + 6];
+        if magic != b"070701" && magic != b"070702" {
+            return Err("cpio 条目魔数无效".to_owned());
+        }
+        let hex_field = |off: usize| -> Result<usize, String> {
+            std::str::from_utf8(&cpio[pos + off..pos + off + 8])
+                .ok()
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+                .ok_or_else(|| "cpio 字段解析失败".to_owned())
+        };
+        let mode = hex_field(14)?;
+        let filesize = hex_field(54)?;
+        let namesize = hex_field(94)?;
+        pos += 110;
+        if namesize == 0 || pos + namesize > cpio.len() {
+            return Err("cpio 文件名长度异常".to_owned());
+        }
+        let name = String::from_utf8_lossy(&cpio[pos..pos + namesize - 1]).into_owned();
+        pos = (pos + namesize + 3) & !3;
+        if name == "TRAILER!!!" {
+            return Ok(());
+        }
+        if pos + filesize > cpio.len() {
+            return Err("cpio 数据截断".to_owned());
+        }
+        let file_data = &cpio[pos..pos + filesize];
+        pos = (pos + filesize + 3) & !3;
+
+        let rel = name.trim_start_matches("./").trim_start_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let target = dest.join(rel);
+        if !target.starts_with(dest) {
+            return Err("cpio 路径越界".to_owned());
+        }
+        match mode & 0o170000 {
+            0o040000 => std::fs::create_dir_all(&target).map_err(|e| e.to_string())?,
+            0o100000 => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&target, file_data).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &target,
+                        std::fs::Permissions::from_mode((mode & 0o777) as u32),
+                    );
+                }
+            }
+            0o120000 => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::symlink;
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let link_to = String::from_utf8_lossy(file_data).into_owned();
+                    let _ = symlink(link_to, &target);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_qr_url_from_display(display: &str) -> Option<String> {
+    x11_capture_rgb(display).and_then(|(w, h, rgb)| decode_qr_from_rgb(w, h, &rgb))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_qr_url_from_display(_display: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn x11_capture_rgb(display: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+
+    let (conn, screen_num) = x11rb::connect(Some(display)).ok()?;
+    let screen = &conn.setup().roots[screen_num];
+    let win = screen.root;
+    let geom = conn.get_geometry(win).ok()?.reply().ok()?;
+    let w = u32::from(geom.width);
+    let h = u32::from(geom.height);
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let img = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            win,
+            0,
+            0,
+            geom.width,
+            geom.height,
+            !0u32,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    let bpp = img.data.len() / ((w * h) as usize).max(1);
+    if bpp >= 4 {
+        for px in img.data.chunks(bpp) {
+            // Xvfb 24-bit TrueColor default masks are 0xff0000 / 0xff00 / 0xff.
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+    }
+    if rgb.len() == (w * h * 3) as usize {
+        Some((w, h, rgb))
+    } else {
+        None
+    }
+}
+
+fn decode_qr_from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<String> {
+    let mut img = image024::RgbaImage::new(width, height);
+    for (idx, px) in img.pixels_mut().enumerate() {
+        let o = idx * 3;
+        if o + 2 < rgb.len() {
+            *px = image024::Rgba([rgb[o], rgb[o + 1], rgb[o + 2], 255]);
+        }
+    }
+    let decoder = bardecoder::default_decoder::<image024::RgbaImage>();
+    for item in decoder.decode(&img).into_iter().flatten() {
+        let trimmed = item.trim().to_owned();
+        if trimmed.len() >= 16 && (trimmed.starts_with("http") || trimmed.contains("qrcode")) {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpio_newc_extracts_files_and_dirs_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry_name = "opt/QQ/hello.txt\0";
+        let content = b"hello qq";
+        let mut cpio = Vec::new();
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            0u32,
+            0o100644u32,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            content.len(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            entry_name.len(),
+            0u32
+        );
+        cpio.extend_from_slice(hdr.as_bytes());
+        cpio.extend_from_slice(entry_name.as_bytes());
+        while !cpio.len().is_multiple_of(4) {
+            cpio.push(0);
+        }
+        cpio.extend_from_slice(content);
+        while !cpio.len().is_multiple_of(4) {
+            cpio.push(0);
+        }
+        let trailer_name = "TRAILER!!!\0";
+        let thdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            trailer_name.len(),
+            0u32
+        );
+        cpio.extend_from_slice(thdr.as_bytes());
+        cpio.extend_from_slice(trailer_name.as_bytes());
+        while !cpio.len().is_multiple_of(4) {
+            cpio.push(0);
+        }
+
+        extract_newc_cpio(&cpio, tmp.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("opt/QQ/hello.txt")).unwrap(),
+            "hello qq"
+        );
+    }
+
+    #[test]
+    fn qr_decoder_reads_generated_qr_code() {
+        let text = "https://im.qq.com/r/qrlogin-test";
+        let code = qrcode::QrCode::new(text.as_bytes()).unwrap();
+        let side = code.width() + 8;
+        let scale = 8usize;
+        let mut img = image024::RgbaImage::from_pixel(
+            (side * scale) as u32,
+            (side * scale) as u32,
+            image024::Rgba([255, 255, 255, 255]),
+        );
+        for y in 0..code.width() {
+            for x in 0..code.width() {
+                if code[(x, y)] == qrcode::Color::Dark {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            img.put_pixel(
+                                ((x + 4) * scale + dx) as u32,
+                                ((y + 4) * scale + dy) as u32,
+                                image024::Rgba([0, 0, 0, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let raw = img.into_raw();
+        // Re-encode as RGB
+        let mut rgb = Vec::with_capacity(side * scale * side * scale * 3);
+        for px in raw.chunks(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        assert_eq!(
+            decode_qr_from_rgb((side * scale) as u32, (side * scale) as u32, &rgb).as_deref(),
+            Some(text)
+        );
+    }
+}
