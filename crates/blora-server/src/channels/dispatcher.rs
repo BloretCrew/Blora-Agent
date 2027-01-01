@@ -30,6 +30,10 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// How many recent messages to load for quote resolution when building a group prompt.
+const GROUP_TIMELINE_LOOKBACK: usize = 300;
+/// Number of recent group messages rendered as context in each group-session prompt.
+const GROUP_TIMELINE_WINDOW: usize = 80;
 const GROUP_ACTIVITY_WINDOW_SECS: u64 = 60;
 const GROUP_ACTIVITY_THRESHOLD: usize = 8;
 const WAKE_DEBOUNCE_MS: u64 = 1000;
@@ -492,7 +496,7 @@ async fn handle_message(
             platform: msg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(
-                "这是IM群聊消息。name是发言者昵称，id是其openid；sender_role 是发言者群内角色（member/admin/owner），chat_name/chat_member_count 是群名与群成员数（如已知）。回复中如需主动@某人，在文本里写<@其openid>即可。"
+                "这是IM群聊消息。name是发言者昵称，id是其openid；sender_role 是发言者群内角色（member/admin/owner），chat_name/chat_member_count 是群名与群成员数（如已知）。<group-timeline> 提供近期群聊完整上下文（含发送者与 [reply_to: 昵称「原文」] 引用关系，[trigger] 标记本轮消息），可据此回应任何群成员。回复中如需主动@某人，在文本里写<@其openid>即可；如需引用某条消息，可在 im_send 的 reply_to_message_id 填该消息的 message_id。"
                     .to_owned(),
             ),
             dm_authorized: is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id),
@@ -574,50 +578,111 @@ async fn record_group_timeline(
     if inserted { Some(record) } else { None }
 }
 
+fn is_bot_group_record(record: &GroupMessageRecord) -> bool {
+    record.sender_id == "bot"
+        || record.sender_name.as_deref() == Some("Blora")
+        || record.sender_role.as_deref() == Some("bot")
+}
+
+/// Whether `reply_id` refers to a message sent by Blora (exact platform id or a
+/// generator id with a `#suffix` disambiguator).
+fn reply_matches_bot(record: &GroupMessageRecord, reply_id: &str) -> bool {
+    if !is_bot_group_record(record) {
+        return false;
+    }
+    record.message_id == reply_id
+        || record
+            .message_id
+            .strip_prefix(reply_id)
+            .is_some_and(|rest| rest.starts_with('#'))
+}
+
 /// Persist an outbound bot reply into the group's timeline (already consumed so
 /// it never re-triggers a wake) so the UI and future context show what the bot said.
-pub(crate) async fn record_bot_reply_timeline(
-    app_state: &crate::AppState,
+/// The platform message id is kept so quotes of bot messages resolve to content.
+pub(crate) fn insert_bot_timeline_record(
+    runtime: &blora_runtime::Runtime,
     channel_id: &str,
     group_id: &str,
-    body: &str,
-    _message_id: Option<String>,
+    content: &str,
+    external_message_id: Option<&str>,
+    reply_to: Option<&str>,
 ) -> Option<GroupMessageRecord> {
-    let body = body.trim();
-    if body.is_empty() || is_silent_marker(body) {
+    let content = content.trim();
+    if content.is_empty() || is_silent_marker(content) {
         return None;
     }
     let now = chrono::Utc::now();
-    let record = GroupMessageRecord {
+    let mut record = GroupMessageRecord {
         seq: 0,
         id: format!("gm-{}", uuid::Uuid::new_v4().simple()),
         channel_id: channel_id.to_owned(),
         group_id: group_id.to_owned(),
-        message_id: format!("bot-{}", uuid::Uuid::new_v4().simple()),
+        message_id: external_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("bot-{}", uuid::Uuid::new_v4().simple())),
         timestamp: now,
         sender_id: "bot".to_owned(),
         sender_name: Some("Blora".to_owned()),
         sender_role: Some("bot".to_owned()),
-        content: body.to_owned(),
+        content: content.to_owned(),
         mentions: Vec::new(),
-        reply_to_message_id: None,
+        reply_to_message_id: reply_to
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         attachments: "[]".to_owned(),
         mentioned_bot: false,
         consumed_at: Some(now),
         created_at: now,
     };
-    let runtime = app_state.runtime.clone();
-    let rec = record.clone();
-    tokio::task::spawn_blocking(move || runtime.insert_group_message(&rec))
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .filter(|inserted| *inserted)
-        .map(|_| record)
+    match runtime.insert_group_message(&record) {
+        Ok(true) => Some(record),
+        Ok(false) => {
+            // Platform stub/reused id collision: keep the row with a unique suffix;
+            // quote replies using the base id still resolve by prefix.
+            let base = record.message_id.clone();
+            record.message_id = format!("{base}#{}", uuid::Uuid::new_v4().simple());
+            match runtime.insert_group_message(&record) {
+                Ok(true) => Some(record),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
 }
 
-fn format_group_timeline_with_trigger(
+pub(crate) async fn record_bot_reply_timeline(
+    app_state: &crate::AppState,
+    channel_id: &str,
+    group_id: &str,
+    body: &str,
+    message_id: Option<String>,
+) -> Option<GroupMessageRecord> {
+    let runtime = app_state.runtime.clone();
+    let channel_id = channel_id.to_owned();
+    let group_id = group_id.to_owned();
+    let body = body.to_owned();
+    tokio::task::spawn_blocking(move || {
+        insert_bot_timeline_record(
+            &runtime,
+            &channel_id,
+            &group_id,
+            &body,
+            message_id.as_deref(),
+            None,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn format_group_timeline_with_lookup(
     records: &[GroupMessageRecord],
+    lookup: &[GroupMessageRecord],
     trigger_message_id: Option<&str>,
 ) -> String {
     if records.is_empty() {
@@ -656,9 +721,31 @@ fn format_group_timeline_with_trigger(
         if let Some(reply) = record
             .reply_to_message_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            line.push_str(&format!(" [reply_to: {reply}]"));
+            let quoted = lookup
+                .iter()
+                .find(|r| r.message_id == reply)
+                .or_else(|| lookup.iter().rev().find(|r| reply_matches_bot(r, reply)));
+            match quoted {
+                Some(target) => {
+                    let target_name = target
+                        .sender_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(target.sender_id.as_str());
+                    let snippet: String = target
+                        .content
+                        .replace('\n', " ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    line.push_str(&format!(" [reply_to: {target_name}「{snippet}」]"));
+                }
+                None => line.push_str(&format!(" [reply_to: {reply}]")),
+            }
         }
         if !record.attachments.trim().is_empty() && record.attachments.trim() != "[]" {
             line.push_str(&format!(" [attachments: {}]", record.attachments));
@@ -828,6 +915,17 @@ async fn handle_group_observed(
             triggers.push(format!("sample:{:.2}", group.wake_sample_probability));
         }
     }
+    // Replying to a message sent by Blora counts as addressing the bot even
+    // without an @mention or wake alias.
+    if let Some(reply_id) = msg
+        .reply_to_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && reply_targets_bot(app_state, &cfg.id, &msg.chat_id, reply_id).await
+    {
+        triggers.push(format!("reply_to_bot:{reply_id}"));
+    }
     if triggers.is_empty() {
         write_wake_log(
             app_state,
@@ -860,6 +958,31 @@ async fn handle_group_observed(
             entry.triggers.push(trigger);
         }
     }
+}
+
+async fn reply_targets_bot(
+    app_state: &crate::AppState,
+    channel_id: &str,
+    group_id: &str,
+    reply_id: &str,
+) -> bool {
+    let runtime = app_state.runtime.clone();
+    let channel_id = channel_id.to_owned();
+    let group_id = group_id.to_owned();
+    let reply_id = reply_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Ok(records) =
+            runtime.list_group_messages(&channel_id, &group_id, GROUP_TIMELINE_LOOKBACK)
+        else {
+            return false;
+        };
+        records
+            .iter()
+            .rev()
+            .any(|record| reply_matches_bot(record, &reply_id))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn classifier_config(cfg: &ChannelConfig, group: &GroupAuthView) -> Option<(String, String)> {
@@ -1292,7 +1415,7 @@ fn proactive_prompt(
             platform: cfg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(format!(
-                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。请阅读上方 <group-timeline> 中各条消息的昵称与 openid 判断是否有值得参与的话题：需要发言时调用 im_send 工具或直接输出回复（@某人写 <@其openid>），没有合适话题时只输出 [SILENT]。群名：{}。",
+                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。上方 <group-timeline> 包含群内近期完整上下文（含各位成员的昵称、openid、消息与引用关系；[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息）。你可以回应时间线中任何一位成员的消息：需要发言时调用 im_send 工具（@某人写 <@其openid>，引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，没有合适话题时只输出 [SILENT]。群名：{}。",
                 group.patrol_interval_secs,
                 msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
             )),
@@ -1322,7 +1445,7 @@ fn proactive_prompt(
         platform: cfg.platform.clone(),
         chat_type: "group".to_owned(),
         guide: Some(format!(
-            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 中带有 [trigger] 标记的那一行就是该成员本轮的发言，其他行是群内上下文。请根据他/她的发言判断是否需要回应：需要时调用 im_send 工具（用 <@{id}> 可 @ 该成员）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
+            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 包含群内近期完整上下文：带 [trigger] 标记的行是本轮触发消息，其他行是各位群成员之前的聊天记录，[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息。你可以回应时间线中任何成员的消息（不限于触发者）：需要发言时调用 im_send 工具（用 <@{id}> 可 @ 该成员；引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
             id = msg.user_id,
             mode = group.group_mode_label(),
             chat = msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
@@ -2086,37 +2209,64 @@ async fn start_run_for_session(
         .as_ref()
         .filter(|g| g.shared)
         .map(|g| (g.channel_id.clone(), g.group_id.clone()));
-    let (start_seq, session_perm, timeline_records) = tokio::task::spawn_blocking(move || {
-        let seq = runtime.last_sequence(&sid).unwrap_or(0);
-        let perm = runtime.session_permission_setting(&sid).ok().flatten();
-        let records = timeline_req
-            .as_ref()
-            .and_then(|(channel_id, group_id)| {
-                runtime
-                    .unseen_group_messages(channel_id, group_id, 200)
-                    .ok()
-            })
-            .unwrap_or_default();
-        (seq, perm, records)
-    })
-    .await
-    .unwrap_or_else(|_| (0, None, Vec::new()));
+    let (start_seq, session_perm, unseen_records, recent_records) =
+        tokio::task::spawn_blocking(move || {
+            let seq = runtime.last_sequence(&sid).unwrap_or(0);
+            let perm = runtime.session_permission_setting(&sid).ok().flatten();
+            let (unseen, recent) = timeline_req
+                .as_ref()
+                .map(|(channel_id, group_id)| {
+                    let unseen = runtime
+                        .unseen_group_messages(channel_id, group_id, 200)
+                        .unwrap_or_default();
+                    let recent = runtime
+                        .list_group_messages(channel_id, group_id, GROUP_TIMELINE_LOOKBACK)
+                        .unwrap_or_default();
+                    (unseen, recent)
+                })
+                .unwrap_or_default();
+            (seq, perm, unseen, recent)
+        })
+        .await
+        .unwrap_or_else(|_| (0, None, Vec::new(), Vec::new()));
 
-    let max_consumed_seq = timeline_records.iter().map(|r| r.seq).max();
+    let max_consumed_seq = unseen_records.iter().map(|r| r.seq).max();
     let exclude_id = group_ctx
         .as_ref()
         .and_then(|g| g.exclude_message_id.as_deref());
     let trigger_message_id = group_ctx
         .as_ref()
         .and_then(|g| g.trigger_message_id.as_deref());
-    let filtered: Vec<GroupMessageRecord> = timeline_records
-        .into_iter()
+    // Group prompts carry the complete recent context (already-consumed history
+    // plus all unseen messages), so members can be answered from full context
+    // even after auto-compaction.
+    let mut lookup_records: Vec<GroupMessageRecord> = Vec::new();
+    let mut seen_seqs = std::collections::HashSet::new();
+    for record in recent_records.into_iter().chain(unseen_records) {
+        if seen_seqs.insert(record.seq) {
+            lookup_records.push(record);
+        } else if let Some(existing) = lookup_records.iter_mut().find(|r| r.seq == record.seq) {
+            *existing = record;
+        }
+    }
+    lookup_records.sort_by_key(|r| r.seq);
+    let window_start = lookup_records.len().saturating_sub(GROUP_TIMELINE_WINDOW);
+    let filtered: Vec<GroupMessageRecord> = lookup_records
+        .iter()
+        .enumerate()
+        .filter(|(index, record)| {
+            *index >= window_start
+                || record.consumed_at.is_none()
+                || trigger_message_id.is_some_and(|tid| record.message_id == tid)
+        })
+        .map(|(_, record)| record.clone())
         .filter(|r| {
             Some(r.message_id.as_str()) != exclude_id
                 || trigger_message_id.is_some_and(|tid| r.message_id == tid)
         })
         .collect();
-    let timeline_block = format_group_timeline_with_trigger(&filtered, trigger_message_id);
+    let timeline_block =
+        format_group_timeline_with_lookup(&filtered, &lookup_records, trigger_message_id);
     let prompt = if timeline_block.is_empty() {
         prompt
     } else {
@@ -2875,7 +3025,7 @@ mod tests {
             created_at: now,
         };
         let records = vec![make("m1", "先说一句"), make("m2", "在吗 Blora")];
-        let timeline = format_group_timeline_with_trigger(&records, Some("m2"));
+        let timeline = format_group_timeline_with_lookup(&records, &records, Some("m2"));
         let lines: Vec<&str> = timeline.lines().collect();
         assert!(
             lines
@@ -2888,7 +3038,7 @@ mod tests {
                 .any(|l| l.contains("在吗 Blora") && l.contains("[trigger]"))
         );
 
-        let no_trigger = format_group_timeline_with_trigger(&records, None);
+        let no_trigger = format_group_timeline_with_lookup(&records, &records, None);
         assert!(!no_trigger.contains("[trigger]"));
     }
 
@@ -2907,5 +3057,112 @@ mod tests {
         assert_eq!(msg.user_id, "system:patrol");
         assert_eq!(msg.user_name.as_deref(), Some("定时巡场"));
         assert_ne!(msg.user_id, "APPLICANT_1");
+    }
+
+    #[test]
+    fn group_timeline_resolves_quoted_message_content() {
+        let now = chrono::Utc::now();
+        let mut first = GroupMessageRecord {
+            seq: 1,
+            id: "gm-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "m1".to_owned(),
+            timestamp: now,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "今天的计划是什么".to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: "[]".to_owned(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: now,
+        };
+        let mut reply = first.clone();
+        reply.seq = 2;
+        reply.id = "gm-2".to_owned();
+        reply.message_id = "m2".to_owned();
+        reply.sender_id = "u2".to_owned();
+        reply.sender_name = Some("小红".to_owned());
+        reply.content = "我先回答".to_owned();
+        reply.reply_to_message_id = Some("m1".to_owned());
+        first.reply_to_message_id = None;
+
+        let records = vec![first, reply];
+        let timeline = format_group_timeline_with_lookup(&records, &records, Some("m2"));
+        assert!(
+            timeline.contains("[reply_to: 小明「今天的计划是什么」]"),
+            "{timeline}"
+        );
+        let reply_line = timeline
+            .lines()
+            .find(|line| line.contains("我先回答"))
+            .unwrap();
+        assert!(reply_line.contains("[trigger]"), "{reply_line}");
+        assert!(
+            !timeline.contains("今天的计划是什么 [trigger]"),
+            "{timeline}"
+        );
+
+        // A quote reference older than the rendered window still resolves through lookup.
+        let mut old_quote = records[1].clone();
+        old_quote.reply_to_message_id = Some("m1".to_owned());
+        let block = format_group_timeline_with_lookup(&[old_quote], &records, None);
+        assert!(
+            block.contains("[reply_to: 小明「今天的计划是什么」]"),
+            "{block}"
+        );
+
+        // Unknown quoted id falls back to the raw id.
+        let mut unknown = records[1].clone();
+        unknown.reply_to_message_id = Some("missing-id".to_owned());
+        let block = format_group_timeline_with_lookup(&[unknown], &records, None);
+        assert!(block.contains("[reply_to: missing-id]"), "{block}");
+    }
+
+    #[test]
+    fn bot_timeline_records_keep_platform_id_for_quote_replies() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let first = insert_bot_timeline_record(
+            &runtime,
+            "qq-main",
+            "G1",
+            "你好呀",
+            Some("BOT_PLATFORM_1"),
+            Some("u-msg-1"),
+        )
+        .unwrap();
+        assert_eq!(first.message_id, "BOT_PLATFORM_1");
+        assert_eq!(first.reply_to_message_id.as_deref(), Some("u-msg-1"));
+        assert_eq!(first.sender_role.as_deref(), Some("bot"));
+
+        // A duplicated stub id still persists with a unique suffix and resolves by prefix.
+        let dup = insert_bot_timeline_record(
+            &runtime,
+            "qq-main",
+            "G1",
+            "第二条",
+            Some("BOT_PLATFORM_1"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            dup.message_id.starts_with("BOT_PLATFORM_1#"),
+            "{}",
+            dup.message_id
+        );
+        let stored = runtime.list_group_messages("qq-main", "G1", 10).unwrap();
+        assert_eq!(stored.len(), 2);
+        let bot_row = stored.iter().find(|r| r.content == "第二条").unwrap();
+        assert!(reply_matches_bot(bot_row, "BOT_PLATFORM_1"));
+        assert!(
+            stored
+                .iter()
+                .any(|r| reply_matches_bot(r, "BOT_PLATFORM_1"))
+        );
+        assert!(!reply_matches_bot(&stored[0], "not-bot-id"));
     }
 }

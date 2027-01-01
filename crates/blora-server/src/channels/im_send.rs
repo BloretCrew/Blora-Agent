@@ -162,26 +162,14 @@ impl KernelTool for ImSendTool {
         );
 
         if let Some(runtime) = self.manager.runtime() {
-            let now = chrono::Utc::now();
-            let record = blora_storage::GroupMessageRecord {
-                seq: 0,
-                id: format!("gm-{}", uuid::Uuid::new_v4().simple()),
-                channel_id: binding.channel_id.clone(),
-                group_id: binding.group_id.clone(),
-                message_id: format!("bot-{}", uuid::Uuid::new_v4().simple()),
-                timestamp: now,
-                sender_id: "bot".to_owned(),
-                sender_name: Some("Blora".to_owned()),
-                sender_role: Some("bot".to_owned()),
-                content: content.clone(),
-                mentions: Vec::new(),
-                reply_to_message_id: reply_to.clone(),
-                attachments: "[]".to_owned(),
-                mentioned_bot: false,
-                consumed_at: Some(now),
-                created_at: now,
-            };
-            let _ = runtime.insert_group_message(&record);
+            super::dispatcher::insert_bot_timeline_record(
+                &runtime,
+                &binding.channel_id,
+                &binding.group_id,
+                &content,
+                receipt.message_id.as_deref(),
+                reply_to.as_deref(),
+            );
         }
 
         let payload = json!({

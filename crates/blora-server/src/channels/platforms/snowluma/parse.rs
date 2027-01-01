@@ -463,8 +463,10 @@ pub(crate) fn parse_message_event(channel_id: &str, v: &Value) -> Option<ParsedM
             message_seq
         )
     };
+    // Group messages that are not @-mentions are observed for the timeline: keep
+    // the quoted message id so replies can be resolved to the original message.
     let reply_to_message_id = if chat_type == ChatType::Group && !mentioned_bot {
-        None
+        reply_to
     } else {
         Some(reply_to.unwrap_or_else(|| message_id.clone()))
     };
@@ -560,6 +562,28 @@ mod tests {
         assert_eq!(parsed.message.reply_to_message_id, None);
         assert!(parsed.message.text.contains("@30002"));
         assert!(parsed.message.text.contains("你好"));
+    }
+
+    #[test]
+    fn observed_group_message_keeps_quoted_message_id() {
+        let event = json!({
+            "time": 1,
+            "self_id": 10000,
+            "post_type": "message",
+            "message_type": "group",
+            "message_id": 44,
+            "group_id": 20001,
+            "user_id": 30001,
+            "sender": {"nickname": "小明"},
+            "message": [
+                {"type": "reply", "data": {"id": "43"}},
+                {"type": "text", "data": {"text": "同意"}}
+            ]
+        });
+        let parsed = parse_message_event("sl-1", &event).expect("parsed");
+        assert!(!parsed.message.mentioned_bot);
+        assert_eq!(parsed.message.reply_to_message_id.as_deref(), Some("43"));
+        assert!(parsed.message.text.contains("同意"));
     }
 
     #[test]

@@ -124,6 +124,25 @@ pub(super) fn prepare_turn_messages(context: TurnMessageContext<'_>) -> Result<C
     )
 }
 
+/// Latest provider-reported input token count after the most recent completed
+/// compaction. Usage recorded before a compaction describes the old transcript
+/// and must not re-trigger compaction immediately.
+fn last_reported_input_tokens(events: &[blora_events::EventEnvelope]) -> Option<u64> {
+    for event in events.iter().rev() {
+        match event.event_type.as_str() {
+            "context.compaction.completed" => return None,
+            "usage.recorded" => {
+                return event
+                    .payload
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(super) fn compact_if_needed(
     context: TurnMessageContext<'_>,
     events: &mut Vec<EventEnvelope>,
@@ -142,7 +161,13 @@ pub(super) fn compact_if_needed(
         tool_names,
         attachments,
     } = context;
-    if !budget.should_compact(estimate_messages(&messages)) {
+    // The char-based estimator can undercount CJK text, URLs and tool schemas by 2x
+    // or more; also honour the provider-reported prompt size of the latest model
+    // call since the last compaction so long-running group sessions still compact.
+    let estimated = estimate_messages(&messages);
+    let reported = last_reported_input_tokens(events);
+    let effective_tokens = estimated.max(reported.unwrap_or(0));
+    if !budget.should_compact(effective_tokens) {
         return Ok(CompactionResult::NotNeeded(messages));
     }
     match runtime.compact_with(session_id, Some((provider, model)), cancel, "auto") {
@@ -220,5 +245,63 @@ mod tests {
         let extra = after.extra_context.unwrap_or_default();
         assert!(extra.contains("养猫"), "{extra}");
         assert!(!extra.contains("HOST_MEMORY_MARKER"), "{extra}");
+    }
+
+    #[test]
+    fn reported_input_tokens_after_last_compaction_calibrate_threshold() {
+        use blora_events::{
+            ContextCompactionCompleted, EventEnvelope, KnownPayload, NewEvent, UsageRecorded,
+        };
+        let session = SessionId::generate();
+        let usage = |sequence: u64, input_tokens: u64| {
+            EventEnvelope::stamped(
+                NewEvent::new(
+                    session.clone(),
+                    KnownPayload::UsageRecorded(UsageRecorded {
+                        input_tokens,
+                        output_tokens: 1,
+                        cached_tokens: 0,
+                    }),
+                ),
+                sequence,
+            )
+            .unwrap()
+        };
+        let compaction = |sequence: u64| {
+            EventEnvelope::stamped(
+                NewEvent::new(
+                    session.clone(),
+                    KnownPayload::ContextCompactionCompleted(ContextCompactionCompleted {
+                        summary: "s".to_owned(),
+                        preserve_from_sequence: Some(1),
+                        tokens_before: 1,
+                        tokens_after: 1,
+                    }),
+                ),
+                sequence,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(last_reported_input_tokens(&[]), None);
+        assert_eq!(
+            last_reported_input_tokens(&[usage(1, 120_000)]),
+            Some(120_000)
+        );
+        // Usage before the latest compaction describes the old transcript and must be ignored.
+        assert_eq!(
+            last_reported_input_tokens(&[usage(1, 120_000), compaction(2)]),
+            None
+        );
+        // Usage recorded after compaction is the new baseline.
+        assert_eq!(
+            last_reported_input_tokens(&[usage(1, 120_000), compaction(2), usage(3, 30_000)]),
+            Some(30_000)
+        );
+        // A newer usage after compaction wins over older post-compaction usage.
+        assert_eq!(
+            last_reported_input_tokens(&[compaction(1), usage(2, 30_000), usage(3, 45_000),]),
+            Some(45_000)
+        );
     }
 }
