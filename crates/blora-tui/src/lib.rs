@@ -221,10 +221,7 @@ fn run_main(
     if let Some(runtime) = runtime {
         event_pump.start_runtime_watcher(runtime);
     }
-    if std::env::var_os("NO_COLOR").is_none() {
-        let _ = write!(stdout, "{}", theme::Theme::current().terminal_osc());
-        let _ = stdout.flush();
-    }
+    let mut terminal_colors = theme::TerminalColorSync::default();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(blora_types::BloraError::exec)?;
     let (mut permission_mode, permission_load_warning) = match preferences.permission_mode() {
@@ -970,6 +967,11 @@ fn run_main(
                 &mut git_jobs,
             );
             let animation_now = Instant::now();
+            let (osc_sequences, terminal_color_animating) =
+                terminal_colors.tick(animation_now, reduce_motion);
+            if !osc_sequences.is_empty() {
+                write_terminal_sequences(&[osc_sequences]);
+            }
             scroll_animation.set_reduce_motion(reduce_motion);
             let presentation =
                 frame_coordinator::presentation(frame_coordinator::PresentationInput {
@@ -1141,7 +1143,8 @@ fn run_main(
                 || drawer_animation.active(animation_now)
                 || right_panel.motion_active(animation_now)
                 || content_animation.active(animation_now)
-                || transcript_cache.reveal_active(animation_now);
+                || transcript_cache.reveal_active(animation_now)
+                || terminal_color_animating;
             let subagent_running = projection.is_some_and(|projection| {
                 projection
                     .subagents

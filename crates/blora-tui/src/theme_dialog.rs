@@ -6,7 +6,6 @@
 use crate::theme;
 use crate::view;
 use crossterm::event::KeyCode;
-use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InputAction {
@@ -151,7 +150,6 @@ fn preview_theme_dialog(dialog: &view::ThemeDialog) {
         palette,
         scheme: dialog.scheme,
     });
-    write_cursor();
 }
 
 fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
@@ -168,12 +166,10 @@ fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
 
 pub(super) fn cancel_theme_dialog(dialog: &view::ThemeDialog) {
     theme::set_pref(dialog.original);
-    write_cursor();
 }
 
 pub(super) fn apply_theme_pref(pref: theme::ThemePref) -> String {
     theme::set_pref(pref);
-    write_cursor();
     let resolved = if theme::Theme::current().is_dark() {
         "dark"
     } else if theme::scheme() == theme::Scheme::Plain {
@@ -186,11 +182,6 @@ pub(super) fn apply_theme_pref(pref: theme::ThemePref) -> String {
         pref.palette.as_str(),
         pref.scheme.as_str()
     )
-}
-
-pub(super) fn write_cursor() {
-    let _ = write!(io::stdout(), "{}", theme::Theme::current().terminal_osc());
-    let _ = io::stdout().flush();
 }
 
 #[cfg(test)]

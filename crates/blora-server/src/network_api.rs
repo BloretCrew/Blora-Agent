@@ -411,12 +411,31 @@ const LOGIN_SCRIPT: &str = r##"(() => {
     const saved = localStorage.getItem(storeKey);
     if (saved === 'light' || saved === 'dark') root.dataset.theme = saved;
   } catch {}
+  const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let activeTransition = null;
+  let cssFadeTimer = 0;
+  function switchTheme() {
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    if (activeTransition) { try { activeTransition.skipTransition(); } catch {} }
+    if (!reducedMotion() && typeof document.startViewTransition === 'function') {
+      activeTransition = document.startViewTransition(() => {
+        root.dataset.theme = next;
+        try { localStorage.setItem(storeKey, next); } catch {}
+      });
+      activeTransition.finished.finally(() => { activeTransition = null; });
+      return;
+    }
+    if (!reducedMotion()) {
+      root.classList.add('scheme-fading');
+      clearTimeout(cssFadeTimer);
+      cssFadeTimer = setTimeout(() => root.classList.remove('scheme-fading'), 420);
+    }
+    root.dataset.theme = next;
+    try { localStorage.setItem(storeKey, next); } catch {}
+  }
   const init = () => {
     const toggle = document.getElementById('theme-toggle');
-    if (toggle) toggle.addEventListener('click', () => {
-      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-      try { localStorage.setItem(storeKey, root.dataset.theme); } catch {}
-    });
+    if (toggle) toggle.addEventListener('click', switchTheme);
 
     const LENS_OK = /(?:Chrome|Chromium|Edg)\/\d/.test(navigator.userAgent)
       && !/(?:Firefox|CriOS|EdgiOS)\//.test(navigator.userAgent)
@@ -604,6 +623,25 @@ const LOGIN_HTML_TEMPLATE: &str = r##"<!doctype html>
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }
+::view-transition-group(root) { animation: none; }
+::view-transition-old(root) { animation: none; opacity: 1; mix-blend-mode: normal; }
+::view-transition-new(root) { animation: scheme-fade-in 360ms cubic-bezier(.2, 0, 0, 1) both; mix-blend-mode: normal; }
+@keyframes scheme-fade-in { from { opacity: 0; } to { opacity: 1; } }
+html.scheme-fading body,
+html.scheme-fading .paper,
+html.scheme-fading .lg-wallpaper,
+html.scheme-fading .glass-shell,
+html.scheme-fading .theme-btn,
+html.scheme-fading .field-label,
+html.scheme-fading .lead,
+html.scheme-fading .field-hint,
+html.scheme-fading .footnote {
+  transition: background-color .36s cubic-bezier(.2, 0, 0, 1), color .36s cubic-bezier(.2, 0, 0, 1), border-color .36s cubic-bezier(.2, 0, 0, 1), box-shadow .36s cubic-bezier(.2, 0, 0, 1);
+}
+html.scheme-fading .lg-wallpaper svg rect,
+html.scheme-fading .lg-wallpaper svg path {
+  transition: fill .36s cubic-bezier(.2, 0, 0, 1);
+}
 body {
   min-height: 100dvh;
   font-family: var(--font-sans);
@@ -698,6 +736,7 @@ h1 { margin: 0 0 8px; font-family: var(--font-display); font-size: 24px; font-we
 @media (prefers-reduced-motion: reduce) {
   .glass-shell { animation: none; }
   .submit-btn, .theme-btn { transition: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none !important; transition: none !important; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .glass-shell { backdrop-filter: none !important; background: var(--sheet); }
@@ -950,6 +989,9 @@ mod tests {
         assert!(html.contains("配对码无效、已过期或已被使用"));
         assert!(html.contains("/api/lan-login"));
         assert!(html.contains(LOGIN_SCRIPT));
+        assert!(LOGIN_SCRIPT.contains("startViewTransition"));
+        assert!(html.contains("@keyframes scheme-fade-in"));
+        assert!(html.contains("html.scheme-fading .lg-wallpaper svg path"));
         assert!(!html.contains("__BANNER__"));
         assert!(!html.contains("__LOGIN_SCRIPT__"));
         let csp = login_csp();

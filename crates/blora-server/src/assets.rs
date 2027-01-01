@@ -35,6 +35,7 @@ const DOM_JS: &str = include_str!("../../../web/dom.js");
 const I18N_JS: &str = include_str!("../../../web/i18n.js");
 const BLORA_DIALOG_JS: &str = include_str!("../../../web/blora-dialog.js");
 const BLORA_FOUNDATION_JS: &str = include_str!("../../../web/blora-foundation.js");
+const SCHEME_TRANSITION_JS: &str = include_str!("../../../web/scheme-transition.js");
 const BLORA_SELECT_ICONS_JS: &str = include_str!("../../../web/blora-select-icons.js");
 const THEMES_CSS: &str = include_str!("../../../web/themes.css");
 const LIQUID_GLASS_CSS: &str = include_str!("../../../web/liquid-glass.css");
@@ -149,6 +150,10 @@ pub(super) async fn blora_dialog_js(headers: HeaderMap) -> Response {
 
 pub(super) async fn blora_foundation_js(headers: HeaderMap) -> Response {
     js_with_headers(&headers, BLORA_FOUNDATION_JS)
+}
+
+pub(super) async fn scheme_transition_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, SCHEME_TRANSITION_JS)
 }
 
 pub(super) async fn blora_select_icons_js(headers: HeaderMap) -> Response {
@@ -416,6 +421,8 @@ mod tests {
     #[test]
     fn index_loads_the_intelligent_ui_runtime_assets() {
         assert!(super::INDEX_HTML.contains("/blora-ui.css"));
+        assert!(super::INDEX_HTML.contains("/scheme-transition.js"));
+        assert!(super::SCHEME_TRANSITION_JS.contains("startViewTransition"));
         assert!(super::INDEX_HTML.contains("/blora-ui.js"));
         assert!(super::INDEX_HTML.contains("/blora-ui-charts.js"));
         assert!(super::BLORA_UI_JS.contains("BloraUI"));

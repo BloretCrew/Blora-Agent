@@ -94,6 +94,7 @@ pub(super) fn build(
         .route("/i18n.js", get(assets::i18n_js))
         .route("/blora-dialog.js", get(assets::blora_dialog_js))
         .route("/blora-foundation.js", get(assets::blora_foundation_js))
+        .route("/scheme-transition.js", get(assets::scheme_transition_js))
         .route("/blora-select-icons.js", get(assets::blora_select_icons_js))
         .route("/themes.css", get(assets::themes_css))
         .route("/liquid-glass.css", get(assets::liquid_glass_css))

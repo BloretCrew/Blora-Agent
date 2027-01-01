@@ -48,6 +48,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     ui.set_wake(event_pump.wake_sender());
     let mut animation = crate::view::ContentAnimation::default();
     animation.start_intro(Instant::now());
+    let mut terminal_colors = crate::theme::TerminalColorSync::default();
     let mut reduce_motion = false;
     let mut next_preferences_refresh = Instant::now() + std::time::Duration::from_secs(1);
     let mut preferences_job: Option<
@@ -96,9 +97,17 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 draw_page_with_content(frame, &view, Some(&mut animation), reduce_motion, now)
             })?;
         }
-        let animating = animation.active(now) || ui.reveal_active(now);
+        let (osc_sequences, terminal_color_animating) = terminal_colors.tick(now, reduce_motion);
+        if !osc_sequences.is_empty() {
+            use std::io::Write as _;
+            let mut out = stdout();
+            let _ = out.write_all(osc_sequences.as_bytes());
+            let _ = out.flush();
+        }
+        let animating = animation.active(now) || ui.reveal_active(now) || terminal_color_animating;
         ui.tick(&client, now, width);
-        let animating = animating || animation.active(now) || ui.reveal_active(now);
+        let animating =
+            animating || animation.active(now) || ui.reveal_active(now) || terminal_color_animating;
         if animating || ui.needs_redraw() || redraw_requested {
             ui.request_redraw();
         }

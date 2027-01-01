@@ -750,6 +750,22 @@ impl Theme {
     }
 
     #[must_use]
+    pub fn background_rgb(self) -> Option<(u8, u8, u8)> {
+        match self.bg {
+            Color::Rgb(r, g, b) => Some((r, g, b)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn cursor_rgb(self) -> Option<(u8, u8, u8)> {
+        match self.rose {
+            Color::Rgb(r, g, b) => Some((r, g, b)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn fg(self, color: Color) -> Style {
         Style::default().fg(color)
     }
@@ -832,6 +848,199 @@ pub const CURSOR_RESET: &str = "\x1b]112\x07";
 pub const BACKGROUND_RESET: &str = "\x1b]111\x07";
 pub const TERMINAL_RESET: &str = "\x1b]111\x07\x1b]112\x07\x1b]0;\x07";
 
+pub const THEME_TRANSITION_DURATION: std::time::Duration = std::time::Duration::from_millis(360);
+
+#[must_use]
+pub fn terminal_default_bg_rgb() -> (u8, u8, u8) {
+    if let Ok(value) = std::env::var("COLORFGBG")
+        && let Some(raw) = value.rsplit(';').next()
+        && let Ok(index) = raw.trim().parse::<u8>()
+    {
+        return match index {
+            0 => (0, 0, 0),
+            1 => (128, 0, 0),
+            2 => (0, 128, 0),
+            3 => (128, 128, 0),
+            4 => (0, 0, 128),
+            5 => (128, 0, 128),
+            6 => (0, 128, 128),
+            7 => (192, 192, 192),
+            8 => (128, 128, 128),
+            9 => (255, 0, 0),
+            10 => (0, 255, 0),
+            11 => (255, 255, 0),
+            12 => (0, 0, 255),
+            13 => (255, 0, 255),
+            14 => (0, 255, 255),
+            15 => (255, 255, 255),
+            16..=231 => {
+                let offset = index - 16;
+                let channel = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
+                (
+                    channel(offset / 36),
+                    channel(offset / 6 % 6),
+                    channel(offset % 6),
+                )
+            }
+            232..=255 => {
+                let level = 8u8.saturating_add((index - 232).saturating_mul(10));
+                (level, level, level)
+            }
+        };
+    }
+    (20, 20, 24)
+}
+
+#[must_use]
+pub fn rgb_bg_osc(rgb: (u8, u8, u8)) -> String {
+    format!("\x1b]11;#{:02X}{:02X}{:02X}\x07", rgb.0, rgb.1, rgb.2)
+}
+
+fn lerp_rgb(from: (u8, u8, u8), to: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
+    (mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
+}
+
+fn terminal_bg_target(theme: Theme) -> Option<(u8, u8, u8)> {
+    theme
+        .background_rgb()
+        .or_else(|| (std::env::var_os("NO_COLOR").is_none()).then(terminal_default_bg_rgb))
+}
+
+/// Tweens terminal default background (OSC 11) and cursor (OSC 12) colours so
+/// terminal chrome transitions alongside the cell-level cross-fade.
+#[derive(Debug)]
+pub struct TerminalColorSync {
+    target_bg: Option<Option<(u8, u8, u8)>>,
+    target_cursor: Option<Option<(u8, u8, u8)>>,
+    current_bg: Option<(u8, u8, u8)>,
+    current_cursor: Option<(u8, u8, u8)>,
+    from_bg: Option<(u8, u8, u8)>,
+    from_cursor: Option<(u8, u8, u8)>,
+    started: std::time::Instant,
+    initialized: bool,
+}
+
+impl Default for TerminalColorSync {
+    fn default() -> Self {
+        Self {
+            target_bg: None,
+            target_cursor: None,
+            current_bg: None,
+            current_cursor: None,
+            from_bg: None,
+            from_cursor: None,
+            started: std::time::Instant::now(),
+            initialized: false,
+        }
+    }
+}
+
+impl TerminalColorSync {
+    pub fn tick(&mut self, now: std::time::Instant, reduce_motion: bool) -> (String, bool) {
+        self.tick_for(Theme::current(), now, reduce_motion)
+    }
+
+    fn tick_for(
+        &mut self,
+        theme: Theme,
+        now: std::time::Instant,
+        reduce_motion: bool,
+    ) -> (String, bool) {
+        let want_bg = terminal_bg_target(theme);
+        let want_cursor = theme.cursor_rgb();
+
+        if !self.initialized || reduce_motion {
+            let mut out = String::new();
+            if reduce_motion && self.initialized {
+                if want_bg != self.current_bg {
+                    match want_bg {
+                        Some(rgb) => out.push_str(&rgb_bg_osc(rgb)),
+                        None => out.push_str(BACKGROUND_RESET),
+                    }
+                }
+                if want_cursor != self.current_cursor {
+                    match want_cursor {
+                        Some((r, g, b)) => {
+                            out.push_str(&format!("\x1b]12;#{r:02X}{g:02X}{b:02X}\x07"))
+                        }
+                        None => out.push_str(CURSOR_RESET),
+                    }
+                }
+            } else if !self.initialized {
+                out.push_str(&theme.terminal_osc());
+            }
+            self.initialized = true;
+            self.target_bg = Some(want_bg);
+            self.target_cursor = Some(want_cursor);
+            self.current_bg = want_bg;
+            self.current_cursor = want_cursor;
+            self.from_bg = want_bg;
+            self.from_cursor = want_cursor;
+            return (out, false);
+        }
+
+        let bg_changed = self.target_bg != Some(want_bg);
+        let cursor_changed = self.target_cursor != Some(want_cursor);
+        if bg_changed || cursor_changed {
+            let elapsed = now.saturating_duration_since(self.started);
+            let raw = (elapsed.as_secs_f64() / THEME_TRANSITION_DURATION.as_secs_f64()).min(1.0);
+            let t = raw * raw * (3.0 - 2.0 * raw);
+            if bg_changed {
+                self.from_bg = match (self.current_bg, want_bg) {
+                    (Some(a), Some(b)) => Some(lerp_rgb(a, b, t)),
+                    (Some(a), None) => Some(lerp_rgb(a, terminal_default_bg_rgb(), t)),
+                    (None, Some(b)) => Some(lerp_rgb(terminal_default_bg_rgb(), b, t)),
+                    (None, None) => None,
+                };
+            }
+            if cursor_changed {
+                self.from_cursor = match (self.current_cursor, want_cursor) {
+                    (Some(a), Some(b)) => Some(lerp_rgb(a, b, t)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            }
+            self.target_bg = Some(want_bg);
+            self.target_cursor = Some(want_cursor);
+            self.started = now;
+        }
+
+        let elapsed = now.saturating_duration_since(self.started);
+        let raw = (elapsed.as_secs_f64() / THEME_TRANSITION_DURATION.as_secs_f64()).min(1.0);
+        let t = raw * raw * (3.0 - 2.0 * raw);
+        let next_bg = match (self.from_bg, want_bg) {
+            (Some(a), Some(b)) => Some(lerp_rgb(a, b, t)),
+            (Some(a), None) => Some(lerp_rgb(a, terminal_default_bg_rgb(), t)),
+            (None, Some(b)) => Some(lerp_rgb(terminal_default_bg_rgb(), b, t)),
+            (None, None) => None,
+        };
+        let next_cursor = match (self.from_cursor, want_cursor) {
+            (Some(a), Some(b)) => Some(lerp_rgb(a, b, t)),
+            (Some(a), None) if raw < 1.0 => Some(a),
+            (_, other) => other,
+        };
+
+        let mut out = String::new();
+        if next_bg != self.current_bg {
+            match next_bg {
+                Some(rgb) => out.push_str(&rgb_bg_osc(rgb)),
+                None => out.push_str(BACKGROUND_RESET),
+            }
+            self.current_bg = next_bg;
+        }
+        if next_cursor != self.current_cursor {
+            match next_cursor {
+                Some((r, g, b)) => out.push_str(&format!("\x1b]12;#{r:02X}{g:02X}{b:02X}\x07")),
+                None => out.push_str(CURSOR_RESET),
+            }
+            self.current_cursor = next_cursor;
+        }
+        (out, raw < 1.0)
+    }
+}
+
 /// OSC 0 window/icon title.
 #[must_use]
 pub fn title_osc(title: &str) -> String {
@@ -875,6 +1084,37 @@ mod tests {
         assert!(sequence.contains("\u{1b}]777;notify;"));
         assert!(!sequence.contains('\n'));
         assert_eq!(sequence.matches('\u{7}').count(), 2);
+    }
+
+    #[test]
+    fn terminal_color_sync_tweens_background_across_scheme_change() {
+        let mut sync = TerminalColorSync::default();
+        let start = std::time::Instant::now();
+        let dark = Theme::of(Palette::Coral, true);
+        let light = Theme::of(Palette::Coral, false);
+        let (initial, active) = sync.tick_for(dark, start, false);
+        assert!(!active);
+        assert!(initial.contains("#17161C"));
+
+        let (first, active) = sync.tick_for(light, start, false);
+        assert!(active);
+        assert!(first.is_empty());
+
+        let mid = start + THEME_TRANSITION_DURATION / 2;
+        let (middle, active) = sync.tick_for(light, mid, false);
+        assert!(active);
+        assert!(middle.contains("\x1b]11;#"));
+        assert!(!middle.contains("#FAF7F8"));
+        assert!(!middle.contains("#17161C"));
+
+        let (settled, active) = sync.tick_for(light, start + THEME_TRANSITION_DURATION, false);
+        assert!(!active);
+        assert!(settled.contains("#FAF7F8"));
+
+        let (instant, active) =
+            sync.tick_for(dark, mid + std::time::Duration::from_millis(1), true);
+        assert!(!active);
+        assert!(instant.contains("#17161C"));
     }
 
     #[test]

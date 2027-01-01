@@ -67,6 +67,10 @@ impl IntroRegions {
 struct CellTransition {
     start: Cell,
     target: Cell,
+    start_fg: (u8, u8, u8),
+    target_fg: (u8, u8, u8),
+    start_bg: (u8, u8, u8),
+    target_bg: (u8, u8, u8),
     started: Instant,
 }
 
@@ -424,7 +428,7 @@ impl ContentAnimation {
             let currently_visible = self
                 .transitions
                 .get(&index)
-                .map(|transition| sample_transition(transition, now, theme))
+                .map(|transition| sample_transition(transition, now))
                 .unwrap_or_else(|| old.clone());
             if currently_visible == target {
                 buffer.content[index] = target;
@@ -433,11 +437,15 @@ impl ContentAnimation {
             }
 
             let transition = CellTransition {
+                start_fg: resolve_fg(currently_visible.fg, theme),
+                target_fg: resolve_fg(target.fg, theme),
+                start_bg: resolve_bg(currently_visible.bg, theme),
+                target_bg: resolve_bg(target.bg, theme),
                 start: currently_visible,
                 target: target.clone(),
                 started: now,
             };
-            buffer.content[index] = sample_transition(&transition, now, theme);
+            buffer.content[index] = sample_transition(&transition, now);
             self.transitions.insert(index, transition);
         }
 
@@ -460,8 +468,7 @@ impl ContentAnimation {
                 if now.saturating_duration_since(transition.started)
                     < crate::dialogs::TRANSITION_DURATION
                 {
-                    let theme = theme.get_or_insert_with(Theme::current);
-                    buffer.content[index] = sample_transition(transition, now, theme);
+                    buffer.content[index] = sample_transition(transition, now);
                 } else {
                     buffer.content[index] = transition.target.clone();
                     self.transitions.remove(&index);
@@ -482,7 +489,7 @@ impl ContentAnimation {
     }
 }
 
-fn sample_transition(transition: &CellTransition, now: Instant, theme: &Theme) -> Cell {
+fn sample_transition(transition: &CellTransition, now: Instant) -> Cell {
     let elapsed = now.saturating_duration_since(transition.started);
     let t =
         (elapsed.as_secs_f64() / crate::dialogs::TRANSITION_DURATION.as_secs_f64()).clamp(0.0, 1.0);
@@ -493,32 +500,17 @@ fn sample_transition(transition: &CellTransition, now: Instant, theme: &Theme) -
     let start_blank = is_blank_cell(&transition.start);
     let target_blank = is_blank_cell(&transition.target);
     let mut cell = transition.target.clone();
-    let (start_fg, target_fg, start_bg, target_bg) = if start_blank && !target_blank {
-        // Appearing: the glyph is already in place but starts at the cell's
-        // background colour, then resolves to its foreground colour.
+    let (start_fg, target_fg) = if start_blank && !target_blank {
         cell.set_symbol(transition.target.symbol());
-        let start_bg = resolve_bg(transition.start.bg, theme);
-        let start_fg = start_bg;
-        let target_bg = resolve_bg(transition.target.bg, theme);
-        let target_fg = resolve_fg(transition.target.fg, theme);
-        (start_fg, target_fg, start_bg, target_bg)
+        (transition.start_bg, transition.target_fg)
     } else if !start_blank && target_blank {
-        // Disappearing: keep the old glyph while its foreground dissolves
-        // into the destination background, then swap to blank at completion.
         cell.set_symbol(transition.start.symbol());
-        let start_bg = resolve_bg(transition.start.bg, theme);
-        let target_bg = resolve_bg(transition.target.bg, theme);
-        let start_fg = resolve_fg(transition.start.fg, theme);
-        (start_fg, target_bg, start_bg, target_bg)
+        (transition.start_fg, transition.target_bg)
     } else {
-        let start_bg = resolve_bg(transition.start.bg, theme);
-        let target_bg = resolve_bg(transition.target.bg, theme);
-        let start_fg = resolve_fg(transition.start.fg, theme);
-        let target_fg = resolve_fg(transition.target.fg, theme);
-        (start_fg, target_fg, start_bg, target_bg)
+        (transition.start_fg, transition.target_fg)
     };
     cell.fg = lerp_color(start_fg, target_fg, eased);
-    cell.bg = lerp_color(start_bg, target_bg, eased);
+    cell.bg = lerp_color(transition.start_bg, transition.target_bg, eased);
     cell.modifier = blend_modifiers(transition.start.modifier, transition.target.modifier, eased);
     cell.skip = transition.target.skip;
     cell
@@ -529,21 +521,29 @@ fn is_blank_cell(cell: &Cell) -> bool {
 }
 
 fn resolve_fg(color: Color, theme: &Theme) -> (u8, u8, u8) {
-    let fallback = if theme.text == Color::Reset {
-        Color::Rgb(32, 32, 32)
+    if color != Color::Reset {
+        return color_rgb(color, Color::White);
+    }
+    if theme.text != Color::Reset {
+        return color_rgb(theme.text, Color::Rgb(32, 32, 32));
+    }
+    let (r, g, b) = resolve_bg(Color::Reset, theme);
+    let luminance = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+    if luminance > 140.0 {
+        (32, 32, 32)
     } else {
-        theme.text
-    };
-    color_rgb(color, fallback)
+        (240, 240, 240)
+    }
 }
 
 fn resolve_bg(color: Color, theme: &Theme) -> (u8, u8, u8) {
-    let fallback = if theme.bg == Color::Reset {
-        Color::Rgb(250, 250, 250)
-    } else {
-        theme.bg
-    };
-    color_rgb(color, fallback)
+    if color != Color::Reset {
+        return color_rgb(color, Color::Black);
+    }
+    if theme.bg != Color::Reset {
+        return color_rgb(theme.bg, Color::Black);
+    }
+    crate::theme::terminal_default_bg_rgb()
 }
 
 fn lerp_color(from: (u8, u8, u8), to: (u8, u8, u8), alpha: f64) -> Color {
@@ -928,6 +928,61 @@ mod tests {
         animation.present_buffer(&mut switched, area, done_at, false);
         assert_eq!(switched[(1, 0)].fg, theme.bg);
         assert!(animation.active(done_at));
+    }
+
+    #[test]
+    fn scheme_change_cross_fades_between_explicit_and_reset_backgrounds() {
+        let mut animation = ContentAnimation::default();
+        let dark = Theme::dark();
+        let light = Theme::light();
+        let start = Instant::now();
+        let area = Rect::new(0, 0, 2, 1);
+        let mut baseline = Buffer::empty(area);
+        baseline[(0, 0)] = cell(" ", Color::Reset, Color::Reset);
+        baseline[(1, 0)] = cell("a", Color::White, dark.bg);
+        animation.advance(&mut baseline, area, start);
+
+        let mut at_zero = Buffer::empty(area);
+        at_zero[(0, 0)] = cell(" ", Color::Reset, light.bg);
+        at_zero[(1, 0)] = cell("a", light.text, light.bg);
+        animation.advance(&mut at_zero, area, start);
+        assert_eq!(at_zero[(1, 0)].bg, dark.bg);
+
+        let mut mid = Buffer::empty(area);
+        mid[(0, 0)] = cell(" ", Color::Reset, light.bg);
+        mid[(1, 0)] = cell("a", light.text, light.bg);
+        animation.advance(
+            &mut mid,
+            area,
+            start + crate::dialogs::TRANSITION_DURATION / 2,
+        );
+
+        let bg_mid = color_rgb(mid[(1, 0)].bg, Color::Black);
+        let from_bg = color_rgb(dark.bg, Color::Black);
+        let to_bg = color_rgb(light.bg, Color::Black);
+        for channel in 0..3 {
+            let ch = |c: (u8, u8, u8)| match channel {
+                0 => c.0,
+                1 => c.1,
+                _ => c.2,
+            };
+            assert!(
+                ch(bg_mid) > ch(from_bg).min(ch(to_bg)) && ch(bg_mid) < ch(from_bg).max(ch(to_bg)),
+                "channel {channel} mid value {bg_mid:?} should lie strictly between {from_bg:?} and {to_bg:?}"
+            );
+        }
+        assert_ne!(mid[(1, 0)].fg, light.text);
+
+        let mut settled = Buffer::empty(area);
+        settled[(0, 0)] = cell(" ", Color::Reset, light.bg);
+        settled[(1, 0)] = cell("a", light.text, light.bg);
+        animation.advance(
+            &mut settled,
+            area,
+            start + crate::dialogs::TRANSITION_DURATION,
+        );
+        assert_eq!(settled[(1, 0)].bg, light.bg);
+        assert_eq!(settled[(1, 0)].fg, light.text);
     }
 
     #[test]
