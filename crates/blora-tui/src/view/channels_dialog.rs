@@ -1201,15 +1201,38 @@ fn render_detail(
     if area.height < 4 {
         return;
     }
-    let summary_lines = 8u16.min(area.height.saturating_sub(4));
-    let [summary_rect, _, menu_rect] = Layout::vertical([
+    let cfg = &item.config;
+    let diag_text = item
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|err| {
+            let hint = if cfg.platform == "snowluma" {
+                " · 请到 SnowLuma 后台确认 QQ 已注入且 OneBot 3001 在监听"
+            } else {
+                ""
+            };
+            format!("  原因：{}{hint}", err.replace('\n', " "))
+        });
+    let diag_h = u16::from(diag_text.is_some() && area.height >= 10);
+    let summary_lines = 8u16.min(area.height.saturating_sub(diag_h + 4));
+    let gap_h = u16::from(area.height > summary_lines + diag_h + 2);
+    let [summary_rect, diag_rect, _, menu_rect] = Layout::vertical([
         Constraint::Length(summary_lines),
-        Constraint::Length(1),
+        Constraint::Length(diag_h),
+        Constraint::Length(gap_h),
         Constraint::Min(2),
     ])
     .areas(area);
+    if let Some(text) = diag_text {
+        frame.render_widget(
+            Paragraph::new(ellipsize(&text, usize::from(diag_rect.width)))
+                .style(theme.fg(theme.amber)),
+            diag_rect,
+        );
+    }
 
-    let cfg = &item.config;
     let (mark, mark_style, state_text) = status_badge(
         &item.state,
         item.last_error.as_deref(),
