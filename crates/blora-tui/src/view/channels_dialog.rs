@@ -546,6 +546,10 @@ fn render_snowluma_wizard(
         return;
     }
     let w = &channels.sl_wizard;
+    if w.panel_mode && w.show_full_qr {
+        render_sl_full_qq_qr(frame, area, channels, theme, tick);
+        return;
+    }
     let step = w.step.clamp(1, LAST_STEP);
     let header_rect = Rect::new(area.x, area.y, area.width, 1.min(area.height));
     if w.panel_mode {
@@ -587,6 +591,26 @@ fn render_snowluma_wizard(
     if body_y >= max_y {
         return;
     }
+
+    let qr_login_url = channels
+        .deploy_status
+        .pointer("/qqRuntime/qrLoginUrl")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let qr_rows: Vec<String> = qr_login_url.map(qr_halfblock_rows).unwrap_or_default();
+    let inline_qr_box_w = if qr_rows.is_empty() {
+        0
+    } else {
+        (qr_rows[0].chars().count() as u16).saturating_add(2)
+    };
+    let inline_qr_box_h = (qr_rows.len() as u16).saturating_add(1);
+    // Only draw the inline side QR when the complete code fits unclipped and still
+    // leaves room for the text column; otherwise direct users to the full view.
+    let draw_qq_qr = w.panel_mode
+        && qr_login_url.is_some()
+        && qr_rows.len() >= 8
+        && area.width >= inline_qr_box_w.saturating_add(34)
+        && area.height >= inline_qr_box_h.saturating_add(3);
 
     let mut info_lines: Vec<Line<'static>> = Vec::new();
     let selected_field_hint: Option<String> = (!w.panel_mode && !w.text_editing)
@@ -636,13 +660,18 @@ fn render_snowluma_wizard(
             .and_then(serde_json::Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if has_qr {
+            let msg = if draw_qq_qr {
+                "  QQ 已自动拉起并注入：请用手机 QQ 扫描右侧二维码登录，扫码后渠道自动上线。"
+            } else {
+                "  QQ 已自动拉起：请按 q（或选首行「显示 QQ 登录二维码」）打开全屏二维码扫码。"
+            };
             info_lines.push(Line::from(Span::styled(
-                "  QQ 已自动拉起并注入：请用手机 QQ 扫描右侧二维码登录，扫码后渠道自动上线。",
+                msg,
                 theme.fg(theme.sage).add_modifier(Modifier::BOLD),
             )));
         } else if running {
             info_lines.push(Line::from(Span::styled(
-                "  登录后：确认 QQ 已在后台加载并登录（也可按 o 打开 WebUI 扫码），回来按 t 测试连接。",
+                "  二维码尚未生成或正在刷新：可按 q 打开全屏二维码页（自动刷新），也可按 o 打开 WebUI 扫码。",
                 theme.fg(theme.text),
             )));
         }
@@ -783,55 +812,43 @@ fn render_snowluma_wizard(
     }
 
     // 布局：上方信息区 → 可选项列表（字段/按钮按 rows() 顺序连续排布）→ 底部提示行
-    let qr_login_url = channels
-        .deploy_status
-        .pointer("/qqRuntime/qrLoginUrl")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    let qr_rows: Vec<String> = qr_login_url.map(qr_halfblock_rows).unwrap_or_default();
-    let mut draw_qq_qr = false;
-    if w.panel_mode && qr_login_url.is_some() && qr_rows.len() >= 8 && area.width >= 86 {
-        let qr_h = qr_rows.len();
-        let box_w = (qr_rows[0].chars().count() as u16).saturating_add(2);
-        let box_h = (qr_h as u16).saturating_add(2);
-        let footer_h = 2u16;
-        if area.y.saturating_add(box_h) < area.bottom().saturating_sub(footer_h) {
-            draw_qq_qr = true;
-            let left = area.right().saturating_sub(box_w + 1);
-            let top = area.y;
-            frame.render_widget(
-                Paragraph::new("用手机 QQ 扫码登录")
-                    .style(theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
-                Rect::new(left, top, box_w, 1),
-            );
-            let bg_rect = Rect::new(left, top + 1, box_w, box_h - 1);
-            frame.render_widget(
-                Block::default().style(Style::default().bg(Color::White)),
-                bg_rect,
-            );
-            let lines: Vec<Line<'static>> = qr_rows
-                .into_iter()
-                .map(|row| {
-                    Line::from(Span::styled(
-                        row,
-                        Style::default().fg(Color::Black).bg(Color::White),
-                    ))
-                })
-                .collect();
-            frame.render_widget(
-                Paragraph::new(lines).style(Style::default().bg(Color::White)),
-                Rect::new(
-                    left + 1,
-                    top + 1,
-                    box_w.saturating_sub(2),
-                    box_h.saturating_sub(1),
-                ),
-            );
-        }
+    if draw_qq_qr {
+        let left = area.right().saturating_sub(inline_qr_box_w + 1);
+        let top = area.y;
+        frame.render_widget(
+            Paragraph::new("用手机 QQ 扫码登录")
+                .style(theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+            Rect::new(left, top, inline_qr_box_w, 1),
+        );
+        frame.render_widget(
+            Block::default().style(Style::default().bg(Color::White)),
+            Rect::new(left, top + 1, inline_qr_box_w, inline_qr_box_h - 1),
+        );
+        let lines: Vec<Line<'static>> = qr_rows
+            .into_iter()
+            .map(|row| {
+                Line::from(Span::styled(
+                    row,
+                    Style::default().fg(Color::Black).bg(Color::White),
+                ))
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(Color::White)),
+            Rect::new(
+                left + 1,
+                top + 1,
+                inline_qr_box_w.saturating_sub(2),
+                inline_qr_box_h.saturating_sub(1),
+            ),
+        );
     }
 
     let content_width = if draw_qq_qr {
-        area.width.saturating_sub(48).max(40)
+        area.width
+            .saturating_sub(inline_qr_box_w)
+            .saturating_sub(3)
+            .max(20)
     } else {
         area.width
     };
@@ -876,7 +893,7 @@ fn render_snowluma_wizard(
                         selected,
                         selected && w.text_editing,
                         theme,
-                        area.width as usize,
+                        content_width as usize,
                     )
                 }
                 SlRow::Action(SlAction::ToggleAdvanced) => {
@@ -898,7 +915,10 @@ fn render_snowluma_wizard(
                     } else {
                         action_label(*action, channels)
                     };
-                    let line_style = if matches!(*action, SlAction::Next | SlAction::OpenWebui) {
+                    let line_style = if matches!(
+                        *action,
+                        SlAction::Next | SlAction::OpenWebui | SlAction::ShowQqQr
+                    ) {
                         style.add_modifier(Modifier::BOLD).fg(theme.sage)
                     } else {
                         style
@@ -906,13 +926,13 @@ fn render_snowluma_wizard(
                     frame.render_widget(
                         Paragraph::new(ellipsize(
                             &format!("  [ {label} ]"),
-                            usize::from(area.width),
+                            usize::from(content_width),
                         ))
                         .style(line_style),
-                        Rect::new(area.x, y, area.width, 1),
+                        Rect::new(area.x, y, content_width, 1),
                     );
                     hits.settings_channel_rows.push((
-                        Rect::new(area.x, y, area.width, 1),
+                        Rect::new(area.x, y, content_width, 1),
                         crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(row_idx),
                     ));
                     y += 1;
@@ -921,10 +941,10 @@ fn render_snowluma_wizard(
             };
             frame.render_widget(
                 Paragraph::new(line).style(style),
-                Rect::new(area.x, y, area.width, 1),
+                Rect::new(area.x, y, content_width, 1),
             );
             hits.settings_channel_rows.push((
-                Rect::new(area.x, y, area.width, 1),
+                Rect::new(area.x, y, content_width, 1),
                 crate::channels_wizard::ChannelsRow::SnowlumaWizardRow(row_idx),
             ));
             y += 1;
@@ -935,15 +955,15 @@ fn render_snowluma_wizard(
         && area.bottom().saturating_sub(2) >= body_y
     {
         frame.render_widget(
-            Paragraph::new(ellipsize(&hint, usize::from(area.width))).style(theme.mute()),
-            Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1),
+            Paragraph::new(ellipsize(&hint, usize::from(content_width))).style(theme.mute()),
+            Rect::new(area.x, area.bottom().saturating_sub(2), content_width, 1),
         );
     }
-    let hint_rect = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+    let hint_rect = Rect::new(area.x, area.bottom().saturating_sub(1), content_width, 1);
     if hint_rect.y < max_y && hint_rect.y >= body_y {
         frame.render_widget(
             Paragraph::new(if w.panel_mode {
-                "Enter / o 打开 WebUI 自动登录 · t 测试连接 · m 更多管理 · r 刷新 · Esc 返回"
+                "Enter/o 打开后台 · q 全屏扫码二维码 · t 测试连接 · m 更多管理 · r 刷新 · Esc 返回"
                     .to_owned()
             } else if w.text_editing {
                 "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴 · Ctrl+S 确认并一键部署".to_owned()
@@ -968,6 +988,194 @@ fn render_snowluma_wizard(
             hint_rect,
         );
     }
+}
+
+fn render_sl_full_qq_qr(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    theme: &Theme,
+    tick: u64,
+) {
+    let st = &channels.deploy_status;
+    let online = channels
+        .items
+        .iter()
+        .any(|i| i.config.platform == "snowluma" && i.state == "online");
+    let qr_url = st
+        .pointer("/qqRuntime/qrLoginUrl")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let qr_rows: Vec<String> = qr_url.map(qr_halfblock_rows).unwrap_or_default();
+    let spin = spinner(tick);
+
+    frame.render_widget(
+        Paragraph::new("SnowLuma · QQ 扫码登录")
+            .style(theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+
+    let mut info: Vec<Line<'static>> = Vec::new();
+    if online {
+        info.push(Line::from(Span::styled(
+            "● 渠道已在线：QQ 登录成功，Blora 已连接 OneBot",
+            theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+        )));
+    } else if qr_url.is_some() {
+        info.push(Line::from(Span::styled(
+            format!("{spin} 等待手机 QQ 扫码并确认登录…"),
+            theme.fg(theme.amber).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        let managed = st
+            .pointer("/qqRuntime/managed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let msg = if managed {
+            format!("{spin} 二维码暂未显示（QQ 启动中或已扫码登录）")
+        } else {
+            format!("{spin} 正在等待 QQ 生成登录二维码…")
+        };
+        info.push(Line::from(Span::styled(
+            msg,
+            theme.fg(theme.amber).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(msg) = channels
+        .sl_wizard
+        .test_result
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let ok = channels
+            .sl_wizard
+            .test_result
+            .get("oneBotOnline")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        info.push(Line::from(Span::styled(
+            format!("连接测试：{msg}"),
+            theme.fg(if ok { theme.sage } else { theme.text_dim }),
+        )));
+    }
+    if let Some(err) = st
+        .pointer("/qqRuntime/lastError")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        info.push(Line::from(Span::styled(
+            format!("! QQ 托管提示：{err}"),
+            theme.fg(theme.rose),
+        )));
+    }
+    info.push(Line::from(""));
+    info.push(Line::from("1. 用手机 QQ「扫一扫」扫描二维码"));
+    info.push(Line::from("2. 在手机上确认登录（必要时按提示做设备验证）"));
+    info.push(Line::from("3. 登录后 OneBot 自动监听，渠道自动上线"));
+    if !online && qr_url.is_none() {
+        info.push(Line::from(Span::styled(
+            "提示：也可按 o 打开 SnowLuma WebUI 后台查看 QQ 窗口扫码",
+            theme.fg(theme.text_dim),
+        )));
+    }
+
+    let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            "q / Esc 返回面板 · r 刷新二维码 · t 测试连接 · o 打开 WebUI",
+            usize::from(footer.width),
+        ))
+        .style(theme.mute()),
+        footer,
+    );
+
+    if qr_rows.is_empty() {
+        let body_top = area.y.saturating_add(2);
+        let budget = footer.y.saturating_sub(body_top) as usize;
+        for (i, line) in info.into_iter().take(budget).enumerate() {
+            frame.render_widget(
+                Paragraph::new(line),
+                Rect::new(area.x, body_top + i as u16, area.width, 1),
+            );
+        }
+        return;
+    }
+
+    // White background keeps the quiet zone scannable; rows already embed 2-module quiet zone.
+    let box_w = (qr_rows[0].chars().count() as u16).saturating_add(2);
+    let box_h = qr_rows.len() as u16;
+    let avail_bottom = footer.y.saturating_sub(area.y);
+
+    if area.width >= box_w.saturating_add(28) && avail_bottom >= box_h.saturating_add(2) {
+        // Side-by-side: QR on the left, instructions on the right.
+        let top = area.y + 2;
+        frame.render_widget(
+            Block::default().style(Style::default().bg(Color::White)),
+            Rect::new(area.x, top, box_w, box_h),
+        );
+        frame.render_widget(
+            Paragraph::new(qr_lines(qr_rows)).style(Style::default().bg(Color::White)),
+            Rect::new(area.x + 1, top, box_w - 2, box_h),
+        );
+        let info_x = area.x.saturating_add(box_w).saturating_add(2);
+        let info_w = area.right().saturating_sub(info_x);
+        for (i, line) in info.into_iter().enumerate() {
+            if top + i as u16 >= footer.y {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(line).wrap(Wrap { trim: true }),
+                Rect::new(info_x, top + i as u16, info_w, 1),
+            );
+        }
+    } else {
+        // Stacked: compact info on top, full QR below (never clip the QR if it fits).
+        let info_lines: Vec<Line<'static>> = info.into_iter().take(3).collect();
+        let need = box_h
+            .saturating_add(info_lines.len() as u16)
+            .saturating_add(3);
+        let top = if avail_bottom >= need {
+            area.y + 1 + info_lines.len() as u16
+        } else {
+            area.y + 1
+        };
+        for (i, line) in info_lines.into_iter().enumerate() {
+            let y_row = area.y + 1 + (i as u16);
+            if y_row < top && y_row < footer.y {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(area.x, y_row, area.width, 1),
+                );
+            }
+        }
+        let draw_h = box_h.min(footer.y.saturating_sub(top));
+        frame.render_widget(
+            Block::default().style(Style::default().bg(Color::White)),
+            Rect::new(area.x, top, box_w.min(area.width), draw_h),
+        );
+        frame.render_widget(
+            Paragraph::new(qr_lines(qr_rows)).style(Style::default().bg(Color::White)),
+            Rect::new(
+                area.x + 1,
+                top,
+                box_w.saturating_sub(2).min(area.width.saturating_sub(1)),
+                draw_h,
+            ),
+        );
+    }
+}
+
+fn qr_lines(qr_rows: Vec<String>) -> Vec<Line<'static>> {
+    qr_rows
+        .into_iter()
+        .map(|row| {
+            Line::from(Span::styled(
+                row,
+                Style::default().fg(Color::Black).bg(Color::White),
+            ))
+        })
+        .collect()
 }
 
 fn quick_buttons_for(channels: &ChannelsState) -> Vec<(&'static str, ChannelsQuick)> {

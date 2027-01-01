@@ -45,6 +45,7 @@ pub(crate) enum SlAction {
     CopyPassword,
     CopyWebuiUrl,
     ToggleAdvanced,
+    ShowQqQr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub(crate) struct SlWizardState {
     pub testing: bool,
     pub uninstall_open: bool,
     pub uninstall_remove_channel: bool,
+    pub show_full_qr: bool,
     pub notice: Option<(String, bool)>, // (text, is_error)
     pub last_poll: Option<Instant>,
     pub default_mode: String,
@@ -92,6 +94,7 @@ impl Default for SlWizardState {
             testing: false,
             uninstall_open: false,
             uninstall_remove_channel: true,
+            show_full_qr: false,
             notice: None,
             last_poll: None,
             default_mode: "websocket".to_owned(),
@@ -400,6 +403,7 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
     let w = &state.sl_wizard;
     if w.panel_mode {
         let mut rows = vec![
+            SlRow::Action(SlAction::ShowQqQr),
             SlRow::Action(SlAction::OpenWebui),
             SlRow::Action(SlAction::TestConnection),
             SlRow::Action(SlAction::Refresh),
@@ -553,6 +557,18 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
             }
         }
         SlAction::CopyWebuiUrl => "复制 WebUI 地址到剪贴板".to_owned(),
+        SlAction::ShowQqQr => {
+            let has_qr = state
+                .deploy_status
+                .pointer("/qqRuntime/qrLoginUrl")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_qr {
+                "显示 QQ 登录二维码（全屏大字，推荐手机 QQ 扫码）".to_owned()
+            } else {
+                "QQ 登录二维码（等待生成 / 未就绪，点击查看）".to_owned()
+            }
+        }
         SlAction::ToggleAdvanced => {
             if w.advanced_expanded {
                 "收起高级选项（端口 / 版本 / 镜像 / 令牌等）".to_owned()
@@ -586,6 +602,7 @@ pub(crate) fn open_panel(settings: &mut SettingsDialog, client: Option<&DaemonCl
     w.text_editing = false;
     w.manage_open = false;
     w.uninstall_open = false;
+    w.show_full_qr = false;
     w.notice = None;
     w.last_poll = None;
     settings.channels.status =
@@ -1005,6 +1022,14 @@ fn execute_action(
             }
             *status = settings.channels.status.clone();
         }
+        SlAction::ShowQqQr => {
+            settings.channels.sl_wizard.show_full_qr = true;
+            settings.channels.sl_wizard.last_poll = None;
+            settings.channels.status =
+                "QQ 扫码登录 · 用手机 QQ 扫描二维码 · q / Esc 返回管理面板".to_owned();
+            *status = settings.channels.status.clone();
+            refresh_background(settings, client, false);
+        }
         SlAction::Refresh => {
             settings.channels.status = "正在刷新 SnowLuma 状态与日志…".to_owned();
             refresh_background(settings, client, true);
@@ -1215,6 +1240,33 @@ pub(crate) fn handle_deploy_key(
     }
 
     let panel = settings.channels.sl_wizard.panel_mode;
+    if settings.channels.sl_wizard.show_full_qr {
+        match key.code {
+            KeyCode::Esc => {
+                settings.channels.sl_wizard.show_full_qr = false;
+                settings.channels.status = "已返回 SnowLuma 管理面板".to_owned();
+                *status = settings.channels.status.clone();
+            }
+            _ if plain_char(key, 'q') => {
+                settings.channels.sl_wizard.show_full_qr = false;
+                settings.channels.status = "已返回 SnowLuma 管理面板".to_owned();
+                *status = settings.channels.status.clone();
+            }
+            _ if plain_char(key, 'r') => {
+                settings.channels.sl_wizard.last_poll = None;
+                settings.channels.status = "正在刷新 QQ 登录二维码…".to_owned();
+                *status = settings.channels.status.clone();
+            }
+            _ if plain_char(key, 'o') => {
+                execute_action(settings, SlAction::OpenWebui, client, status);
+            }
+            _ if plain_char(key, 't') => {
+                execute_action(settings, SlAction::TestConnection, client, status);
+            }
+            _ => {}
+        }
+        return ChannelsInputOutcome::Consumed;
+    }
     let rows_list = rows(&settings.channels);
     let cur = settings
         .channels
@@ -1334,6 +1386,13 @@ pub(crate) fn handle_deploy_key(
         _ if plain_char(key, 'o') => execute_action(settings, SlAction::OpenWebui, client, status),
         _ if plain_char(key, 'm') && panel => {
             execute_action(settings, SlAction::ToggleManage, client, status)
+        }
+        _ if plain_char(key, 'q') && panel => {
+            settings.channels.sl_wizard.show_full_qr = true;
+            settings.channels.sl_wizard.last_poll = None;
+            settings.channels.status =
+                "QQ 扫码登录 · 用手机 QQ 扫描二维码 · q / Esc 返回管理面板".to_owned();
+            *status = settings.channels.status.clone();
         }
         _ if plain_char(key, 'u') && panel => {
             if !settings.channels.sl_wizard.manage_open {
@@ -1624,8 +1683,12 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     fn render_sl_text(settings: &SettingsDialog, tick: u64) -> String {
+        render_sl_size(settings, tick, 130, 44)
+    }
+
+    fn render_sl_size(settings: &SettingsDialog, tick: u64, w: u16, h: u16) -> String {
         let theme = Theme::dark();
-        let mut terminal = Terminal::new(TestBackend::new(130, 44)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
@@ -1651,6 +1714,48 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn panel_q_key_opens_full_qr_in_narrow_window_and_esc_returns() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.screen = ChannelsScreen::Deploy;
+        settings.channels.sl_wizard.panel_mode = true;
+        settings.channels.sl_wizard.cursor = 0;
+        settings.channels.deploy_status = serde_json::json!({
+            "installed": true,
+            "running": true,
+            "qqRuntime": {
+                "managed": true,
+                "display": ":92",
+                "qrLoginUrl": "https://txz.qq.com/p?k=TestKey1234567890abcdef&f=1600001615"
+            }
+        });
+
+        // In a narrow content area the side QR must not be promised on the right.
+        let narrow = render_sl_size(&settings, 0, 72, 26).replace(' ', "");
+        assert!(
+            narrow.contains("按q"),
+            "narrow panel should hint q: {narrow}"
+        );
+        assert!(!narrow.contains("扫描右侧二维码"), "{narrow}");
+
+        // Press q to open the full QR view and render actual QR blocks.
+        let out = press(&mut settings, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(out.contains("QQ 扫码登录"), "{out}");
+        assert!(settings.channels.sl_wizard.show_full_qr);
+        let full_raw = render_sl_size(&settings, 0, 72, 26);
+        let full = full_raw.replace(' ', "");
+        assert!(full.contains("SnowLuma·QQ扫码登录"), "{full}");
+        assert!(
+            full_raw.contains('█'),
+            "full view must render QR blocks: {full_raw}"
+        );
+
+        // Esc returns to the management panel instead of closing settings.
+        press(&mut settings, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!settings.channels.sl_wizard.show_full_qr);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
     }
 
     fn press(settings: &mut SettingsDialog, code: KeyCode, mods: KeyModifiers) -> String {
@@ -1906,10 +2011,14 @@ mod tests {
         assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(settings.channels.sl_wizard.panel_mode);
 
-        // 默认面板精简为 4 个主操作，展开更多管理后才显示卸载等高级项
-        assert_eq!(rows(&settings.channels).len(), 4);
+        // 默认面板精简为 5 个主操作（含二维码入口），展开更多管理后才显示卸载等高级项
+        assert_eq!(rows(&settings.channels).len(), 5);
         assert!(matches!(
             rows(&settings.channels)[0],
+            SlRow::Action(SlAction::ShowQqQr)
+        ));
+        assert!(matches!(
+            rows(&settings.channels)[1],
             SlRow::Action(SlAction::OpenWebui)
         ));
         press(&mut settings, KeyCode::Char('m'), KeyModifiers::NONE);

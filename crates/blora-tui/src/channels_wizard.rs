@@ -1463,6 +1463,7 @@ pub(crate) fn scroll_channels(state: &mut ChannelsState, up: bool) {
 
 pub(crate) fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
     dialog.text_editing = false;
+    dialog.sl_wizard.show_full_qr = false;
     dialog.error = None;
     match dialog.screen {
         ChannelsScreen::List => return ChannelsInputOutcome::CloseSettings,
@@ -3232,6 +3233,7 @@ fn start_snowluma_deploy(dialog: &mut ChannelsState, client: Option<&DaemonClien
 fn open_snowluma_panel(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     dialog.screen = ChannelsScreen::Deploy;
     dialog.sl_wizard.panel_mode = true;
+    dialog.sl_wizard.show_full_qr = false;
     dialog.sl_wizard.cursor = 0;
     dialog.sl_wizard.text_editing = false;
     dialog.sl_wizard.uninstall_open = false;
