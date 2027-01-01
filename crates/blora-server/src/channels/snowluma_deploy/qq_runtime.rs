@@ -31,39 +31,77 @@ if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && 
   const bin = process.env.BLORA_QQ_BIN;
   const args = JSON.parse(process.env.BLORA_QQ_ARGS || '[]');
   const logFd = fs.openSync(process.env.BLORA_QQ_LOG, 'a');
-  let child = spawn(bin, args, { env: process.env, stdio: ['ignore', logFd, logFd] });
-  fs.writeSync(1, `[Blora] spawned managed QQ pid=${child.pid} from pid=${process.pid}\n`);
+  // Strip preload/update markers from QQ's environment: otherwise QQ's Electron
+  // children inherit NODE_OPTIONS and spawn further QQ instances recursively.
+  const qqEnv = { ...process.env };
+  delete qqEnv.NODE_OPTIONS;
+  delete qqEnv.SNOWLUMA_UPDATE_ROOT;
+  delete qqEnv.BLORA_QQ_MANAGED;
+  // Keep QQ in the same process group (detached: false) so stopping SnowLuma's
+  // process group also terminates QQ and its helpers.
+  const child = spawn(bin, args, { env: qqEnv, stdio: ['ignore', logFd, logFd], detached: false });
+  const pid = child.pid;
+  fs.writeSync(1, `[Blora] spawned managed QQ pid=${pid} from pid=${process.pid}\n`);
 
-  // Retry OneBot WebUI login+load periodically in case early auto-load ran
-  // before QQ finished booting its wrapper.node runtime.
+  // Retry loading ONLY our managed main QQ process. SnowLuma's built-in auto-load
+  // gives up after non-libc errors (e.g. early boot before wrapper.node is ready),
+  // and must never be pointed at Electron --type= children or foreign QQ processes.
   const host = process.env.SNOWLUMA_WEBUI_HOST || '127.0.0.1';
-  const port = process.env.SNOWLUMA_WEBUI_PORT || 5099;
-  const base = `http://${host}:${port}`;
+  const basePort = Number(process.env.SNOWLUMA_WEBUI_PORT || 5099) || 5099;
   const pwd = process.env.SNOWLUMA_WEBUI_BOOTSTRAP_PASSWORD || '';
-  setInterval(async () => {
+  let base = null;
+  let token = null;
+
+  async function findWebuiBase() {
+    for (let p = basePort; p < basePort + 30; p++) {
+      try {
+        const r = await fetch(`http://${host}:${p}/api/auth/state`, { signal: AbortSignal.timeout(2000) });
+        if (r.ok || r.status === 401) return `http://${host}:${p}`;
+      } catch {}
+    }
+    return null;
+  }
+
+  async function fetchToken() {
+    if (!base || !pwd) return null;
     try {
-      if (!pwd || !child.pid) return;
       const res = await fetch(`${base}/api/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pwd })
+        body: JSON.stringify({ password: pwd }),
+        signal: AbortSignal.timeout(5000)
       });
       const data = await res.json().catch(() => ({}));
-      if (!data || !data.token) return;
-      const listRes = await fetch(`${base}/api/processes`, { headers: { 'x-snowluma-token': data.token } });
+      return data && data.token ? data.token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setInterval(async () => {
+    try {
+      if (!pid || child.exitCode !== null || child.signalCode || !pwd) return;
+      if (!base) base = await findWebuiBase();
+      if (!base) return;
+      if (!token) token = await fetchToken();
+      if (!token) return;
+      const listRes = await fetch(`${base}/api/processes`, { headers: { 'x-snowluma-token': token } });
+      if (listRes.status === 401 || listRes.status === 403) { token = null; return; }
       const listData = await listRes.json().catch(() => ({}));
       const list = (listData && listData.list) || [];
-      for (const p of list) {
-        if (!p.injected && p.status !== 'connected') {
-          await fetch(`${base}/api/processes/${p.pid}/load`, {
-            method: 'POST',
-            headers: { 'x-snowluma-token': data.token }
-          }).catch(() => {});
-        }
-      }
+      const me = list.find((p) => p && p.pid === pid);
+      if (!me) return;
+      if (me.injected && me.status !== 'error') return;
+      if (me.status === 'loading') return;
+      await fetch(`${base}/api/processes/${pid}/load`, {
+        method: 'POST',
+        headers: { 'x-snowluma-token': token },
+        signal: AbortSignal.timeout(30000)
+      }).catch(() => {});
     } catch {}
   }, 15000).unref();
-  process.on('exit', () => { try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+
+  process.on('exit', () => { try { process.kill(pid, 'SIGKILL'); } catch {} });
 }
 "#;
 
@@ -84,6 +122,7 @@ struct QqRuntimeState {
     last_error: Option<String>,
     last_qr_url: Option<String>,
     last_qr_checked: Option<Instant>,
+    qr_miss_count: u32,
 }
 
 impl QqRuntime {
@@ -103,6 +142,7 @@ impl QqRuntime {
                 last_error: None,
                 last_qr_url: None,
                 last_qr_checked: None,
+                qr_miss_count: 0,
             }),
         }
     }
@@ -122,6 +162,12 @@ impl QqRuntime {
         let display = self.ensure_x_display()?;
         std::fs::create_dir_all(&self.data_dir)
             .map_err(|e| format!("创建 QQ 数据目录失败: {e}"))?;
+        // Reap leftover QQ processes still holding this profile: Electron's
+        // SingletonLock would otherwise make a freshly spawned QQ exit immediately.
+        cleanup_profile_qq(&self.data_dir);
+        for lock_file in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(self.data_dir.join(lock_file));
+        }
         if let Some(parent) = self.log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -137,6 +183,7 @@ impl QqRuntime {
             "--disable-gpu",
             "--disable-crash-reporter",
             "--disable-breakpad",
+            "--ozone-platform=x11",
             &format!("--user-data-dir={profile_str}"),
         ])
         .unwrap_or_else(|_| "[]".to_owned());
@@ -157,7 +204,6 @@ impl QqRuntime {
                 self.log_path.to_string_lossy().to_string(),
             ),
             ("SNOWLUMA_HOOK_AUTOLOAD".to_owned(), "1".to_owned()),
-            ("SNOWLUMA_HOOK_AUTOLOAD_ALL".to_owned(), "1".to_owned()),
         ];
         if !display.is_empty() {
             envs.push(("DISPLAY".to_owned(), display));
@@ -226,19 +272,27 @@ impl QqRuntime {
             }
             let spawn = Command::new("Xvfb")
                 .arg(format!(":{num}"))
-                .args(["-screen", "1280x800x24", "-nolisten", "tcp"])
+                .args(xvfb_args())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            if let Ok(child) = spawn {
-                std::thread::sleep(Duration::from_millis(600));
-                if Path::new(&sock).exists() {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.display = format!(":{num}");
-                    st.xvfb = Some(child);
-                    return Ok(st.display.clone());
+            if let Ok(mut child) = spawn {
+                for _ in 0..15 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    if Path::new(&sock).exists() {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.display = format!(":{num}");
+                        st.xvfb = Some(child);
+                        return Ok(st.display.clone());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
+                // Never drop an unreaped or still-running failed Xvfb child.
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
         Err("无法启动虚拟显示 Xvfb（请安装 xorg-x11-server-Xvfb / xvfb）".to_owned())
@@ -260,6 +314,14 @@ impl QqRuntime {
             };
             if let Some(url) = read_qr_url_from_display(&display) {
                 st.last_qr_url = Some(url);
+                st.qr_miss_count = 0;
+            } else {
+                // Clear stale/expired QR URLs once the login QR leaves the screen
+                // (e.g. after login or when QQ replaces it with a refresh prompt).
+                st.qr_miss_count = st.qr_miss_count.saturating_add(1);
+                if st.qr_miss_count >= 6 {
+                    st.last_qr_url = None;
+                }
             }
         }
         serde_json::json!({
@@ -273,7 +335,14 @@ impl QqRuntime {
         })
     }
 
+    pub(crate) fn note_error(&self, err: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_error = Some(err.to_owned());
+        st.started = false;
+    }
+
     pub(crate) fn stop(&self) {
+        cleanup_profile_qq(&self.data_dir);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.started = false;
         if let Some(mut xvfb) = st.xvfb.take() {
@@ -281,6 +350,48 @@ impl QqRuntime {
             let _ = xvfb.wait();
         }
     }
+}
+
+fn xvfb_args() -> &'static [&'static str] {
+    &["-screen", "0", "1280x800x24", "-nolisten", "tcp"]
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_profile_qq(profile: &Path) {
+    let needle = format!("--user-data-dir={}", profile.to_string_lossy());
+    let mut pids = Vec::new();
+    for dir in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = dir.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 || pid == std::process::id() as i32 {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(dir.path().join("cmdline")) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmd.contains("/qq") && cmd.contains(&needle) {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        for &pid in &pids {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        for &pid in &pids {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
 }
 
 fn find_system_qq() -> Option<PathBuf> {
@@ -602,6 +713,25 @@ fn decode_qr_from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xvfb_args_include_screen_number_zero() {
+        let args = xvfb_args();
+        assert_eq!(args[0], "-screen");
+        assert_eq!(args[1], "0");
+        assert_eq!(args[2], "1280x800x24");
+    }
+
+    #[test]
+    fn preload_strips_node_options_and_targets_only_managed_pid() {
+        assert!(QQ_PRELOAD_MJS.contains("delete qqEnv.NODE_OPTIONS"));
+        assert!(QQ_PRELOAD_MJS.contains("delete qqEnv.SNOWLUMA_UPDATE_ROOT"));
+        assert!(QQ_PRELOAD_MJS.contains("p.pid === pid"));
+        assert!(!QQ_PRELOAD_MJS.contains("SNOWLUMA_HOOK_AUTOLOAD_ALL"));
+        // Must not install SIGTERM/SIGINT handlers that bypass SnowLuma's own shutdown.
+        assert!(!QQ_PRELOAD_MJS.contains("process.on('SIGTERM'"));
+        assert!(!QQ_PRELOAD_MJS.contains("process.on(\"SIGTERM\""));
+    }
 
     #[test]
     fn cpio_newc_extracts_files_and_dirs_safely() {

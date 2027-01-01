@@ -375,13 +375,20 @@ impl ProcessSupervisor {
             envs.push(("SNOWLUMA_ACCEPT_EULA".to_owned(), "1".to_owned()));
             envs.push(("SNOWLUMA_ACCEPT_PRIVACY".to_owned(), "1".to_owned()));
         }
-        if let Ok(Some(qq_envs)) = self.qq_runtime.prepare_for_start() {
-            for (k, v) in qq_envs {
-                if let Some(existing) = envs.iter_mut().find(|(ek, _)| *ek == k) {
-                    existing.1 = v;
-                } else {
-                    envs.push((k, v));
+        match self.qq_runtime.prepare_for_start() {
+            Ok(Some(qq_envs)) => {
+                for (k, v) in qq_envs {
+                    if let Some(existing) = envs.iter_mut().find(|(ek, _)| *ek == k) {
+                        existing.1 = v;
+                    } else {
+                        envs.push((k, v));
+                    }
                 }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.qq_runtime.note_error(&err);
+                self.append_log(&format!("QQ managed runtime not started: {err}"));
             }
         }
         Ok((node, vec![entry.to_string_lossy().to_string()], envs))
@@ -823,44 +830,64 @@ fn terminate_pid(pid: u32) {
 fn cleanup_orphan_snowluma_groups(entry: &Path) {
     #[cfg(unix)]
     {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
         let needle = entry.to_string_lossy().into_owned();
-        let mut kill_pids = Vec::new();
+        // Protect our own ancestor chain (a daemon shell may carry the path in cmdline).
+        let mut protected = std::collections::HashSet::new();
+        let mut cur = std::process::id() as i32;
+        while cur > 1 && protected.insert(cur) {
+            cur = fs::read_to_string(format!("/proc/{cur}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_owned()))
+                .and_then(|rest| {
+                    rest.split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<i32>().ok())
+                })
+                .unwrap_or(0);
+        }
+
+        let mut pids = Vec::new();
+        let mut groups = Vec::new();
         for dir in fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Some(pid_str) = dir.file_name().to_str().map(str::to_owned) else {
+            let Some(pid) = dir.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
                 continue;
             };
-            let Ok(pid) = pid_str.parse::<i32>() else {
-                continue;
-            };
-            if pid == std::process::id() as i32 {
+            if protected.contains(&pid) || pid <= 1 {
                 continue;
             }
-            let Ok(cmdline) = fs::read_to_string(dir.path().join("cmdline")) else {
+            let Ok(cmdline) = fs::read(dir.path().join("cmdline")) else {
                 continue;
             };
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
             if !cmdline.contains(&needle) {
                 continue;
             }
+            pids.push(pid);
             if let Ok(stat) = fs::read_to_string(dir.path().join("stat")) {
-                // stat fields: pid (comm) state ppid pgrp ...
                 let pgrp = stat
                     .rsplit_once(')')
                     .map(|(_, rest)| rest)
                     .and_then(|rest| rest.split_whitespace().nth(2))
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(0);
-                if pgrp > 1 {
-                    kill_pids.push(pgrp);
+                // Only signal whole groups when the orphan leads its own group;
+                // otherwise a shared daemon process group would be killed too.
+                if pgrp == pid && !protected.contains(&pgrp) {
+                    groups.push(pgrp);
                 }
             }
         }
-        kill_pids.sort_unstable();
-        kill_pids.dedup();
-        for pgid in kill_pids {
-            use nix::sys::signal::{Signal, kill};
-            use nix::unistd::Pid;
-            let _ = kill(Pid::from_raw(-pgid), Signal::SIGTERM);
-            std::thread::sleep(Duration::from_millis(300));
+        for pid in &pids {
+            let _ = kill(Pid::from_raw(*pid), Signal::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        for pid in &pids {
+            let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
+        }
+        for pgid in groups {
             let _ = kill(Pid::from_raw(-pgid), Signal::SIGKILL);
         }
     }

@@ -790,11 +790,7 @@ fn render_snowluma_wizard(
         .filter(|s| !s.trim().is_empty());
     let qr_rows: Vec<String> = qr_login_url.map(qr_halfblock_rows).unwrap_or_default();
     let mut draw_qq_qr = false;
-    if w.panel_mode
-        && qr_login_url.is_some()
-        && qr_rows.len() >= 8
-        && area.width >= 86
-    {
+    if w.panel_mode && qr_login_url.is_some() && qr_rows.len() >= 8 && area.width >= 86 {
         let qr_h = qr_rows.len();
         let box_w = (qr_rows[0].chars().count() as u16).saturating_add(2);
         let box_h = (qr_h as u16).saturating_add(2);
@@ -809,7 +805,10 @@ fn render_snowluma_wizard(
                 Rect::new(left, top, box_w, 1),
             );
             let bg_rect = Rect::new(left, top + 1, box_w, box_h - 1);
-            frame.render_widget(Block::default().style(Style::default().bg(Color::White)), bg_rect);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(Color::White)),
+                bg_rect,
+            );
             let lines: Vec<Line<'static>> = qr_rows
                 .into_iter()
                 .map(|row| {
@@ -821,7 +820,12 @@ fn render_snowluma_wizard(
                 .collect();
             frame.render_widget(
                 Paragraph::new(lines).style(Style::default().bg(Color::White)),
-                Rect::new(left + 1, top + 1, box_w.saturating_sub(2), box_h.saturating_sub(1)),
+                Rect::new(
+                    left + 1,
+                    top + 1,
+                    box_w.saturating_sub(2),
+                    box_h.saturating_sub(1),
+                ),
             );
         }
     }
@@ -1261,34 +1265,116 @@ fn render_detail(
         return;
     }
     let cfg = &item.config;
-    let diag_text = item
-        .last_error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|err| {
-            let hint = if cfg.platform == "snowluma" {
-                " · 请到 SnowLuma 后台确认 QQ 已注入且 OneBot 3001 在监听"
-            } else {
-                ""
-            };
-            format!("  原因：{}{hint}", err.replace('\n', " "))
-        });
-    let diag_h = u16::from(diag_text.is_some() && area.height >= 10);
-    let summary_lines = 8u16.min(area.height.saturating_sub(diag_h + 4));
-    let gap_h = u16::from(area.height > summary_lines + diag_h + 2);
+    // Managed SnowLuma may already have a QR login URL ready on the virtual display;
+    // surface it right on the channel detail page so users do not get stuck on a
+    // bare "重连中 / 3001 Connection refused" message.
+    let qr_rows: Vec<String> =
+        if cfg.platform == "snowluma" && cfg.enabled && item.state != "online" {
+            channels
+                .deploy_status
+                .pointer("/qqRuntime/qrLoginUrl")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(qr_halfblock_rows)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let mut draw_qq_qr = false;
+    let mut qr_left = area.right();
+    let mut qr_box_w = 0u16;
+    let mut qr_box_h = 0u16;
+    if qr_rows.len() >= 8 && area.width >= 80 {
+        let box_w = (qr_rows[0].chars().count() as u16).saturating_add(2);
+        let box_h = (qr_rows.len() as u16).saturating_add(2);
+        if area.y.saturating_add(box_h).saturating_add(2) < area.bottom() {
+            draw_qq_qr = true;
+            qr_box_w = box_w;
+            qr_box_h = box_h;
+            qr_left = area.right().saturating_sub(box_w + 1);
+        }
+    }
+    let content_width = if draw_qq_qr {
+        area.width.saturating_sub(qr_box_w + 2).max(24)
+    } else {
+        area.width
+    };
+    let content_rect = Rect::new(area.x, area.y, content_width, area.height);
+
+    let diag_text = if draw_qq_qr {
+        Some((
+            "  请用手机 QQ 扫描右侧二维码登录，登录成功后渠道自动上线".to_owned(),
+            theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        item.last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|err| {
+                if cfg.platform == "snowluma" {
+                    let port = item
+                        .config
+                        .websocket_url
+                        .as_deref()
+                        .and_then(|u| u.rsplit_once(':').map(|(_, p)| p.trim_end_matches('/')))
+                        .filter(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty())
+                        .unwrap_or("3001");
+                    format!(
+                        "  原因：{} · 可点击下方「QQ 扫码登录 / SnowLuma 管理面板」扫码或检查 QQ 加载（OneBot {port}）",
+                        ellipsize(&err.replace('\n', " "), content_width as usize / 3)
+                    )
+                } else {
+                    format!("  原因：{}", err.replace('\n', " "))
+                }
+            })
+            .map(|text| (text, theme.fg(theme.amber)))
+    };
+    let diag_h = u16::from(diag_text.is_some() && content_rect.height >= 10);
+    let summary_lines = 8u16.min(content_rect.height.saturating_sub(diag_h + 4));
+    let gap_h = u16::from(content_rect.height > summary_lines + diag_h + 2);
     let [summary_rect, diag_rect, _, menu_rect] = Layout::vertical([
         Constraint::Length(summary_lines),
         Constraint::Length(diag_h),
         Constraint::Length(gap_h),
         Constraint::Min(2),
     ])
-    .areas(area);
-    if let Some(text) = diag_text {
+    .areas(content_rect);
+    if let Some((text, style)) = diag_text {
         frame.render_widget(
-            Paragraph::new(ellipsize(&text, usize::from(diag_rect.width)))
-                .style(theme.fg(theme.amber)),
+            Paragraph::new(ellipsize(&text, usize::from(diag_rect.width))).style(style),
             diag_rect,
+        );
+    }
+
+    if draw_qq_qr {
+        frame.render_widget(
+            Paragraph::new("用手机 QQ 扫码登录")
+                .style(theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+            Rect::new(qr_left, area.y, qr_box_w, 1),
+        );
+        let top = area.y.saturating_add(1);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(Color::White)),
+            Rect::new(qr_left, top, qr_box_w, qr_box_h.saturating_sub(1)),
+        );
+        let lines: Vec<Line<'static>> = qr_rows
+            .into_iter()
+            .map(|row| {
+                Line::from(Span::styled(
+                    row,
+                    Style::default().fg(Color::Black).bg(Color::White),
+                ))
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(Color::White)),
+            Rect::new(
+                qr_left + 1,
+                top,
+                qr_box_w.saturating_sub(2),
+                qr_box_h.saturating_sub(1),
+            ),
         );
     }
 

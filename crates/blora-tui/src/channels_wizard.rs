@@ -175,6 +175,7 @@ enum DetailItem {
     ToggleRunning,
     Edit,
     QrLogin,
+    SnowLumaPanel,
     Permissions,
     Pairing,
     Delete,
@@ -1289,6 +1290,9 @@ impl ChannelsState {
                 PLATFORM_FEISHU => {
                     menu.push((DetailItem::QrLogin, "飞书扫码建应用"));
                 }
+                PLATFORM_SNOWLUMA => {
+                    menu.push((DetailItem::SnowLumaPanel, "QQ 扫码登录 / SnowLuma 管理面板"));
+                }
                 _ => {}
             }
             if !item.platform_permissions.is_empty() || item.config.platform == PLATFORM_QQ {
@@ -1916,6 +1920,19 @@ pub(crate) fn service_channels_state(
         ChannelsScreen::Deploy => {
             crate::snowluma_wizard::service_tick(dialog, client);
         }
+        ChannelsScreen::Detail if active => {
+            let is_snowluma = dialog
+                .selected_item()
+                .is_some_and(|item| item.config.platform == PLATFORM_SNOWLUMA);
+            let due = dialog
+                .sl_wizard
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
+            if is_snowluma && due && !dialog.loading {
+                dialog.sl_wizard.last_poll = Some(Instant::now());
+                refresh_snowluma_state(dialog, Some(client));
+            }
+        }
         ChannelsScreen::Qr => {
             if dialog.qr_state == "expired" {
                 let due = dialog
@@ -2250,6 +2267,7 @@ fn execute_detail_action(
             }
             _ => {}
         },
+        DetailItem::SnowLumaPanel => open_snowluma_panel(dialog, client),
         DetailItem::Pairing => {
             dialog.screen = ChannelsScreen::Pairing;
             dialog.pairing_section = PairingSection::Pending;
@@ -3973,6 +3991,35 @@ mod tests {
         assert_eq!(settings.channels.items.len(), 1);
         let del_text = render_channels(&settings, 0);
         assert_no_braille(&del_text);
+    }
+
+    #[test]
+    fn snowluma_detail_shows_qr_and_panel_menu_entry() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.items = vec![sample_info("snowluma-main", "snowluma", "reconnecting")];
+        settings.channels.items[0].last_error =
+            Some("连接 SnowLuma WebSocket 失败: Connection refused".to_owned());
+        settings.channels.deploy_status = serde_json::json!({
+            "qqRuntime": {
+                "managed": true,
+                "qrLoginUrl": "https://txz.qq.com/p?k=TestKey1234567890abcdef&f=1600001615"
+            }
+        });
+        settings.channels.screen = ChannelsScreen::Detail;
+        let text = render_channels(&settings, 0);
+        assert!(text.contains("用手机QQ扫码登录"), "{text}");
+        assert!(text.contains("请用手机QQ扫描右侧二维码登录"), "{text}");
+
+        let labels = settings.channels.detail_menu_labels();
+        let idx = labels
+            .iter()
+            .position(|l| *l == "QQ 扫码登录 / SnowLuma 管理面板")
+            .expect("snowluma panel menu item");
+        settings.channels.detail_cursor = idx;
+        let mut status = String::new();
+        handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
+        assert!(settings.channels.sl_wizard.panel_mode);
     }
 
     #[test]
