@@ -11,6 +11,7 @@ pub(crate) mod group_bridge;
 pub(crate) mod im_send;
 pub(crate) mod login;
 pub(crate) mod manager;
+pub(crate) mod media;
 pub(crate) mod platforms;
 pub(crate) mod snowluma_deploy;
 pub(crate) mod ws_util;

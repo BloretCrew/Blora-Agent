@@ -453,6 +453,14 @@ fn group_chat_display_projection(
         if content.trim().is_empty() || (is_bot && is_silent_marker(&content)) {
             continue;
         }
+        let record_attachments: Vec<AttachmentRef> = {
+            let raw = record.attachments.trim();
+            if raw.is_empty() || raw == "[]" {
+                Vec::new()
+            } else {
+                serde_json::from_str(raw).unwrap_or_default()
+            }
+        };
         seq_order += 1;
         let ts = record.timestamp;
         let row_item = if is_bot {
@@ -484,7 +492,7 @@ fn group_chat_display_projection(
             let body = format!("`{local_time}`  {content}");
             TranscriptItem::User {
                 text: blora_types::im_sender::encode_prompt(&meta, &body),
-                attachments: Vec::new(),
+                attachments: record_attachments,
                 event_id: event_id_for_key(&format!("gm-{}", record.id)),
                 origin: blora_session::UserInputOrigin::User,
             }

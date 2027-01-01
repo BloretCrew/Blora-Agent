@@ -472,6 +472,10 @@ async fn handle_message(
         return;
     }
 
+    // 3.25 Download inbound media (QQ images/files/voice/etc.) into the workspace
+    // so the model receives real image parts and usable local file paths.
+    hydrate_message_attachments(mgr, &cfg, &mut msg).await;
+
     // 3.5 Record authorized group messages into the persisted timeline when the group
     // uses observe/proactive mode (non-command messages only).
     if msg.chat_type == ChatType::Group && !trimmed.starts_with('/') {
@@ -593,7 +597,14 @@ async fn handle_message(
     } else {
         trimmed
     };
+    let had_previous = !entry.texts.is_empty();
     entry.texts.push(entry_text);
+    if had_previous && !entry.template.attachments.is_empty() {
+        let previous = std::mem::take(&mut entry.template.attachments);
+        let mut merged = previous;
+        merged.extend(msg.attachments);
+        msg.attachments = merged;
+    }
     entry.template = msg;
     entry.last_at = Instant::now();
 }
@@ -627,6 +638,11 @@ async fn record_group_timeline(
     {
         return None;
     }
+    let local_attachments: Vec<blora_content::AttachmentRef> = msg
+        .attachments
+        .iter()
+        .filter_map(|attachment| attachment.local.clone())
+        .collect();
     let now = chrono::Utc::now();
     let record = GroupMessageRecord {
         seq: 0,
@@ -641,7 +657,7 @@ async fn record_group_timeline(
         content: msg.text.clone(),
         mentions: Vec::new(),
         reply_to_message_id: msg.reply_to_message_id.clone(),
-        attachments: "[]".to_owned(),
+        attachments: serde_json::to_string(&local_attachments).unwrap_or_else(|_| "[]".to_owned()),
         mentioned_bot,
         consumed_at: None,
         created_at: now,
@@ -832,7 +848,15 @@ fn format_group_timeline_with_lookup(
             }
         }
         if !record.attachments.trim().is_empty() && record.attachments.trim() != "[]" {
-            line.push_str(&format!(" [attachments: {}]", record.attachments));
+            let local = super::media::parse_local_attachments(&record.attachments);
+            if !local.is_empty() {
+                line.push_str(&format!(
+                    " [attachments: {}]",
+                    super::media::format_attachments_summary(&local)
+                ));
+            } else {
+                line.push_str(&format!(" [attachments: {}]", record.attachments));
+            }
         }
         line.push_str(&format!(" [message_id: {}]", record.message_id));
         out.push_str(&line);
@@ -927,8 +951,14 @@ async fn handle_group_observed(
         // In @-only mode regular chatter does not trigger replies, but still
         // record it into the group's timeline so the shared group session can
         // read what members are saying.
+        if group.member_scope != GROUP_SCOPE_ALL
+            && !is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id)
+        {
+            return;
+        }
         let mut msg = msg;
         ensure_sender_name(app_state, mgr, &mut msg).await;
+        hydrate_message_attachments(mgr, &cfg, &mut msg).await;
         let _ = record_group_timeline(app_state, mgr, &cfg, &msg, false).await;
         return;
     }
@@ -939,6 +969,7 @@ async fn handle_group_observed(
     }
     let mut msg = msg;
     ensure_sender_name(app_state, mgr, &mut msg).await;
+    hydrate_message_attachments(mgr, &cfg, &mut msg).await;
     let _ = record_group_timeline(app_state, mgr, &cfg, &msg, false).await;
     if group.group_mode != GROUP_MODE_PROACTIVE {
         return;
@@ -1324,6 +1355,7 @@ fn synthetic_group_message(cfg: &ChannelConfig, group: &GroupAuthView) -> Inboun
         sender_role: None,
         chat_name: None,
         chat_member_count: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -2177,6 +2209,115 @@ async fn ensure_sender_name(
     }
 }
 
+fn channel_workspace(mgr: &ChannelManager, cfg: &ChannelConfig) -> PathBuf {
+    cfg.workspace
+        .clone()
+        .filter(|workspace| !workspace.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| mgr.default_workspace.clone())
+}
+
+async fn hydrate_message_attachments(
+    mgr: &ChannelManager,
+    cfg: &ChannelConfig,
+    msg: &mut InboundMessage,
+) {
+    if msg.attachments.is_empty() || msg.attachments.iter().any(|item| item.local.is_some()) {
+        return;
+    }
+    let workspace = channel_workspace(mgr, cfg);
+    let mut attachments = std::mem::take(&mut msg.attachments);
+    match tokio::task::spawn_blocking(move || {
+        super::media::hydrate_inbound_attachments(&workspace, &mut attachments);
+        attachments
+    })
+    .await
+    {
+        Ok(attachments) => msg.attachments = attachments,
+        Err(err) => {
+            tracing::warn!(error = %err, "IM 入站媒体下载任务异常");
+            return;
+        }
+    }
+    if msg.chat_type == ChatType::Dm {
+        for attachment in &msg.attachments {
+            let Some(local) = attachment.local.as_ref() else {
+                continue;
+            };
+            let name = local
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&local.path);
+            msg.text.push_str(&format!(
+                "\n[已接收{}: {} ({}, {}B) 本地文件: {}]",
+                super::media::kind_label(&local.kind),
+                name,
+                local.mime,
+                local.bytes,
+                local.path
+            ));
+        }
+    }
+}
+
+fn push_run_attachment(
+    selected: &mut Vec<blora_content::AttachmentRef>,
+    seen: &mut HashSet<String>,
+    total_bytes: &mut u64,
+    reference: blora_content::AttachmentRef,
+) {
+    const MAX_RUN_ATTACHMENTS: usize = 8;
+    const MAX_RUN_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+    if selected.len() >= MAX_RUN_ATTACHMENTS || !seen.insert(reference.id.clone()) {
+        return;
+    }
+    if total_bytes.saturating_add(reference.bytes) > MAX_RUN_ATTACHMENT_BYTES {
+        return;
+    }
+    *total_bytes += reference.bytes;
+    selected.push(reference);
+}
+
+fn collect_run_attachments(
+    filtered: &[GroupMessageRecord],
+    trigger_message_id: Option<&str>,
+    msg: &InboundMessage,
+    is_group: bool,
+) -> Vec<blora_content::AttachmentRef> {
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0u64;
+    if is_group {
+        let mut ordered: Vec<&GroupMessageRecord> = Vec::new();
+        if let Some(trigger_id) = trigger_message_id
+            && let Some(record) = filtered
+                .iter()
+                .find(|record| record.message_id == trigger_id)
+        {
+            ordered.push(record);
+        }
+        for record in filtered.iter().rev() {
+            if trigger_message_id.is_some_and(|trigger_id| record.message_id == trigger_id) {
+                continue;
+            }
+            ordered.push(record);
+        }
+        for record in ordered {
+            for reference in super::media::parse_local_attachments(&record.attachments) {
+                push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference);
+            }
+        }
+    }
+    for attachment in &msg.attachments {
+        if let Some(reference) = attachment.local.clone() {
+            push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference);
+        }
+    }
+    selected
+}
+
 fn session_id_for(mgr: &ChannelManager, session_key: &str) -> Option<SessionId> {
     mgr.sessions
         .get(session_key)
@@ -2514,6 +2655,7 @@ async fn start_run_for_session(
         .collect();
     let timeline_block =
         format_group_timeline_with_lookup(&filtered, &lookup_records, trigger_message_id);
+    let run_attachments = collect_run_attachments(&filtered, trigger_message_id, msg, is_group);
     let prompt = if timeline_block.is_empty() {
         prompt
     } else {
@@ -2535,6 +2677,7 @@ async fn start_run_for_session(
         interactive: !perm.auto_approve(),
         can_ask: true,
         permission: Some(perm),
+        attachments: run_attachments,
         recap: Some(false),
         ..RunOptions::default()
     };
@@ -3235,6 +3378,7 @@ mod tests {
             sender_role: None,
             chat_name: Some("测试群".to_owned()),
             chat_member_count: Some(3),
+            attachments: Vec::new(),
         };
         let session_key = session_key_for(&mgr, &msg);
         let sid = ensure_session(&state, &mgr, &cfg, &session_key, &msg)
@@ -3287,6 +3431,72 @@ mod tests {
 
         let no_trigger = format_group_timeline_with_lookup(&records, &records, None);
         assert!(!no_trigger.contains("[trigger]"));
+    }
+
+    #[test]
+    fn group_timeline_and_run_attachments_surface_local_media() {
+        let now = chrono::Utc::now();
+        let reference = blora_content::AttachmentRef {
+            id: "att_abc".to_owned(),
+            kind: "image".to_owned(),
+            mime: "image/png".to_owned(),
+            name: Some("cat.png".to_owned()),
+            path: ".blora/attachments/im/abc.png".to_owned(),
+            sha256: "abc".to_owned(),
+            bytes: 3,
+            width: Some(1),
+            height: Some(1),
+        };
+        let record = GroupMessageRecord {
+            seq: 1,
+            id: "gm-1".to_owned(),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "m1".to_owned(),
+            timestamp: now,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "看这张图".to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: serde_json::to_string(&vec![reference.clone()]).unwrap(),
+            mentioned_bot: true,
+            consumed_at: None,
+            created_at: now,
+        };
+        let timeline = format_group_timeline_with_lookup(
+            std::slice::from_ref(&record),
+            std::slice::from_ref(&record),
+            Some("m1"),
+        );
+        assert!(timeline.contains("[attachments: 图片 cat.png -> .blora/attachments/im/abc.png]"));
+        let msg = InboundMessage {
+            channel_id: "qq-main".to_owned(),
+            platform: "qq".to_owned(),
+            chat_id: "G1".to_owned(),
+            chat_type: ChatType::Group,
+            thread_id: None,
+            user_id: "u1".to_owned(),
+            user_name: Some("小明".to_owned()),
+            message_id: "m1".to_owned(),
+            text: "看这张图".to_owned(),
+            reply_to_message_id: None,
+            mentioned_bot: true,
+            sender_role: Some("member".to_owned()),
+            chat_name: None,
+            chat_member_count: None,
+            attachments: vec![super::super::adapter::InboundAttachment {
+                kind: "image".to_owned(),
+                url: Some("https://example.com/cat.png".to_owned()),
+                name: Some("cat.png".to_owned()),
+                mime: Some("image/png".to_owned()),
+                size: Some(3),
+                local: Some(reference.clone()),
+            }],
+        };
+        let run = collect_run_attachments(&[record], Some("m1"), &msg, true);
+        assert_eq!(run, vec![reference]);
     }
 
     #[test]

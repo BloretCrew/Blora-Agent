@@ -26,6 +26,20 @@ pub struct ChatTarget {
     pub reply_anchor_message_id: Option<String>,
 }
 
+/// A media item referenced by an inbound platform message. `url` is the
+/// remote (or platform-local) source; `local` is filled in after the dispatcher
+/// downloads and stores the bytes in the session workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundAttachment {
+    /// `image`, `file`, `audio`, or `video`.
+    pub kind: String,
+    pub url: Option<String>,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+    pub local: Option<blora_content::AttachmentRef>,
+}
+
 #[derive(Clone, Debug)]
 pub struct InboundMessage {
     pub channel_id: String,
@@ -45,6 +59,8 @@ pub struct InboundMessage {
     pub chat_name: Option<String>,
     /// Group member count when the platform exposes it (e.g. QQ group_member_num).
     pub chat_member_count: Option<u32>,
+    /// Images/files/audio/video carried by this inbound message.
+    pub attachments: Vec<InboundAttachment>,
 }
 
 impl InboundMessage {

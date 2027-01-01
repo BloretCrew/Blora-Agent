@@ -15,8 +15,8 @@
 
 use super::super::adapter::{
     AdapterError, AdapterRunContext, BoxFuture, ChannelAdapter, ChannelEvent, ChannelState,
-    ChatTarget, ChatType, InboundMessage, PlatformPermissionsCallback, SendOptions, SendReceipt,
-    chunk_text, truncate,
+    ChatTarget, ChatType, InboundAttachment, InboundMessage, PlatformPermissionsCallback,
+    SendOptions, SendReceipt, chunk_text, truncate,
 };
 use super::super::ws_util::{connect_ws, http_agent, send_text, set_ws_read_timeout};
 use base64::Engine;
@@ -238,6 +238,38 @@ fn format_attachment_meta(att: &Value, ctype: &str) -> String {
         parts.push(format!("{size}B"));
     }
     parts.join(", ")
+}
+
+fn normalize_qq_media_url(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn qq_attachment_kind(ctype: &str, filename: Option<&str>) -> &'static str {
+    let lower = ctype.trim().to_ascii_lowercase();
+    if lower.starts_with("image/") || lower == "image" {
+        return "image";
+    }
+    if lower.starts_with("audio/") || lower.starts_with("voice") || lower == "record" {
+        return "audio";
+    }
+    if lower.starts_with("video/") || lower == "video" {
+        return "video";
+    }
+    match filename
+        .and_then(|name| Path::new(name).extension())
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") => "image",
+        Some("mp3" | "wav" | "ogg" | "silk" | "amr" | "m4a") => "audio",
+        Some("mp4" | "mov" | "webm" | "mkv") => "video",
+        _ => "file",
+    }
 }
 
 fn strip_leading_mentions(text: &str) -> String {
@@ -582,32 +614,46 @@ pub(crate) fn parse_qq_message_event(
         }
     }
 
+    let mut attachments: Vec<InboundAttachment> = Vec::new();
     if let Some(atts) = d.get("attachments").and_then(Value::as_array) {
         for att in atts.iter().take(6) {
             if let Some(asr) = nonempty_str(att, "asr_refer_text") {
                 text.push_str(&format!("\n[语音转写] {asr}"));
             }
+            let filename = nonempty_str(att, "filename");
+            let ctype = nonempty_str(att, "content_type").unwrap_or("file");
             if let Some(raw_url) = nonempty_str(att, "url") {
-                let url = if let Some(rest) = raw_url.strip_prefix("//") {
-                    format!("https://{rest}")
-                } else {
-                    raw_url.to_owned()
-                };
-                let fname = nonempty_str(att, "filename").unwrap_or("attachment");
-                let ctype = nonempty_str(att, "content_type").unwrap_or("file");
+                let url = normalize_qq_media_url(raw_url);
+                let fname = filename.unwrap_or("attachment");
                 let meta = format_attachment_meta(att, ctype);
                 text.push_str(&format!(
                     "\n[附件 {fname} ({meta})] {}",
                     truncate(&url, 500)
                 ));
+                let kind = qq_attachment_kind(ctype, filename);
+                let mime = ctype
+                    .contains('/')
+                    .then(|| ctype.trim().to_ascii_lowercase());
+                attachments.push(InboundAttachment {
+                    kind: kind.to_owned(),
+                    url: Some(url),
+                    name: filename.map(str::to_owned),
+                    mime,
+                    size: att.get("size").and_then(Value::as_u64).filter(|n| *n > 0),
+                    local: None,
+                });
             }
             if let Some(raw_wav) = nonempty_str(att, "voice_wav_url") {
-                let wav = if let Some(rest) = raw_wav.strip_prefix("//") {
-                    format!("https://{rest}")
-                } else {
-                    raw_wav.to_owned()
-                };
+                let wav = normalize_qq_media_url(raw_wav);
                 text.push_str(&format!("\n[语音 WAV] {}", truncate(&wav, 500)));
+                attachments.push(InboundAttachment {
+                    kind: "audio".to_owned(),
+                    url: Some(wav),
+                    name: Some("voice.wav".to_owned()),
+                    mime: Some("audio/wav".to_owned()),
+                    size: None,
+                    local: None,
+                });
             }
         }
     }
@@ -671,6 +717,7 @@ pub(crate) fn parse_qq_message_event(
             sender_role,
             chat_name: None,
             chat_member_count: None,
+            attachments,
         },
         kind,
         dedup_key,
@@ -831,6 +878,7 @@ fn build_interaction_message(
             sender_role: None,
             chat_name: None,
             chat_member_count: None,
+            attachments: Vec::new(),
         },
         kind,
         dedup_key: format!("interaction:{id}"),
@@ -4204,6 +4252,23 @@ mod tests {
         assert!(text.contains("(image/png, 800x600, 2048B)"));
         assert!(text.contains("[语音转写] 明天见"));
         assert!(text.contains("[语音 WAV] https://voice.example/v.wav"));
+        assert_eq!(parsed.message.attachments.len(), 3);
+        assert_eq!(parsed.message.attachments[0].kind, "image");
+        assert_eq!(parsed.message.attachments[0].name.as_deref(), Some("a.png"));
+        assert_eq!(
+            parsed.message.attachments[0].url.as_deref(),
+            Some("https://img.example/a.png")
+        );
+        assert_eq!(
+            parsed.message.attachments[0].mime.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(parsed.message.attachments[1].kind, "audio");
+        assert_eq!(parsed.message.attachments[2].kind, "audio");
+        assert_eq!(
+            parsed.message.attachments[2].mime.as_deref(),
+            Some("audio/wav")
+        );
 
         let info = parse_group_info(&json!({
             "group_name": "测试群",
@@ -4251,6 +4316,16 @@ mod tests {
         assert_eq!(
             parsed.message.target().reply_anchor_message_id.as_deref(),
             Some("MSG_G1")
+        );
+        assert_eq!(parsed.message.attachments.len(), 1);
+        assert_eq!(parsed.message.attachments[0].kind, "image");
+        assert_eq!(
+            parsed.message.attachments[0].name.as_deref(),
+            Some("photo.jpg")
+        );
+        assert_eq!(
+            parsed.message.attachments[0].url.as_deref(),
+            Some("https://multimedia.nt.qq.com.cn/download?appid=1&rkey=abc")
         );
 
         // 引用消息 + 纯引用无正文

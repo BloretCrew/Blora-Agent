@@ -196,28 +196,38 @@ fn message_with_attachments(
     if attachments.is_empty() {
         return ChatMessage::text(role, text);
     }
+    let mut text = text;
+    let mut images = Vec::new();
+    for attachment in attachments {
+        if attachment.kind == "image" {
+            if let Some(resolver) = resolver
+                && let Ok(bytes) = resolver.read(attachment)
+            {
+                images.push(ContentPart::Image {
+                    media_type: attachment.mime.clone(),
+                    data: ImageData::Base64 {
+                        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    },
+                    detail: None,
+                    alt: attachment.name.clone(),
+                });
+                continue;
+            }
+            let name = attachment.name.as_deref().unwrap_or(&attachment.path);
+            text.push_str(&format!("\n[图片 {} 本地文件: {}]", name, attachment.path));
+        } else {
+            let name = attachment.name.as_deref().unwrap_or(&attachment.path);
+            text.push_str(&format!(
+                "\n[附件 {} {} ({}) 本地文件: {}]",
+                attachment.kind, name, attachment.mime, attachment.path
+            ));
+        }
+    }
     let mut parts = Vec::new();
     if !text.is_empty() {
         parts.push(ContentPart::text(text));
     }
-    if let Some(resolver) = resolver {
-        for attachment in attachments {
-            if attachment.kind != "image" {
-                continue;
-            }
-            let Ok(bytes) = resolver.read(attachment) else {
-                continue;
-            };
-            parts.push(ContentPart::Image {
-                media_type: attachment.mime.clone(),
-                data: ImageData::Base64 {
-                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
-                },
-                detail: None,
-                alt: attachment.name.clone(),
-            });
-        }
-    }
+    parts.extend(images);
     if parts.is_empty() {
         ChatMessage::text(role, String::new())
     } else {

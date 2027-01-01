@@ -3759,6 +3759,25 @@ impl blora_model::Provider for GroupConcurrencyProvider {
                     ..Completion::default()
                 }
             }
+        } else if body.contains("MEDIA_CHECK") {
+            let has_image = request
+                .messages
+                .iter()
+                .any(|m| m.parts.iter().any(|part| part.is_image()));
+            let has_local_file = request.messages.iter().any(|m| {
+                let text = m.content.as_deref().unwrap_or("");
+                text.contains("本地文件: .blora/attachments/im/")
+                    && text.contains("附件 file report.txt")
+            });
+            Completion {
+                text: if has_image && has_local_file {
+                    "MEDIA_RECEIVED_OK".to_owned()
+                } else {
+                    format!("MEDIA_MISSING image={has_image} file={has_local_file}")
+                },
+                finish_reason: "stop".to_owned(),
+                ..Completion::default()
+            }
         } else {
             let (needle, reply) = if body.contains("PARALLEL_ALPHA") {
                 ("PARALLEL_ALPHA", "ALPHA_REPLY_OK")
@@ -3994,6 +4013,67 @@ async fn qq_group_parallel_mentions_and_approval_do_not_block_group() {
         std::fs::read_to_string(ws_path.join("group_approved.txt")).unwrap(),
         "approved-by-group"
     );
+
+    // 4. Inbound QQ image + file attachments are downloaded into the workspace
+    // and delivered to the model (image as a content part, file as a local path).
+    let media_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let media_addr = media_listener.local_addr().unwrap();
+    let media_task = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in media_listener.incoming().take(2) {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let (content_type, body): (&str, &[u8]) = if request.contains("report.txt") {
+                ("text/plain", b"hello")
+            } else {
+                ("image/png", b"\x89PNG\r\n\x1a\nfake")
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    ws_mock.push_dispatch(
+        25,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "LANE_MEDIA_1", "group_openid": "G_LANE", "content": " MEDIA_CHECK ",
+            "message_type": 0,
+            "author": {"member_openid": "M_MEDIA", "member_nickname": "媒体"},
+            "attachments": [
+                {
+                    "content_type": "image/png", "filename": "pic.png",
+                    "url": format!("http://{media_addr}/pic.png"), "size": 12
+                },
+                {
+                    "content_type": "text/plain", "filename": "report.txt",
+                    "url": format!("http://{media_addr}/report.txt"), "size": 5
+                }
+            ]
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("MEDIA_RECEIVED_OK"))
+        })
+        .await,
+        "inbound QQ media was not delivered to the model: sends={:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    let _ = media_task.join();
 
     tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
         .await

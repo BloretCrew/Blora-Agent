@@ -3,7 +3,7 @@
 
 //! Pure OneBot v11 event parsing for the SnowLuma channel adapter.
 
-use super::super::super::adapter::{ChatType, InboundMessage};
+use super::super::super::adapter::{ChatType, InboundAttachment, InboundMessage};
 use serde_json::{Value, json};
 
 pub(crate) struct ParsedMessage {
@@ -166,7 +166,44 @@ fn format_forward_nodes(nodes: &[Value], depth: usize, out: &mut Vec<String>) {
     }
 }
 
-fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool {
+fn push_remote_attachment(
+    attachments: &mut Vec<InboundAttachment>,
+    kind: &str,
+    name: Option<&str>,
+    url: Option<&str>,
+    fallback_name: Option<&str>,
+    size: Option<u64>,
+) {
+    let Some(url) = url.map(str::trim).filter(|url| {
+        url.starts_with("http://") || url.starts_with("https://") || url.starts_with("//")
+    }) else {
+        return;
+    };
+    let url = if let Some(rest) = url.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        url.to_owned()
+    };
+    attachments.push(InboundAttachment {
+        kind: kind.to_owned(),
+        url: Some(url),
+        name: name
+            .or(fallback_name)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.starts_with('['))
+            .map(str::to_owned),
+        mime: None,
+        size,
+        local: None,
+    });
+}
+
+fn render_segment(
+    seg: &Value,
+    self_id: Option<&str>,
+    out: &mut String,
+    attachments: &mut Vec<InboundAttachment>,
+) -> bool {
     let seg_type = seg
         .get("type")
         .and_then(Value::as_str)
@@ -222,6 +259,14 @@ fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool 
                     format!("[图片: {}]", truncate_chars(summary, 80))
                 };
                 push_block(out, &format!("{label} {src}"));
+                push_remote_attachment(
+                    attachments,
+                    "image",
+                    None,
+                    Some(src),
+                    nonempty_str(data, "file"),
+                    None,
+                );
             }
         }
         "record" => {
@@ -230,6 +275,14 @@ fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool 
                 .unwrap_or("");
             if !src.is_empty() {
                 push_block(out, &format!("[语音] {src}"));
+                push_remote_attachment(
+                    attachments,
+                    "audio",
+                    nonempty_str(data, "filename").or_else(|| nonempty_str(data, "name")),
+                    Some(src),
+                    None,
+                    None,
+                );
             }
         }
         "video" => {
@@ -238,6 +291,14 @@ fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool 
                 .unwrap_or("");
             if !src.is_empty() {
                 push_block(out, &format!("[视频] {src}"));
+                push_remote_attachment(
+                    attachments,
+                    "video",
+                    nonempty_str(data, "filename").or_else(|| nonempty_str(data, "name")),
+                    Some(src),
+                    None,
+                    None,
+                );
             }
         }
         "file" => {
@@ -251,6 +312,11 @@ fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool 
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let src = nonempty_str(data, "url")
+                .or_else(|| {
+                    nonempty_str(data, "file").filter(|value| {
+                        value.starts_with("http://") || value.starts_with("https://")
+                    })
+                })
                 .or_else(|| nonempty_str(data, "file_id"))
                 .or_else(|| nonempty_str(data, "id"))
                 .unwrap_or("");
@@ -265,6 +331,16 @@ fn render_segment(seg: &Value, self_id: Option<&str>, out: &mut String) -> bool 
             } else {
                 push_block(out, &format!("{label} {src}"));
             }
+            let explicit_name =
+                nonempty_str(data, "name").or_else(|| nonempty_str(data, "filename"));
+            push_remote_attachment(
+                attachments,
+                "file",
+                explicit_name,
+                Some(src),
+                None,
+                (size > 0).then_some(size),
+            );
         }
         "json" => {
             let raw = data.get("data");
@@ -406,6 +482,7 @@ pub(crate) fn parse_message_event(channel_id: &str, v: &Value) -> Option<ParsedM
     let mut text = String::new();
     let mut mentioned_bot = false;
     let mut reply_to = None;
+    let mut attachments: Vec<InboundAttachment> = Vec::new();
     for seg in &segments {
         if seg.get("type").and_then(Value::as_str) == Some("reply")
             && let Some(id) = seg
@@ -416,7 +493,7 @@ pub(crate) fn parse_message_event(channel_id: &str, v: &Value) -> Option<ParsedM
             reply_to = Some(id);
             continue;
         }
-        if render_segment(seg, self_id.as_deref(), &mut text) {
+        if render_segment(seg, self_id.as_deref(), &mut text, &mut attachments) {
             mentioned_bot = true;
         }
     }
@@ -487,6 +564,7 @@ pub(crate) fn parse_message_event(channel_id: &str, v: &Value) -> Option<ParsedM
             sender_role,
             chat_name: group_name,
             chat_member_count,
+            attachments,
         },
         dedup_key,
         self_id,
@@ -542,6 +620,15 @@ mod tests {
                 .contains("[文件 报告.pdf (1024B)] https://example.com/r.pdf")
         );
         assert!(!msg.text.contains("@10000"));
+        assert_eq!(msg.attachments.len(), 2);
+        assert_eq!(msg.attachments[0].kind, "image");
+        assert_eq!(
+            msg.attachments[0].url.as_deref(),
+            Some("https://example.com/a.png")
+        );
+        assert_eq!(msg.attachments[1].kind, "file");
+        assert_eq!(msg.attachments[1].name.as_deref(), Some("报告.pdf"));
+        assert_eq!(msg.attachments[1].size, Some(1024));
     }
 
     #[test]

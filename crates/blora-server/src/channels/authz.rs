@@ -265,6 +265,7 @@ mod tests {
             sender_role: None,
             chat_name: None,
             chat_member_count: None,
+            attachments: Vec::new(),
         }
     }
 
