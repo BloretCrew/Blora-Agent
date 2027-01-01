@@ -1703,7 +1703,7 @@ impl GroupAuthView {
     }
 
     pub fn records_timeline(&self) -> bool {
-        self.status == "approved" && self.group_mode != GROUP_MODE_MENTION
+        self.status == "approved"
     }
 
     pub fn proactive_enabled(&self) -> bool {
@@ -2193,7 +2193,7 @@ mod group_store_tests {
         assert_eq!(default.proactive_min_interval_secs, 60);
         assert_eq!(default.proactive_max_per_hour, 3);
         assert!(!default.allow_at_all);
-        assert!(!default.records_timeline());
+        assert!(default.records_timeline());
         assert!(!default.proactive_enabled());
 
         let updated = store

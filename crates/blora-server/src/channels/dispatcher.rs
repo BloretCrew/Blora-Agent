@@ -197,27 +197,14 @@ pub(crate) async fn run_dispatcher(
     }
 }
 
-fn shared_group_mode(mgr: &ChannelManager, msg: &InboundMessage) -> Option<String> {
-    if msg.chat_type != ChatType::Group {
-        return None;
-    }
-    let group = mgr.groups.get(&msg.channel_id, &msg.chat_id)?;
-    if group.status == "approved" && group.group_mode != GROUP_MODE_MENTION {
-        Some(group.group_mode)
-    } else {
-        None
-    }
-}
-
 fn session_key_for(mgr: &ChannelManager, msg: &InboundMessage) -> String {
-    let shared = shared_group_mode(mgr, msg).is_some();
+    let _ = mgr;
     session_key_parts_with_shared(
         &msg.channel_id,
         msg.chat_type,
         &msg.chat_id,
         msg.thread_id.as_deref(),
         &msg.user_id,
-        shared,
     )
 }
 
@@ -229,7 +216,7 @@ pub(crate) fn session_key_parts(
     thread_id: Option<&str>,
     user_id: &str,
 ) -> String {
-    session_key_parts_with_shared(channel_id, chat_type, chat_id, thread_id, user_id, false)
+    session_key_parts_with_shared(channel_id, chat_type, chat_id, thread_id, user_id)
 }
 
 fn session_key_parts_with_shared(
@@ -237,35 +224,24 @@ fn session_key_parts_with_shared(
     chat_type: ChatType,
     chat_id: &str,
     thread_id: Option<&str>,
-    user_id: &str,
-    shared: bool,
+    _user_id: &str,
 ) -> String {
     let kind = if chat_type == ChatType::Dm {
         "dm"
     } else {
         "group"
     };
+    // One session per group (not per sender): everyone in a group shares the same
+    // conversation and its <group-timeline> context. Threads stay per-thread.
     let mut key = format!("im:{channel_id}:{kind}:{chat_id}");
     if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
         key.push_str(&format!(":thread:{tid}"));
-    } else if chat_type == ChatType::Group && !shared {
-        // Non-thread group messages are isolated per member unless the group uses
-        // observe/proactive mode (which shares one Mode::Group session).
-        key.push_str(&format!(":user:{user_id}"));
     }
     key
 }
 
 fn debounce_key_for(mgr: &ChannelManager, msg: &InboundMessage) -> String {
-    let base = session_key_for(mgr, msg);
-    if msg.chat_type == ChatType::Group
-        && msg.thread_id.is_none()
-        && shared_group_mode(mgr, msg).is_none()
-    {
-        format!("{base}|u:{}", msg.user_id)
-    } else {
-        base
-    }
+    session_key_for(mgr, msg)
 }
 
 async fn handle_event(
@@ -723,7 +699,16 @@ async fn handle_group_observed(
     let Some(group) = mgr.groups.get(&cfg.id, &msg.chat_id) else {
         return;
     };
-    if group.status != "approved" || group.group_mode == GROUP_MODE_MENTION {
+    if group.status != "approved" {
+        return;
+    }
+    if group.group_mode == GROUP_MODE_MENTION {
+        // In @-only mode regular chatter does not trigger replies, but still
+        // record it into the group's timeline so the shared group session can
+        // read what members are saying.
+        let mut msg = msg;
+        ensure_sender_name(app_state, mgr, &mut msg).await;
+        let _ = record_group_timeline(app_state, mgr, &cfg, &msg, false).await;
         return;
     }
     if group.member_scope != GROUP_SCOPE_ALL
@@ -1651,7 +1636,7 @@ fn platform_label(cfg: &ChannelConfig) -> String {
 fn channel_session_title(cfg: &ChannelConfig, msg: &InboundMessage) -> String {
     let p = platform_label(cfg);
     if msg.chat_type == ChatType::Group {
-        truncate(&format!("{p}群 · {}", sender_label(msg)), 80)
+        shared_group_session_title(cfg, msg)
     } else {
         truncate(&format!("{p} · {}", sender_label(msg)), 80)
     }
@@ -1678,9 +1663,6 @@ fn group_run_ctx(
         return None;
     }
     let group = mgr.groups.get(&cfg.id, &msg.chat_id);
-    let shared = group
-        .as_ref()
-        .is_some_and(|g| g.status == "approved" && g.group_mode != GROUP_MODE_MENTION);
     let allow_at_all = group.as_ref().is_some_and(|g| g.allow_at_all);
     let workspace = cfg
         .workspace
@@ -1691,7 +1673,7 @@ fn group_run_ctx(
     Some(GroupRunCtx {
         channel_id: cfg.id.clone(),
         group_id: msg.chat_id.clone(),
-        shared,
+        shared: true,
         allow_at_all,
         proactive,
         exclude_message_id: if msg.message_id.is_empty() {
@@ -1751,7 +1733,7 @@ async fn ensure_session(
     session_key: &str,
     msg: &InboundMessage,
 ) -> Result<SessionId, String> {
-    let shared_group = shared_group_mode(mgr, msg).is_some();
+    let shared_group = msg.chat_type == ChatType::Group;
     let group = if msg.chat_type == ChatType::Group {
         mgr.groups.get(&cfg.id, &msg.chat_id)
     } else {
@@ -2517,20 +2499,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_keys_isolate_group_users_and_share_threads() {
+    fn session_keys_share_group_across_users_and_keep_threads_separate() {
         let dm_a = session_key_parts("c1", ChatType::Dm, "chatA", None, "u1");
         assert_eq!(
             dm_a,
             session_key_parts("c1", ChatType::Dm, "chatA", None, "u1")
         );
 
+        // Same group maps to one shared session regardless of speaker.
         let g1 = session_key_parts("c1", ChatType::Group, "g", None, "u1");
         let g2 = session_key_parts("c1", ChatType::Group, "g", None, "u2");
-        assert_ne!(g1, g2);
+        assert_eq!(g1, g2);
+        assert_ne!(
+            g1,
+            session_key_parts("c1", ChatType::Group, "other", None, "u1")
+        );
+        assert_ne!(g1, dm_a);
 
         let t1 = session_key_parts("c1", ChatType::Group, "g", Some("th1"), "u1");
         let t2 = session_key_parts("c1", ChatType::Group, "g", Some("th1"), "u2");
         assert_eq!(t1, t2);
+        assert_ne!(t1, g1);
     }
 
     #[test]
@@ -2586,12 +2575,11 @@ mod tests {
 
     #[test]
     fn shared_group_session_key_is_group_level() {
-        let shared = session_key_parts_with_shared("c1", ChatType::Group, "g", None, "u1", true);
+        let shared = session_key_parts("c1", ChatType::Group, "g", None, "u1");
         assert_eq!(shared, "im:c1:group:g");
-        let thread =
-            session_key_parts_with_shared("c1", ChatType::Group, "g", Some("th"), "u1", true);
+        let thread = session_key_parts("c1", ChatType::Group, "g", Some("th"), "u1");
         assert_eq!(thread, "im:c1:group:g:thread:th");
-        let dm = session_key_parts_with_shared("c1", ChatType::Dm, "u1", None, "u1", true);
+        let dm = session_key_parts("c1", ChatType::Dm, "u1", None, "u1");
         assert_eq!(dm, "im:c1:dm:u1");
     }
 
