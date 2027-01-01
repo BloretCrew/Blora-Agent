@@ -6,6 +6,7 @@
 //! seeing an expiring remote URL in the message text.
 
 use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -94,9 +95,44 @@ fn download_one(
 }
 
 fn fetch_remote(url: &str, max_bytes: usize) -> Result<(Vec<u8>, Option<String>), String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match fetch_remote_once(url, max_bytes) {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                last_err = err;
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_prefer_ipv4(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+    Ok(prefer_ipv4(addrs))
+}
+
+fn prefer_ipv4(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ipv4 = Vec::new();
+    let mut other = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv4() {
+            ipv4.push(addr);
+        } else {
+            other.push(addr);
+        }
+    }
+    if ipv4.is_empty() { other } else { ipv4 }
+}
+
+fn fetch_remote_once(url: &str, max_bytes: usize) -> Result<(Vec<u8>, Option<String>), String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout(Duration::from_secs(12))
+        .resolver(resolve_prefer_ipv4)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
         .redirects(3)
         .build();
     let resp = agent
@@ -422,6 +458,18 @@ mod tests {
             resolve_name(&image, "image/png").as_deref(),
             Some("image.png")
         );
+    }
+
+    #[test]
+    fn prefers_ipv4_addresses_when_both_families_resolve() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let ordered = prefer_ipv4(vec![v6, v4]);
+        assert_eq!(ordered.len(), 1);
+        assert!(ordered[0].is_ipv4());
+        let only_v6 = prefer_ipv4(vec![v6]);
+        assert_eq!(only_v6, vec![v6]);
     }
 
     #[test]

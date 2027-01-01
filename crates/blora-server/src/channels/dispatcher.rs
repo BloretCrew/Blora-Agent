@@ -643,6 +643,16 @@ async fn record_group_timeline(
         .iter()
         .filter_map(|attachment| attachment.local.clone())
         .collect();
+    let failed: Vec<&'static str> = msg
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.local.is_none())
+        .map(|attachment| super::media::kind_label(&attachment.kind))
+        .collect();
+    let mut content = msg.text.clone();
+    if !failed.is_empty() {
+        content.push_str(&format!(" [附件未下载: {}]", failed.join("、")));
+    }
     let now = chrono::Utc::now();
     let record = GroupMessageRecord {
         seq: 0,
@@ -654,7 +664,7 @@ async fn record_group_timeline(
         sender_id: msg.user_id.clone(),
         sender_name: msg.user_name.clone(),
         sender_role: msg.sender_role.clone(),
-        content: msg.text.clone(),
+        content,
         mentions: Vec::new(),
         reply_to_message_id: msg.reply_to_message_id.clone(),
         attachments: serde_json::to_string(&local_attachments).unwrap_or_else(|_| "[]".to_owned()),
@@ -2262,11 +2272,17 @@ async fn hydrate_message_attachments(
     }
 }
 
+struct SelectedRunAttachment {
+    reference: blora_content::AttachmentRef,
+    source: Option<GroupMessageRecord>,
+}
+
 fn push_run_attachment(
-    selected: &mut Vec<blora_content::AttachmentRef>,
+    selected: &mut Vec<SelectedRunAttachment>,
     seen: &mut HashSet<String>,
     total_bytes: &mut u64,
     reference: blora_content::AttachmentRef,
+    source: Option<GroupMessageRecord>,
 ) {
     const MAX_RUN_ATTACHMENTS: usize = 8;
     const MAX_RUN_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
@@ -2277,7 +2293,7 @@ fn push_run_attachment(
         return;
     }
     *total_bytes += reference.bytes;
-    selected.push(reference);
+    selected.push(SelectedRunAttachment { reference, source });
 }
 
 fn collect_run_attachments(
@@ -2285,37 +2301,89 @@ fn collect_run_attachments(
     trigger_message_id: Option<&str>,
     msg: &InboundMessage,
     is_group: bool,
-) -> Vec<blora_content::AttachmentRef> {
+) -> Vec<SelectedRunAttachment> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
     let mut total_bytes = 0u64;
     if is_group {
-        let mut ordered: Vec<&GroupMessageRecord> = Vec::new();
-        if let Some(trigger_id) = trigger_message_id
-            && let Some(record) = filtered
+        // Attach only media that belongs to this run's own messages: the
+        // triggering message for a triggered run, or the unread messages for a
+        // patrol. Historical timeline images stay addressable via their local
+        // paths instead of being silently attached to an unrelated question.
+        let candidates: Vec<&GroupMessageRecord> = match trigger_message_id {
+            Some(trigger_id) => filtered
                 .iter()
-                .find(|record| record.message_id == trigger_id)
-        {
-            ordered.push(record);
-        }
-        for record in filtered.iter().rev() {
-            if trigger_message_id.is_some_and(|trigger_id| record.message_id == trigger_id) {
-                continue;
-            }
-            ordered.push(record);
-        }
-        for record in ordered {
+                .filter(|record| record.message_id == trigger_id)
+                .collect(),
+            None => filtered
+                .iter()
+                .filter(|record| record.consumed_at.is_none())
+                .collect(),
+        };
+        for record in candidates {
             for reference in super::media::parse_local_attachments(&record.attachments) {
-                push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference);
+                push_run_attachment(
+                    &mut selected,
+                    &mut seen,
+                    &mut total_bytes,
+                    reference,
+                    Some(record.clone()),
+                );
             }
         }
     }
     for attachment in &msg.attachments {
         if let Some(reference) = attachment.local.clone() {
-            push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference);
+            push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference, None);
         }
     }
     selected
+}
+
+fn format_run_attachment_map(selected: &[SelectedRunAttachment]) -> String {
+    if selected.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<attachment-map>\n本轮随附的附件按顺序对应以下消息；请只把这些附件当作对应消息的内容，不要把历史消息的图片当成本轮新消息的图片。时间线中其他消息的附件可用 view_image 打开其标注的本地路径：\n",
+    );
+    for (index, item) in selected.iter().enumerate() {
+        let name = item
+            .reference
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(item.reference.path.as_str());
+        let label = format!(
+            "{}. {} {} -> {}",
+            index + 1,
+            super::media::kind_label(&item.reference.kind),
+            name,
+            item.reference.path
+        );
+        match item.source.as_ref() {
+            Some(record) => {
+                let sender = record
+                    .sender_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(record.sender_id.as_str());
+                let snippet: String = record.content.replace('\n', " ").chars().take(60).collect();
+                out.push_str(&format!(
+                    "{label}：来自 {} {} 的消息 [message_id: {}]（{}）\n",
+                    record.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                    sender,
+                    record.message_id,
+                    snippet
+                ));
+            }
+            None => out.push_str(&format!("{label}：来自当前消息\n")),
+        }
+    }
+    out.push_str("</attachment-map>");
+    out
 }
 
 fn session_id_for(mgr: &ChannelManager, session_key: &str) -> Option<SessionId> {
@@ -2655,11 +2723,18 @@ async fn start_run_for_session(
         .collect();
     let timeline_block =
         format_group_timeline_with_lookup(&filtered, &lookup_records, trigger_message_id);
-    let run_attachments = collect_run_attachments(&filtered, trigger_message_id, msg, is_group);
-    let prompt = if timeline_block.is_empty() {
-        prompt
-    } else {
-        format!("{timeline_block}\n\n{prompt}")
+    let selected_attachments =
+        collect_run_attachments(&filtered, trigger_message_id, msg, is_group);
+    let attachment_map = format_run_attachment_map(&selected_attachments);
+    let run_attachments: Vec<blora_content::AttachmentRef> = selected_attachments
+        .into_iter()
+        .map(|item| item.reference)
+        .collect();
+    let prompt = match (timeline_block.is_empty(), attachment_map.is_empty()) {
+        (true, true) => prompt,
+        (false, true) => format!("{timeline_block}\n\n{prompt}"),
+        (true, false) => format!("{attachment_map}\n\n{prompt}"),
+        (false, false) => format!("{timeline_block}\n\n{attachment_map}\n\n{prompt}"),
     };
 
     let perm = match cfg.permission_mode.as_str() {
@@ -3496,7 +3571,117 @@ mod tests {
             }],
         };
         let run = collect_run_attachments(&[record], Some("m1"), &msg, true);
-        assert_eq!(run, vec![reference]);
+        assert_eq!(
+            run.into_iter()
+                .map(|item| item.reference)
+                .collect::<Vec<_>>(),
+            vec![reference]
+        );
+    }
+
+    #[test]
+    fn group_run_attachments_never_leak_historical_images_into_newer_runs() {
+        let now = chrono::Utc::now();
+        let old_ref = blora_content::AttachmentRef {
+            id: "att_old".to_owned(),
+            kind: "image".to_owned(),
+            mime: "image/png".to_owned(),
+            name: Some("old.png".to_owned()),
+            path: ".blora/attachments/im/old.png".to_owned(),
+            sha256: "old".to_owned(),
+            bytes: 3,
+            width: Some(720),
+            height: Some(84),
+        };
+        let new_ref = blora_content::AttachmentRef {
+            id: "att_new".to_owned(),
+            kind: "image".to_owned(),
+            mime: "image/png".to_owned(),
+            name: Some("new.png".to_owned()),
+            path: ".blora/attachments/im/new.png".to_owned(),
+            sha256: "new".to_owned(),
+            bytes: 3,
+            width: Some(510),
+            height: Some(142),
+        };
+        let old = GroupMessageRecord {
+            seq: 1,
+            id: "gm-1".to_owned(),
+            channel_id: "snowluma-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "m_old".to_owned(),
+            timestamp: now,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "[图片]".to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: serde_json::to_string(&vec![old_ref.clone()]).unwrap(),
+            mentioned_bot: false,
+            consumed_at: Some(now),
+            created_at: now,
+        };
+        let mut newest = old.clone();
+        newest.seq = 2;
+        newest.id = "gm-2".to_owned();
+        newest.message_id = "m_new".to_owned();
+        newest.content = "这是什么".to_owned();
+        newest.attachments = "[]".to_owned();
+        newest.consumed_at = None;
+        let patrol = InboundMessage {
+            channel_id: "snowluma-main".to_owned(),
+            platform: "snowluma".to_owned(),
+            chat_id: "G1".to_owned(),
+            chat_type: ChatType::Group,
+            thread_id: None,
+            user_id: "system:patrol".to_owned(),
+            user_name: Some("定时巡场".to_owned()),
+            message_id: String::new(),
+            text: String::new(),
+            reply_to_message_id: None,
+            mentioned_bot: false,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
+            attachments: Vec::new(),
+        };
+        // The newest image failed to download, so a patrol run must not attach
+        // the old image from the timeline to answer the newest question.
+        let patrol_run =
+            collect_run_attachments(&[old.clone(), newest.clone()], None, &patrol, true);
+        assert!(patrol_run.is_empty());
+
+        // A triggered run only carries the trigger message's own attachment.
+        let mut triggered_msg = patrol.clone();
+        triggered_msg.message_id = "m_old".to_owned();
+        let triggered_run = collect_run_attachments(
+            &[old.clone(), newest.clone()],
+            Some("m_old"),
+            &triggered_msg,
+            true,
+        );
+        assert_eq!(
+            triggered_run
+                .into_iter()
+                .map(|item| item.reference)
+                .collect::<Vec<_>>(),
+            vec![old_ref]
+        );
+
+        // Patrol attaches unread image messages and maps them back to the source message.
+        newest.attachments = serde_json::to_string(&vec![new_ref.clone()]).unwrap();
+        let patrol_run = collect_run_attachments(&[old, newest], None, &patrol, true);
+        assert_eq!(
+            patrol_run
+                .iter()
+                .map(|item| item.reference.clone())
+                .collect::<Vec<_>>(),
+            vec![new_ref]
+        );
+        let map = format_run_attachment_map(&patrol_run);
+        assert!(map.contains("message_id: m_new"), "{map}");
+        assert!(!map.contains("message_id: m_old"), "{map}");
     }
 
     #[test]
