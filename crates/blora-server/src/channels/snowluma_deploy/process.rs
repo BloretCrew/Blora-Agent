@@ -4,9 +4,10 @@
 //! Child-process / Docker lifecycle management for deployed SnowLuma.
 
 use super::config::{generate_webui_password, release_has_bundled_node};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,111 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const DOCKER_IMAGE_DEFAULT: &str = "motricseven7/snowluma";
+const AUTO_LOGIN_FILE: &str = "blora-login.html";
+
+const AUTO_LOGIN_HTML: &str = r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>正在登录 SnowLuma WebUI</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f1117; color: #e6e8ee; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .card { width: 360px; max-width: 90vw; padding: 28px; border-radius: 14px; background: #181b24; border: 1px solid #2a2f3d; box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  p { color: #a3abc2; font-size: 14px; line-height: 1.6; }
+  input { width: 100%; box-sizing: border-box; margin: 6px 0 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid #353c4f; background: #0f1117; color: #e6e8ee; font-size: 14px; }
+  button { width: 100%; padding: 10px 12px; border: 0; border-radius: 8px; background: #4f7cff; color: #fff; font-size: 14px; cursor: pointer; }
+  a { display: block; margin-top: 14px; text-align: center; color: #8aa6ff; font-size: 13px; text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>SnowLuma 管理后台</h2>
+  <p id="msg">正在自动登录，请稍候…</p>
+  <div id="manual" style="display:none">
+    <input id="pwd" type="password" placeholder="WebUI 登录密码" autocomplete="current-password">
+    <div id="totpWrap" style="display:none">
+      <input id="totp" type="text" inputmode="numeric" placeholder="6 位二次验证码（TOTP）">
+    </div>
+    <button id="loginBtn" type="button">登录并进入后台</button>
+  </div>
+  <a href="/">前往 WebUI 首页</a>
+</div>
+<script>
+(function () {
+  var msg = document.getElementById('msg');
+  var manual = document.getElementById('manual');
+  var pwdInput = document.getElementById('pwd');
+  var totpWrap = document.getElementById('totpWrap');
+  var totpInput = document.getElementById('totp');
+  var busy = false;
+  function fromB64Url(s) {
+    var b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+    var pad = (4 - (b64.length % 4)) % 4;
+    var bin = atob(b64 + '===='.slice(0, pad));
+    var bytes = Uint8Array.from(bin, function (c) { return c.charCodeAt(0); });
+    return new TextDecoder().decode(bytes);
+  }
+  function submit(password, totp) {
+    if (busy) return;
+    busy = true;
+    msg.textContent = '正在登录…';
+    var body = { password: password };
+    if (totp) body.totp = totp;
+    fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        busy = false;
+        var d = res.d || {};
+        if (res.ok && typeof d.token === 'string' && d.token) {
+          try { localStorage.setItem('snowluma_token', d.token); } catch (e) {}
+          location.replace('/');
+          return;
+        }
+        pwdInput.value = password || pwdInput.value;
+        manual.style.display = 'block';
+        if (d.needsTotp) {
+          totpWrap.style.display = 'block';
+          msg.textContent = '该账号已开启二次验证，请输入验证器中的 6 位验证码。';
+          totpInput.focus();
+          return;
+        }
+        msg.textContent = (d.message || '自动登录未完成') + '。若你已在 WebUI 修改过密码，请输入新密码。';
+        pwdInput.focus();
+      })
+      .catch(function () {
+        busy = false;
+        manual.style.display = 'block';
+        msg.textContent = '无法连接 WebUI，请确认服务仍在运行，或手动输入密码重试。';
+      });
+  }
+  document.getElementById('loginBtn').addEventListener('click', function () {
+    submit(pwdInput.value, totpInput.value.trim());
+  });
+  [pwdInput, totpInput].forEach(function (el) {
+    el.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') submit(pwdInput.value, totpInput.value.trim());
+    });
+  });
+  var hash = location.hash.slice(1);
+  if (hash) {
+    try { history.replaceState(null, '', location.pathname); } catch (e) {}
+    var pwd = '';
+    try { pwd = fromB64Url(hash); } catch (e) {}
+    if (pwd) { submit(pwd, ''); return; }
+  }
+  manual.style.display = 'block';
+  msg.textContent = '请输入密码登录 SnowLuma WebUI。';
+  pwdInput.focus();
+})();
+</script>
+</body>
+</html>
+"##;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -67,6 +173,8 @@ impl Default for DeployState {
 
 pub(crate) struct RunningHandle {
     kind: RunningKind,
+    stop_flag: Arc<AtomicBool>,
+    _process_lock: Option<fs::File>,
     #[allow(dead_code)]
     pub(crate) started_at: Instant,
 }
@@ -80,6 +188,10 @@ pub(crate) struct ProcessSupervisor {
     state: Mutex<DeployState>,
     state_path: PathBuf,
     running: Mutex<Option<Arc<RunningHandle>>>,
+    lifecycle: Mutex<()>,
+    bound_webui_url: Arc<Mutex<Option<String>>>,
+    pid_path: PathBuf,
+    process_lock_path: PathBuf,
     pub(crate) log_path: PathBuf,
     pub(crate) operation_lock_path: PathBuf,
 }
@@ -96,11 +208,22 @@ impl ProcessSupervisor {
         if state.install_dir.as_os_str().is_empty() {
             state.install_dir = deploy_root.join("runtime");
         }
+        let log_path = deploy_root.join("logs").join("blora-snowluma.log");
+        let pid_path = deploy_root.join("snowluma.pid");
+        let bound_webui_url = if read_live_pid(&pid_path).is_some() {
+            last_webui_url_from_log(&log_path, 0)
+        } else {
+            None
+        };
         Self {
             state: Mutex::new(state),
             state_path,
             running: Mutex::new(None),
-            log_path: deploy_root.join("logs").join("blora-snowluma.log"),
+            lifecycle: Mutex::new(()),
+            bound_webui_url: Arc::new(Mutex::new(bound_webui_url)),
+            pid_path,
+            process_lock_path: deploy_root.join("snowluma-process.lock"),
+            log_path,
             operation_lock_path: deploy_root.join(".deploy.lock"),
         }
     }
@@ -180,18 +303,23 @@ impl ProcessSupervisor {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        let slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = slot.as_ref() else {
-            return false;
+        let tracked = {
+            let slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            slot.as_ref().map(|handle| match &handle.kind {
+                RunningKind::Child(cell) => matches!(
+                    cell.lock().unwrap_or_else(|e| e.into_inner()).try_wait(),
+                    Ok(None)
+                ),
+                RunningKind::Docker { container } => docker_container_running(container),
+            })
         };
-        match &handle.kind {
-            RunningKind::Child(cell) => {
-                match cell.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
-                    Ok(None) => true,
-                    Ok(Some(_)) | Err(_) => false,
-                }
+        match tracked {
+            Some(true) => true,
+            Some(false) => {
+                let _ = fs::remove_file(&self.pid_path);
+                false
             }
-            RunningKind::Docker { container } => docker_container_running(container),
+            None => read_live_pid(&self.pid_path).is_some(),
         }
     }
 
@@ -248,14 +376,31 @@ impl ProcessSupervisor {
         Ok((node, vec![entry.to_string_lossy().to_string()], envs))
     }
 
-    pub(crate) fn start_native(&self, release_dir: &Path) -> Result<(), String> {
-        let mut state = self.state_snapshot();
-        {
-            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_some() && self.is_running() {
-                return Ok(());
-            }
+    fn start_native_locked(&self, release_dir: &Path) -> Result<(), String> {
+        if self.is_running() {
+            return Ok(());
         }
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.process_lock_path)
+            .map_err(|e| format!("打开 SnowLuma 进程锁失败: {e}"))?;
+        if fs4::FileExt::try_lock(&lock_file).is_err() {
+            self.append_log(
+                "another daemon holds the SnowLuma process lock; skipping duplicate start",
+            );
+            return Ok(());
+        }
+
+        let mut state = self.state_snapshot();
+        write_auto_login_page(release_dir);
         let data_dir = self.data_dir();
         fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
         if let Some(parent) = self.log_path.parent() {
@@ -266,6 +411,7 @@ impl ProcessSupervisor {
             .append(true)
             .open(&self.log_path)
             .map_err(|e| format!("打开日志文件失败: {e}"))?;
+        let log_offset = log_out.metadata().map(|m| m.len()).unwrap_or(0);
         let log_err = log_out
             .try_clone()
             .map_err(|e| format!("复制日志句柄失败: {e}"))?;
@@ -290,6 +436,9 @@ impl ProcessSupervisor {
         let child = cmd
             .spawn()
             .map_err(|e| format!("启动 SnowLuma 进程失败: {e}"))?;
+        let pid = child.id();
+        let _ = fs::write(&self.pid_path, pid.to_string());
+        let _ = blora_types::restrict_private_path(&self.pid_path, false);
         // Persist a generated bootstrap password if we just created one.
         if let Some((_, val)) = envs
             .iter()
@@ -300,16 +449,32 @@ impl ProcessSupervisor {
                 let _ = self.save_state(state.clone());
             }
         }
+        *self
+            .bound_webui_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        spawn_webui_url_watcher(
+            self.log_path.clone(),
+            log_offset,
+            Arc::clone(&self.bound_webui_url),
+            Arc::clone(&stop_flag),
+        );
         let handle = Arc::new(RunningHandle {
             kind: RunningKind::Child(Mutex::new(child)),
+            stop_flag,
+            _process_lock: Some(lock_file),
             started_at: Instant::now(),
         });
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
     }
 
-    pub(crate) fn start_docker(&self) -> Result<(), String> {
-        if !self.is_running() && docker_name_exists("blora-snowluma") {
+    fn start_docker_locked(&self) -> Result<(), String> {
+        if self.is_running() {
+            return Ok(());
+        }
+        if docker_name_exists("blora-snowluma") {
             let _ = Command::new("docker")
                 .args(["rm", "-f", "blora-snowluma"])
                 .output();
@@ -371,34 +536,59 @@ impl ProcessSupervisor {
             kind: RunningKind::Docker {
                 container: "blora-snowluma".to_owned(),
             },
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            _process_lock: None,
             started_at: Instant::now(),
         });
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *self
+            .bound_webui_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.append_log("started Docker container blora-snowluma");
         Ok(())
     }
 
     pub(crate) fn start(&self) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_locked()
+    }
+
+    fn start_locked(&self) -> Result<(), String> {
         let state = self.state_snapshot();
         if state.method == "docker" {
-            self.start_docker()
+            self.start_docker_locked()
         } else {
             let dir = state
                 .version
                 .as_deref()
                 .map(|v| self.releases_dir().join(v))
                 .unwrap_or_else(|| state.install_dir.clone());
-            self.start_native(&dir)
+            self.start_native_locked(&dir)
         }
     }
 
     pub(crate) fn stop(&self) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked()
+    }
+
+    fn stop_locked(&self) -> Result<(), String> {
+        *self
+            .bound_webui_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let handle = self
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let Some(handle) = handle else {
+            if let Some(pid) = read_live_pid(&self.pid_path) {
+                terminate_pid(pid);
+                self.append_log(&format!("stopped orphaned SnowLuma process pid={pid}"));
+            }
+            let _ = fs::remove_file(&self.pid_path);
             let _ = Command::new("docker")
                 .args(["stop", "-t", "10", "blora-snowluma"])
                 .stdout(Stdio::null())
@@ -406,11 +596,13 @@ impl ProcessSupervisor {
                 .status();
             return Ok(());
         };
+        handle.stop_flag.store(true, Ordering::Relaxed);
         match &handle.kind {
             RunningKind::Child(cell) => {
                 let mut child = cell.lock().unwrap_or_else(|e| e.into_inner());
                 let pid = child.id();
                 terminate_process(&mut child, pid);
+                let _ = fs::remove_file(&self.pid_path);
                 self.append_log(&format!("stopped SnowLuma process pid={pid}"));
             }
             RunningKind::Docker { container } => {
@@ -422,22 +614,52 @@ impl ProcessSupervisor {
                 self.append_log("stopped Docker container blora-snowluma");
             }
         }
+        drop(handle);
         Ok(())
     }
 
     pub(crate) fn restart(&self) -> Result<(), String> {
-        self.stop()?;
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked()?;
         std::thread::sleep(Duration::from_millis(300));
-        self.start()
+        self.start_locked()
     }
 
     pub(crate) fn webui_url(&self) -> String {
+        if let Some(url) = self
+            .bound_webui_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return url;
+        }
+        if !self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+            && self.state_snapshot().method != "docker"
+            && self.is_running()
+            && let Some(url) = last_webui_url_from_log(&self.log_path, 0)
+        {
+            return url;
+        }
         let state = self.state_snapshot();
         format!("http://{}:{}", state.webui_host, state.webui_port)
     }
 
+    pub(crate) fn auto_login_url(&self) -> Option<String> {
+        let state = self.state_snapshot();
+        if state.method != "native" || !self.is_running() {
+            return None;
+        }
+        let pwd = state.webui_password.as_deref().filter(|s| !s.is_empty())?;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pwd.as_bytes());
+        Some(format!("{}/{AUTO_LOGIN_FILE}#{encoded}", self.webui_url()))
+    }
+
     pub(crate) fn check_health(&self, timeout: Duration, cancel: &AtomicBool) -> bool {
-        let url = format!("{}/api/auth/state", self.webui_url());
         let deadline = Instant::now() + timeout;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
@@ -448,6 +670,7 @@ impl ProcessSupervisor {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
+            let url = format!("{}/api/auth/state", self.webui_url());
             if let Ok(resp) = agent.get(&url).call()
                 && (200..500).contains(&resp.status())
             {
@@ -459,6 +682,118 @@ impl ProcessSupervisor {
             std::thread::sleep(Duration::from_millis(500));
         }
         false
+    }
+}
+
+fn write_auto_login_page(release_dir: &Path) {
+    let client_dir = release_dir.join("client");
+    if !client_dir.is_dir() {
+        return;
+    }
+    if let Err(err) = fs::write(client_dir.join(AUTO_LOGIN_FILE), AUTO_LOGIN_HTML) {
+        tracing::warn!(error = %err, "failed to write SnowLuma auto-login page");
+    }
+}
+
+fn read_log_tail_since(path: &Path, offset: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = offset.min(len.saturating_sub(128 * 1024));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn parse_listening_url(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let Some(idx) = line.find("listening http") else {
+            continue;
+        };
+        let rest = &line[idx + "listening ".len()..];
+        let url: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '\'' && *c != '"')
+            .collect();
+        let url = url.trim_end_matches('/');
+        if url.starts_with("http://") || url.starts_with("https://") {
+            found = Some(url.to_owned());
+        }
+    }
+    found
+}
+
+fn last_webui_url_from_log(path: &Path, offset: u64) -> Option<String> {
+    read_log_tail_since(path, offset).and_then(|s| parse_listening_url(&s))
+}
+
+fn spawn_webui_url_watcher(
+    log_path: PathBuf,
+    log_offset: u64,
+    slot: Arc<Mutex<Option<String>>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
+            if let Some(url) = last_webui_url_from_log(&log_path, log_offset) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
+fn read_live_pid(path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(path).ok()?;
+    let pid: u32 = raw.trim().parse().ok()?;
+    if pid > 0 && pid_alive(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    kill(Pid::from_raw(pid as i32), None).is_ok()
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+fn terminate_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        let target = Pid::from_raw(pid as i32);
+        let _ = kill(target, Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if pid_alive(pid) {
+            let _ = kill(target, Signal::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -533,4 +868,33 @@ pub(crate) fn remove_dir_checked(root: &Path, target: &Path) -> Result<(), Strin
         return Err("拒绝删除部署根目录之外的路径".to_owned());
     }
     fs::remove_dir_all(&canonical_target).map_err(|e| format!("删除目录失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_last_listening_url_from_snowluma_logs() {
+        let log = "22:47:37 WARN [WebUI] port 5099 is in use, using 5107 instead\n\
+                   22:47:37 INFO [WebUI] listening http://127.0.0.1:5107\n\
+                   noise http://127.0.0.1:9999";
+        assert_eq!(
+            parse_listening_url(log).as_deref(),
+            Some("http://127.0.0.1:5107")
+        );
+        assert_eq!(parse_listening_url("starting node"), None);
+    }
+
+    #[test]
+    fn writes_same_origin_auto_login_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let release = tmp.path();
+        fs::create_dir_all(release.join("client")).unwrap();
+        write_auto_login_page(release);
+        let html = fs::read_to_string(release.join("client").join(AUTO_LOGIN_FILE)).unwrap();
+        assert!(html.contains("snowluma_token"));
+        assert!(html.contains("/api/login"));
+        assert!(html.contains("location.hash"));
+    }
 }

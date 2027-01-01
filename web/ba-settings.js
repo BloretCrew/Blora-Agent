@@ -2265,8 +2265,9 @@
           }
           break;
         case 'open-webui':
-          if (typeof window !== 'undefined' && typeof window.open === 'function' && ds.url) {
-            window.open(ds.url, '_blank', 'noopener');
+          const targetUrl = ds.autoUrl || ds.url;
+          if (typeof window !== 'undefined' && typeof window.open === 'function' && targetUrl) {
+            window.open(targetUrl, '_blank', 'noopener');
           }
           break;
         case 'goto-channels':

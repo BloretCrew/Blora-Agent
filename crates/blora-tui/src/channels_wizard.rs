@@ -3217,8 +3217,10 @@ fn open_snowluma_panel(dialog: &mut ChannelsState, client: Option<&DaemonClient>
     dialog.sl_wizard.cursor = 0;
     dialog.sl_wizard.text_editing = false;
     dialog.sl_wizard.uninstall_open = false;
+    dialog.sl_wizard.manage_open = false;
     dialog.sl_wizard.last_poll = None;
-    dialog.status = "SnowLuma 部署管理面板 · ↑↓ 选择操作 · Esc 返回渠道列表".to_owned();
+    dialog.status =
+        "SnowLuma 管理后台 · Enter / o 打开 WebUI 自动登录 · m 更多管理 · Esc 返回".to_owned();
     refresh_snowluma_state(dialog, client);
 }
 

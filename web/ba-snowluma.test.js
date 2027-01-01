@@ -86,3 +86,17 @@ test('settings page integrates snowluma platform, form, and deploy section', () 
   const nav = settings.renderNav({ section: 'snowluma', pairing: { pending: [] } });
   assert.ok(nav.includes('data-section="snowluma"'));
 });
+
+test('snowluma panel and completion steps expose one-click auto-login URL', () => {
+  const status = {
+    installed: true,
+    running: true,
+    webuiUrl: 'http://127.0.0.1:5107',
+    webuiAutoLoginUrl: 'http://127.0.0.1:5107/blora-login.html#dGVzdA',
+  };
+  const panel = sl.renderPanel({ status, logs: [] });
+  assert.ok(panel.includes('打开 SnowLuma WebUI（自动登录）'));
+  assert.ok(panel.includes('data-auto-url="http://127.0.0.1:5107/blora-login.html#dGVzdA"'));
+  const done = sl.renderBody({ mode: 'wizard', step: 7, form: sl.initialForm(), status });
+  assert.ok(done.includes('data-auto-url="http://127.0.0.1:5107/blora-login.html#dGVzdA"'));
+});

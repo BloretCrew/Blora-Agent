@@ -37,6 +37,8 @@ pub(crate) enum SlAction {
     ToggleUninstall,
     ConfirmUninstall,
     OpenWizard,
+    OpenWebui,
+    ToggleManage,
     BackPanel,
     BackToModes,
     GotoChannels,
@@ -59,6 +61,7 @@ pub(crate) struct SlWizardState {
     pub text_editing: bool,
     pub fields: Vec<FormField>,
     pub advanced_expanded: bool,
+    pub manage_open: bool,
     pub show_password: bool,
     pub job: Value,
     pub logs: Vec<String>,
@@ -81,6 +84,7 @@ impl Default for SlWizardState {
             text_editing: false,
             fields: Vec::new(),
             advanced_expanded: false,
+            manage_open: false,
             show_password: false,
             job: Value::Null,
             logs: Vec::new(),
@@ -396,18 +400,31 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
     let w = &state.sl_wizard;
     if w.panel_mode {
         let mut rows = vec![
-            SlRow::Action(SlAction::OpenWizard),
-            SlRow::Action(SlAction::StartService),
-            SlRow::Action(SlAction::StopService),
-            SlRow::Action(SlAction::RestartService),
-            SlRow::Action(SlAction::Upgrade),
-            SlRow::Action(SlAction::Rollback),
+            SlRow::Action(SlAction::OpenWebui),
             SlRow::Action(SlAction::TestConnection),
             SlRow::Action(SlAction::Refresh),
-            SlRow::Action(SlAction::ToggleUninstall),
+            SlRow::Action(SlAction::ToggleManage),
         ];
-        if w.uninstall_open {
-            rows.push(SlRow::Action(SlAction::ConfirmUninstall));
+        if w.manage_open {
+            rows.push(SlRow::Action(SlAction::StartService));
+            rows.push(SlRow::Action(SlAction::StopService));
+            rows.push(SlRow::Action(SlAction::RestartService));
+            rows.push(SlRow::Action(SlAction::OpenWizard));
+            rows.push(SlRow::Action(SlAction::Upgrade));
+            if state
+                .deploy_status
+                .get("previousVersion")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                rows.push(SlRow::Action(SlAction::Rollback));
+            }
+            rows.push(SlRow::Action(SlAction::CopyWebuiUrl));
+            rows.push(SlRow::Action(SlAction::CopyPassword));
+            rows.push(SlRow::Action(SlAction::ToggleUninstall));
+            if w.uninstall_open {
+                rows.push(SlRow::Action(SlAction::ConfirmUninstall));
+            }
         }
         return rows;
     }
@@ -447,9 +464,8 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
             }
         }
         _ => vec![
+            SlRow::Action(SlAction::OpenWebui),
             SlRow::Action(SlAction::TestConnection),
-            SlRow::Action(SlAction::CopyWebuiUrl),
-            SlRow::Action(SlAction::CopyPassword),
             SlRow::Action(SlAction::Refresh),
             SlRow::Action(SlAction::BackPanel),
             SlRow::Action(SlAction::GotoChannels),
@@ -506,15 +522,34 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
             }
         }
         SlAction::ConfirmUninstall => "【确认执行卸载】".to_owned(),
-        SlAction::OpenWizard => "进入部署向导（安装 / 重新配置）".to_owned(),
-        SlAction::BackPanel => "部署管理面板（启停 / 升级 / 卸载）".to_owned(),
+        SlAction::OpenWizard => "重新配置 / 安装向导".to_owned(),
+        SlAction::OpenWebui => {
+            if state
+                .deploy_status
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "打开 SnowLuma 后台（浏览器自动登录）→".to_owned()
+            } else {
+                "打开 SnowLuma 后台（未运行时可先在更多管理中启动）".to_owned()
+            }
+        }
+        SlAction::ToggleManage => {
+            if w.manage_open {
+                "收起更多管理 ▴".to_owned()
+            } else {
+                "更多管理（启停 / 升级 / 密码 / 卸载）▾".to_owned()
+            }
+        }
+        SlAction::BackPanel => "部署管理面板（后台登录 / 启停 / 卸载）".to_owned(),
         SlAction::BackToModes => "返回接入方式选择".to_owned(),
         SlAction::GotoChannels => "完成，返回渠道列表".to_owned(),
         SlAction::CopyPassword => {
             if w.show_password {
-                "隐藏 WebUI 初始密码".to_owned()
+                "隐藏 WebUI 备用密码".to_owned()
             } else {
-                "显示并复制 WebUI 初始密码".to_owned()
+                "显示并复制 WebUI 备用密码（一般无需用到）".to_owned()
             }
         }
         SlAction::CopyWebuiUrl => "复制 WebUI 地址到剪贴板".to_owned(),
@@ -549,9 +584,12 @@ pub(crate) fn open_panel(settings: &mut SettingsDialog, client: Option<&DaemonCl
     w.panel_mode = true;
     w.cursor = 0;
     w.text_editing = false;
+    w.manage_open = false;
     w.uninstall_open = false;
     w.notice = None;
     w.last_poll = None;
+    settings.channels.status =
+        "管理后台已就绪：选中首行按 Enter 或按 o 打开 WebUI（自动登录） · Esc 返回".to_owned();
     settings.channels.loading = true;
     refresh_background(settings, client, true);
 }
@@ -1006,6 +1044,36 @@ fn execute_action(
         SlAction::OpenWizard => {
             open_wizard(settings, client, 1);
         }
+        SlAction::ToggleManage => {
+            let w = &mut settings.channels.sl_wizard;
+            w.manage_open = !w.manage_open;
+            w.uninstall_open = false;
+            w.cursor = 0;
+        }
+        SlAction::OpenWebui => {
+            let st = &settings.channels.deploy_status;
+            let url = st
+                .get("webuiAutoLoginUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| st.get("webuiUrl").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let msg = if url.is_empty() {
+                "暂无 WebUI 地址，请先完成部署".to_owned()
+            } else {
+                blora_runtime::open_url(&url);
+                if st.get("running").and_then(Value::as_bool).unwrap_or(false) {
+                    "已打开浏览器并自动登录 SnowLuma 后台；请在「QQ 进程」页确认 QQ 已接入"
+                        .to_owned()
+                } else {
+                    "SnowLuma 当前未运行，已在浏览器打开 WebUI 地址；如需使用请先启动服务"
+                        .to_owned()
+                }
+            };
+            settings.channels.status = msg.clone();
+            *status = msg;
+        }
         SlAction::BackPanel => {
             open_panel(settings, client);
         }
@@ -1080,7 +1148,7 @@ pub(crate) fn trigger_primary(
         return;
     }
     let action = if settings.channels.sl_wizard.panel_mode {
-        SlAction::OpenWizard
+        SlAction::OpenWebui
     } else {
         match settings.channels.sl_wizard.step {
             3 => SlAction::GotoChannels,
@@ -1263,7 +1331,14 @@ pub(crate) fn handle_deploy_key(
             }
         }
         _ if plain_char(key, 'r') => execute_action(settings, SlAction::Refresh, client, status),
+        _ if plain_char(key, 'o') => execute_action(settings, SlAction::OpenWebui, client, status),
+        _ if plain_char(key, 'm') && panel => {
+            execute_action(settings, SlAction::ToggleManage, client, status)
+        }
         _ if plain_char(key, 'u') && panel => {
+            if !settings.channels.sl_wizard.manage_open {
+                settings.channels.sl_wizard.manage_open = true;
+            }
             execute_action(settings, SlAction::ToggleUninstall, client, status)
         }
         _ if plain_char(key, 'p') => {
@@ -1379,12 +1454,17 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                         let state_str = value.get("state").and_then(Value::as_str).unwrap_or("");
                         dialog.sl_wizard.job = value.clone();
                         if state_str == "completed" {
-                            if let Some(pwd) = value
-                                .pointer("/detail/webuiPassword")
-                                .and_then(Value::as_str)
-                            {
-                                if let Some(obj) = dialog.deploy_status.as_object_mut() {
+                            if let Some(obj) = dialog.deploy_status.as_object_mut() {
+                                if let Some(pwd) = value
+                                    .pointer("/detail/webuiPassword")
+                                    .and_then(Value::as_str)
+                                {
                                     obj.insert("webuiPassword".to_owned(), json!(pwd));
+                                }
+                                for key in ["webuiUrl", "webuiAutoLoginUrl"] {
+                                    if let Some(v) = value.pointer(&format!("/detail/{key}")) {
+                                        obj.insert(key.to_owned(), v.clone());
+                                    }
                                 }
                             }
                             if let Some(obj) = dialog.deploy_status.as_object_mut() {
@@ -1420,6 +1500,15 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                             );
                         }
                         return true;
+                    }
+                    if value.get("webuiUrl").is_some()
+                        && let Some(obj) = dialog.deploy_status.as_object_mut()
+                    {
+                        for key in ["webuiUrl", "webuiAutoLoginUrl", "running"] {
+                            if let Some(v) = value.get(key) {
+                                obj.insert(key.to_owned(), v.clone());
+                            }
+                        }
                     }
                     if dialog.sl_wizard.panel_mode || value.get("channelId").is_some() {
                         dialog.status = value
@@ -1696,7 +1785,9 @@ mod tests {
         );
         assert!(settings.channels.sl_wizard.fields.is_empty());
         let rendered_done = render_sl_text(&settings, 4);
+        let compact_done: String = rendered_done.chars().filter(|c| *c != ' ').collect();
         assert!(rendered_done.contains("WebUI") && rendered_done.contains("QQ"));
+        assert!(compact_done.contains("自动登录") && compact_done.contains("无需输密码"));
         assert!(!rendered_done.contains('⠋'));
 
         // Tab 在第 1 步可直接跳到部署按钮；Esc 返回接入方式选择
@@ -1710,8 +1801,38 @@ mod tests {
         assert_eq!(settings.channels.screen, ChannelsScreen::SnowlumaMode);
 
         open_panel(&mut settings, None);
+        settings.channels.deploy_status = json!({
+            "installed": true, "running": true, "version": "2.4.2",
+            "method": "native", "mode": "websocket",
+            "webuiUrl": "http://127.0.0.1:5107",
+            "webuiAutoLoginUrl": "http://127.0.0.1:5107/blora-login.html#abc",
+            "webuiPassword": "init-pass", "channelId": "snowluma-main",
+        });
+        settings.channels.sl_wizard.cursor = 0;
         let rendered_panel = render_sl_text(&settings, 4);
-        assert!(rendered_panel.contains("SnowLuma"));
+        let compact_panel: String = rendered_panel.chars().filter(|c| *c != ' ').collect();
+        assert!(compact_panel.contains("SnowLuma部署管理面板"));
+        assert!(compact_panel.contains("WebUI地址：http://127.0.0.1:5107"));
+        assert!(compact_panel.contains("自动登录免输密码"));
+        assert!(compact_panel.contains("更多管理"));
+        assert!(!compact_panel.contains("卸载SnowLuma"));
+    }
+
+    #[test]
+    fn panel_renders_true_webui_port_when_port_fell_back() {
+        let mut settings = SettingsDialog::default();
+        settings.page = crate::settings::CHANNELS_SETTINGS_PAGE;
+        settings.channels.screen = ChannelsScreen::Deploy;
+        settings.channels.sl_wizard.panel_mode = true;
+        settings.channels.deploy_status = json!({
+            "installed": true, "running": true, "version": "2.4.2",
+            "method": "native", "mode": "websocket",
+            "webuiUrl": "http://127.0.0.1:5107",
+            "webuiPassword": "init-pass",
+        });
+        let rendered = render_sl_text(&settings, 1);
+        assert!(rendered.contains("http://127.0.0.1:5107"));
+        assert!(!rendered.contains("WebUI 地址：http://127.0.0.1:5099"));
     }
 
     #[test]
@@ -1784,6 +1905,15 @@ mod tests {
         );
         assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(settings.channels.sl_wizard.panel_mode);
+
+        // 默认面板精简为 4 个主操作，展开更多管理后才显示卸载等高级项
+        assert_eq!(rows(&settings.channels).len(), 4);
+        assert!(matches!(
+            rows(&settings.channels)[0],
+            SlRow::Action(SlAction::OpenWebui)
+        ));
+        press(&mut settings, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(settings.channels.sl_wizard.manage_open);
 
         // 卸载开关与 Esc 返回链路
         let toggle_idx = rows(&settings.channels)

@@ -269,6 +269,7 @@ impl SnowLumaDeployManager {
             "mode": state.mode,
             "channelId": state.channel_id,
             "webuiUrl": self.supervisor.webui_url(),
+            "webuiAutoLoginUrl": self.supervisor.auto_login_url(),
             "webuiHost": state.webui_host,
             "webuiPort": state.webui_port,
             "httpPort": state.http_port,
@@ -765,6 +766,7 @@ impl SnowLumaDeployManager {
             };
             j.detail = json!({
                 "webuiUrl": self.supervisor.webui_url(),
+                "webuiAutoLoginUrl": self.supervisor.auto_login_url(),
                 "webuiPassword": next_state.webui_password,
                 "version": next_state.version,
                 "channel": channel_info.as_ref().ok(),
@@ -812,6 +814,8 @@ impl SnowLumaDeployManager {
         let msg = match action {
             "start" => {
                 self.supervisor.start()?;
+                self.supervisor
+                    .check_health(Duration::from_secs(15), &AtomicBool::new(false));
                 "SnowLuma 已启动"
             }
             "stop" => {
@@ -820,11 +824,19 @@ impl SnowLumaDeployManager {
             }
             "restart" => {
                 self.supervisor.restart()?;
+                self.supervisor
+                    .check_health(Duration::from_secs(15), &AtomicBool::new(false));
                 "SnowLuma 已重启"
             }
             other => return Err(format!("不支持的进程操作: {other}")),
         };
-        Ok(json!({"ok": true, "message": msg, "running": self.supervisor.is_running()}))
+        Ok(json!({
+            "ok": true,
+            "message": msg,
+            "running": self.supervisor.is_running(),
+            "webuiUrl": self.supervisor.webui_url(),
+            "webuiAutoLoginUrl": self.supervisor.auto_login_url(),
+        }))
     }
 
     pub(crate) fn rollback(&self) -> Result<Value, String> {

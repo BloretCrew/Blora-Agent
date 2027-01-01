@@ -526,6 +526,13 @@ fn render_sl_logs(
     }
 }
 
+fn pwd_hint_empty(st: &serde_json::Value) -> bool {
+    st.get("webuiPassword")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+}
+
 fn render_snowluma_wizard(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -596,6 +603,10 @@ fn render_snowluma_wizard(
 
     if w.panel_mode {
         let st = &channels.deploy_status;
+        let running = st
+            .get("running")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let s = |k: &str| {
             st.get(k)
                 .and_then(serde_json::Value::as_str)
@@ -608,19 +619,33 @@ fn render_snowluma_wizard(
             s("method"),
             s("mode")
         )));
-        info_lines.push(Line::from(format!("  WebUI：{}", s("webuiUrl"))));
-        if let Some(pwd) = st.get("webuiPassword").and_then(serde_json::Value::as_str) {
-            let shown = if w.show_password {
-                pwd.to_owned()
-            } else {
-                "••••••••（按 p 显示并复制）".to_owned()
-            };
+        info_lines.push(Line::from(format!("  WebUI 地址：{}", s("webuiUrl"))));
+        if running {
             info_lines.push(Line::from(Span::styled(
-                format!("  WebUI 密码：{shown}"),
-                theme.fg(theme.text),
+                "  登录方法：按 Enter 或 o「打开 SnowLuma 后台」，浏览器自动登录免输密码。",
+                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            info_lines.push(Line::from(Span::styled(
+                "  服务未运行：展开「更多管理」启动 SnowLuma，再打开 WebUI。",
+                theme.fg(theme.amber),
             )));
         }
-        info_lines.push(Line::from(format!("  关联 Blora 渠道：{}", s("channelId"))));
+        info_lines.push(Line::from(Span::styled(
+            "  登录后：确认本机 QQ 已登录，在 WebUI「QQ 进程」页确认账号已接入，回来按 t 测试连接。",
+            theme.fg(theme.text),
+        )));
+        if w.manage_open {
+            if let Some(pwd) = st.get("webuiPassword").and_then(serde_json::Value::as_str) {
+                let shown = if w.show_password {
+                    pwd.to_owned()
+                } else {
+                    "••••••••（按 p 显示并复制）".to_owned()
+                };
+                info_lines.push(Line::from(format!("  WebUI 备用密码：{shown}")));
+            }
+            info_lines.push(Line::from(format!("  关联 Blora 渠道：{}", s("channelId"))));
+        }
         if w.uninstall_open {
             info_lines.push(Line::from(Span::styled(
                 "  卸载选项：保留 data 数据目录，删除运行时并删除关联渠道（选中下方【确认执行卸载】执行）",
@@ -628,7 +653,12 @@ fn render_snowluma_wizard(
             )));
         }
         render_sl_notice(&mut info_lines, channels, theme);
-        render_sl_logs(&mut info_lines, channels, theme, 5);
+        render_sl_logs(
+            &mut info_lines,
+            channels,
+            theme,
+            if w.manage_open { 4 } else { 3 },
+        );
     } else {
         match step {
             1 => {
@@ -718,26 +748,24 @@ fn render_snowluma_wizard(
                         .add_modifier(Modifier::BOLD),
                 )));
                 info_lines.push(Line::from(format!("  WebUI 地址：{webui_url}")));
-                let pwd = st
-                    .get("webuiPassword")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let shown = if pwd.is_empty() {
-                    "（未设置）".to_owned()
-                } else if w.show_password {
-                    pwd.to_owned()
-                } else {
-                    "••••••••（选中下方「显示并复制」或按 p）".to_owned()
-                };
-                info_lines.push(Line::from(format!("  WebUI 密码：{shown}")));
                 info_lines.push(Line::from(Span::styled(
-                    "  接入 QQ：浏览器打开 WebUI 登录（首次建议改密码），在「QQ 进程」页确认 QQ 已接入。",
+                    "  第 1 步：点击首行「打开 SnowLuma 后台」（或按 o），浏览器自动登录，无需输密码。",
+                    theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+                )));
+                info_lines.push(Line::from(Span::styled(
+                    "  第 2 步：确保电脑上的 QQ 客户端已登录；在 WebUI「QQ 进程」页确认该 QQ 已变为已接入。",
                     theme.fg(theme.text),
                 )));
                 info_lines.push(Line::from(Span::styled(
-                    "  验证使用：QQ 上线后点下方「测试 OneBot 连接」，或直接私聊机器人 / 群内 @ 机器人。",
-                    theme.mute(),
+                    "  第 3 步：回到这里点「测试 OneBot 连接」（或按 t），显示在线后即可私聊或群 @ 使用。",
+                    theme.fg(theme.text),
                 )));
+                if !pwd_hint_empty(&st) {
+                    info_lines.push(Line::from(Span::styled(
+                        "  备用密码已保存在本机（更多管理里可查看复制），自动登录失败时才需要用。",
+                        theme.mute(),
+                    )));
+                }
                 render_sl_notice(&mut info_lines, channels, theme);
             }
         }
@@ -807,7 +835,7 @@ fn render_snowluma_wizard(
                     } else {
                         action_label(*action, channels)
                     };
-                    let line_style = if *action == SlAction::Next {
+                    let line_style = if matches!(*action, SlAction::Next | SlAction::OpenWebui) {
                         style.add_modifier(Modifier::BOLD).fg(theme.sage)
                     } else {
                         style
@@ -852,7 +880,7 @@ fn render_snowluma_wizard(
     if hint_rect.y < max_y && hint_rect.y >= body_y {
         frame.render_widget(
             Paragraph::new(if w.panel_mode {
-                "Enter 执行选中项 · p 显示/复制密码 · u 卸载选项 · r 刷新 · Esc 返回渠道列表"
+                "Enter / o 打开 WebUI 自动登录 · t 测试连接 · m 更多管理 · r 刷新 · Esc 返回"
                     .to_owned()
             } else if w.text_editing {
                 "输入中 · Enter/Esc 确认输入 · Ctrl+V 粘贴 · Ctrl+S 确认并一键部署".to_owned()
@@ -869,7 +897,7 @@ fn render_snowluma_wizard(
                             "Enter 执行选中操作 · Esc 返回修改配置".to_owned()
                         }
                     }
-                    _ => "Enter 执行选中操作 · p 显示/复制密码 · t 测试连接 · Esc 返回渠道列表"
+                    _ => "Enter 或 o 打开 WebUI 自动登录 · t 测试连接 · r 刷新 · Esc 返回渠道列表"
                         .to_owned(),
                 }
             })

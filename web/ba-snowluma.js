@@ -403,7 +403,7 @@
         : '自动生成中（启动后显示）')
       + '</span>'
       + '</div>'
-      + '<p class="ba-settings-hint">首次登录 WebUI 后请按页面提示修改初始密码。SnowLuma 的 EULA 与隐私政策弹窗在勾选同意后自动解除；若你跳过了向导配置，也可在 WebUI 中手动确认。</p>'
+      + '<p class="ba-settings-hint">进入下一步后点击「打开 SnowLuma WebUI」即可在浏览器中自动登录（无需手动输入密码）。初始密码仅作备用；若手动改密后自动登录失效，可在登录页输入新密码。</p>'
       + '</section>'
       + renderLogs(state.logs);
   }
@@ -416,12 +416,12 @@
       + '<div class="ba-connect-card__head"><strong>第 6 步 · 接入 QQ 账号并验证 OneBot 连接</strong></div>'
       + '<ol class="ba-sl-guide">'
       + '<li>在电脑上安装并启动 QQ 客户端，使用你希望作为机器人的 QQ 号登录（建议先在 QQ 设置中保持在线）。</li>'
-      + '<li>点击下方「打开 SnowLuma WebUI」，使用第 5 步的密码登录（若开启了二次验证请按页面提示完成）。</li>'
+      + '<li>点击下方「打开 SnowLuma WebUI（自动登录）」直接进入管理后台，无需手动输入密码。</li>'
       + '<li>Blora 已默认开启 QQ 进程自动发现/自动加载；在 WebUI「概览 / QQ 进程」页确认对应 QQ 账号已变为已接入/在线状态。</li>'
-      + '<li>点击下方「测试 OneBot 连接」检查 <code>get_login_info</code> 是否返回 QQ 账号信息；通过后点击「下一步」完成向导。</li>'
+      + '<li>回到本页点击下方「测试 OneBot 连接」检查 <code>get_login_info</code> 是否返回 QQ 账号信息；通过后点击「下一步」完成向导。</li>'
       + '</ol>'
       + '<div class="ba-settings-actions">'
-      + (webui ? '<button type="button" class="blora-button" data-variant="primary" data-sl-action="open-webui" data-url="' + escapeHtml(webui) + '">打开 SnowLuma WebUI</button>' : '')
+      + (webui ? '<button type="button" class="blora-button" data-variant="primary" data-sl-action="open-webui" data-url="' + escapeHtml(webui) + '" data-auto-url="' + escapeHtml(s.webuiAutoLoginUrl || '') + '">打开 SnowLuma WebUI（自动登录）</button>' : '')
       + '<button type="button" class="blora-button" data-variant="outline" data-sl-action="test-connection"' + (state.testing ? ' disabled' : '') + '>'
       + (state.testing ? starHtml() + ' 测试中' : '测试 OneBot 连接') + '</button>'
       + '</div>'
@@ -452,7 +452,7 @@
       + '</div>'
       + '<p class="ba-settings-hint">接下来可直接在 QQ 私聊机器人或群内 @ 机器人使用 Blora Agent。首次私聊的用户按你设置的策略完成配对审批（可在「IM 渠道 → 配对审批」批准）。</p>'
       + '<div class="ba-settings-actions">'
-      + (webui ? '<button type="button" class="blora-button" data-variant="primary" data-sl-action="open-webui" data-url="' + escapeHtml(webui) + '">打开 SnowLuma WebUI</button>' : '')
+      + (webui ? '<button type="button" class="blora-button" data-variant="primary" data-sl-action="open-webui" data-url="' + escapeHtml(webui) + '" data-auto-url="' + escapeHtml(s.webuiAutoLoginUrl || '') + '">打开 SnowLuma WebUI（自动登录）</button>' : '')
       + '<button type="button" class="blora-button" data-variant="outline" data-sl-action="goto-channels">前往 Blora 渠道管理</button>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-sl-action="back-panel">返回部署管理面板</button>'
       + '</div></section>';
@@ -510,7 +510,12 @@
     const installed = Boolean(s.installed);
     const busy = Boolean(state.panelBusy);
     const actions = [];
-    actions.push('<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-sl-action="open-wizard">' + (installed ? '重新配置 / 安装向导' : '安装 SnowLuma') + '</button>');
+    if (installed) {
+      actions.push('<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-sl-action="open-webui" data-url="' + escapeHtml(s.webuiUrl || '') + '" data-auto-url="' + escapeHtml(s.webuiAutoLoginUrl || '') + '">打开 SnowLuma WebUI（自动登录）</button>');
+      actions.push('<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="open-wizard">重新配置 / 安装向导</button>');
+    } else {
+      actions.push('<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-sl-action="open-wizard">安装 SnowLuma</button>');
+    }
     if (installed) {
       actions.push('<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="process-start"' + (busy || running ? ' disabled' : '') + '>启动</button>');
       actions.push('<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-sl-action="process-stop"' + (busy || !running ? ' disabled' : '') + '>停止</button>');
@@ -547,6 +552,7 @@
       + renderNotice(state)
       + testHtml
       + renderStatusSummary(state)
+      + (running ? '<p class="ba-settings-hint">登录后台无需手动输密码：点击上方「打开 SnowLuma WebUI（自动登录）」直接进入，然后在「QQ 进程」页确认 QQ 已接入。初始密码仅在自动登录失败时备用。</p>' : '')
       + '<div class="ba-settings-actions ba-sl-actions-row">' + actions.join('') + '</div>'
       + renderUninstallBox(uninstallPanel)
       + renderLogs(state.logs)
