@@ -183,9 +183,10 @@
 /* ============================================
    Global Reset & Base
    ============================================ */
-/* 通用 reset 放进最低优先级的 cascade layer：Blora 组件样式位于 @layer blora.*，
-   未分层的 * { margin:0; padding:0 } 会压过它们，导致 Blora 控件失去内边距。 */
-@layer legacy-reset {
+/* 通用 reset 必须放进 blora.reset（先于 blora.components）：若放进在 blora 之后声明的独立
+   legacy-reset layer，按 cascade layer 顺序它会覆盖 .blora-button / .blora-input 的 padding，
+   把胶囊按钮压成正圆、下拉框压成 22px 细条。 */
+@layer blora.reset {
   *, *::before, *::after {
     box-sizing: border-box;
     margin: 0;

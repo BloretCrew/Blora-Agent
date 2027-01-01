@@ -3881,7 +3881,16 @@
 
     applySidebarChrome(view, titleText) {
       const sidebar = document.getElementById('baHistory');
-      if (sidebar) sidebar.dataset.view = view;
+      if (sidebar) {
+        sidebar.dataset.view = view;
+        // 设置侧栏使用晶液玻璃材质：挂上 bui-glass 让 BloraUIGlass 贴合折射透镜，
+        // 切回会话列表时移除，避免透镜残留到普通历史侧栏。
+        if (sidebar.classList) {
+          if (view === 'settings') sidebar.classList.add('bui-glass');
+          else sidebar.classList.remove('bui-glass');
+        }
+        if (view !== 'settings' && sidebar.style) sidebar.style.removeProperty('--lens');
+      }
       const title = document.getElementById('baHistoryTitle');
       if (title) {
         title.removeAttribute('data-i18n');

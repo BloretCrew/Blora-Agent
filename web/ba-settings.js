@@ -447,7 +447,12 @@
       + '<span>' + label + '</span>'
       + (extra || '')
       + '</button>';
+    const searchQuery = escapeHtml(state.navQuery || '');
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
+      + '<label class="ba-settings-nav__search">'
+      + '<span class="ba-settings-nav__search-icon" data-fluent-icon="search-20-regular" data-fluent-size="15" aria-hidden="true"></span>'
+      + '<input type="search" data-settings-search placeholder="搜索设置" aria-label="搜索设置" value="' + searchQuery + '" autocomplete="off" spellcheck="false">'
+      + '</label>'
       + '<p class="ba-settings-nav__group">常用</p>'
       + navItem(newSessionActive, 'new-session', 'add-circle-20-regular', '新对话默认')
       + navItem(channelsActive, 'channels', 'chat-20-regular', '消息渠道',
@@ -457,6 +462,7 @@
       + navItem(updatesActive, 'updates', 'arrow-clockwise-20-regular', '自动更新',
         '<span class="ba-settings-count" data-nav-update-badge' + (state.updates && state.updates.status && (state.updates.status.runtime.staged_version || state.updates.status.runtime.available_version) ? '' : ' hidden') + '>●</span>')
       + navItem(aboutActive, 'about', 'info-20-regular', '关于')
+      + '<p class="ba-settings-nav__empty" data-settings-nav-empty hidden>没有匹配的设置</p>'
       + '</nav>';
   }
 
@@ -1118,27 +1124,44 @@
     const saving = Boolean(ns.saving);
     const busyStar = saving ? starHtml() + ' ' : '';
     return '<div class="ba-settings-section" data-new-session-section>'
-      + '<div class="ba-settings-toolbar"><h3 class="ba-settings-heading">新对话默认</h3></div>'
-      + renderNotice(state)
-      + '<section class="ba-settings-card ba-settings-form-section">'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">默认模型</span>'
-      + '<select class="blora-input" data-new-session-field="model"' + (saving ? ' disabled' : '') + '>'
-      + optionsHtml(newSessionModelOptions(ns), ns.model || '') + '</select></label>'
-      + '<div class="ba-settings-form-grid">'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">运行模式</span>'
-      + '<select class="blora-input" data-new-session-field="mode"' + (saving ? ' disabled' : '') + '>'
-      + optionsHtml(NEW_SESSION_MODE_OPTIONS, ns.mode || '') + '</select></label>'
-      + '<label class="ba-settings-field"><span class="ba-settings-label">权限模式</span>'
-      + '<select class="blora-input" data-new-session-field="permission"' + (saving ? ' disabled' : '') + '>'
-      + optionsHtml(NEW_SESSION_PERMISSION_OPTIONS, ns.permission || '') + '</select></label>'
-      + '</div>'
+      + '<div class="ba-settings-toolbar"><h3 class="ba-settings-heading">新对话默认</h3>'
       + '<div class="ba-settings-actions">'
+      + '<button type="button" class="blora-button" data-variant="outline" data-action="reset-new-session"' + (saving ? ' disabled' : '') + '>恢复跟随默认</button>'
       + '<button type="button" class="blora-button" data-variant="primary" data-action="save-new-session"' + (saving ? ' disabled' : '') + '>'
       + busyStar + (saving ? '正在保存' : '保存') + '</button>'
-      + '<button type="button" class="blora-button" data-variant="outline" data-action="reset-new-session"' + (saving ? ' disabled' : '') + '>恢复跟随默认</button>'
-      + '</div>'
+      + '</div></div>'
+      + renderNotice(state)
+      + '<section class="ba-settings-card ba-settings-rows-card">'
+      + '<div class="ba-settings-row"><div class="ba-settings-row__text">'
+      + '<span class="ba-settings-label">默认模型</span><span class="ba-settings-hint">新对话默认使用的模型，未选择时跟随全局默认</span></div>'
+      + '<select class="blora-input ba-settings-select" data-new-session-field="model"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(newSessionModelOptions(ns), ns.model || '') + '</select></div>'
+      + '<div class="ba-settings-row"><div class="ba-settings-row__text">'
+      + '<span class="ba-settings-label">运行模式</span><span class="ba-settings-hint">新建对话默认进入的交互模式</span></div>'
+      + '<select class="blora-input ba-settings-select" data-new-session-field="mode"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(NEW_SESSION_MODE_OPTIONS, ns.mode || '') + '</select></div>'
+      + '<div class="ba-settings-row"><div class="ba-settings-row__text">'
+      + '<span class="ba-settings-label">权限模式</span><span class="ba-settings-hint">控制新对话执行工具时的审批策略</span></div>'
+      + '<select class="blora-input ba-settings-select" data-new-session-field="permission"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(NEW_SESSION_PERMISSION_OPTIONS, ns.permission || '') + '</select></div>'
       + '</section>'
+      + '<p class="ba-settings-footnote">保存后应用于下次新建的对话；「恢复跟随默认」会清除本页的覆盖设置。</p>'
       + '</div>';
+  }
+
+  const SETTINGS_SECTION_LABELS = [
+    ['new-session', '新对话默认'],
+    ['channels', '消息渠道'],
+    ['snowluma', 'SnowLuma'],
+    ['updates', '自动更新'],
+    ['about', '关于'],
+  ];
+
+  function renderMobileNav(state) {
+    const current = (state && state.section) || 'channels';
+    return SETTINGS_SECTION_LABELS.map(([key, label]) =>
+      '<button type="button" class="ba-settings-mobile-tab" data-active="' + (current === key ? 'true' : 'false') + '" data-action="switch-section" data-section="' + key + '">' + label + '</button>'
+    ).join('');
   }
 
   function renderBody(state) {
@@ -1178,6 +1201,7 @@
       pairing: { pending: [], approved: [] },
       groups: { pending: [], approved: [] },
       pairingFilter: '',
+      navQuery: '',
       highlightAllowAll: false,
       loading: false,
       busy: '',
@@ -1238,15 +1262,47 @@
       return root.querySelector('[data-settings-body]');
     }
 
+    function applyNavFilter() {
+      const sidebarList = typeof document !== 'undefined' && document.getElementById
+        ? document.getElementById('baHistoryList') : null;
+      if (!sidebarList || typeof sidebarList.querySelectorAll !== 'function') return;
+      const q = String(state.navQuery || '').trim().toLowerCase();
+      let visibleCount = 0;
+      sidebarList.querySelectorAll('.ba-settings-nav__item').forEach(item => {
+        const hit = !q || String(item.textContent || '').toLowerCase().includes(q);
+        item.hidden = !hit;
+        if (hit) visibleCount += 1;
+      });
+      sidebarList.querySelectorAll('.ba-settings-nav__group').forEach(group => {
+        let next = group.nextElementSibling;
+        let anyVisible = false;
+        while (next && !(next.classList && next.classList.contains('ba-settings-nav__group'))
+          && !(next.hasAttribute && next.hasAttribute('data-settings-nav-empty'))) {
+          if (next.classList && next.classList.contains('ba-settings-nav__item') && !next.hidden) anyVisible = true;
+          next = next.nextElementSibling;
+        }
+        group.hidden = q ? !anyVisible : false;
+      });
+      sidebarList.querySelectorAll('[data-settings-nav-empty]').forEach(empty => { empty.hidden = visibleCount > 0; });
+    }
+
+    function syncMobileNav() {
+      if (typeof root.querySelector !== 'function') return;
+      const host = root.querySelector('[data-settings-mobile-nav]');
+      if (host) host.innerHTML = renderMobileNav(state);
+    }
+
     function syncSidebarNav() {
       const pageApi = window.BloraAgentPage;
       if (pageApi && typeof pageApi.renderSettingsSidebar === 'function') {
         pageApi.renderSettingsSidebar(state);
+        applyNavFilter();
         return;
       }
       const list = typeof document !== 'undefined' && document.getElementById
         ? document.getElementById('baHistoryList') : null;
       if (list) list.innerHTML = renderNav(state);
+      applyNavFilter();
     }
 
     function render() {
@@ -1259,6 +1315,7 @@
         badge.hidden = !state.pairing.pending.length;
       }
       syncSidebarNav();
+      syncMobileNav();
     }
 
     function stopQrTimer() {
@@ -1975,8 +2032,15 @@
       event.preventDefault();
       handleAction('switch-section', btn.dataset || {}, btn);
     };
+    const onSidebarNavInput = event => {
+      const el = event.target;
+      if (!el || !el.getAttribute || !(el.hasAttribute ? el.hasAttribute('data-settings-search') : el.getAttribute('data-settings-search') !== null)) return;
+      state.navQuery = el.value || '';
+      applyNavFilter();
+    };
     if (sidebarNavHost && typeof sidebarNavHost.addEventListener === 'function') {
       sidebarNavHost.addEventListener('click', onSidebarNavClick);
+      sidebarNavHost.addEventListener('input', onSidebarNavInput);
     }
 
 
@@ -2467,8 +2531,26 @@
       stopQrTimer();
       if (sidebarNavHost && typeof sidebarNavHost.removeEventListener === 'function') {
         sidebarNavHost.removeEventListener('click', onSidebarNavClick);
+        sidebarNavHost.removeEventListener('input', onSidebarNavInput);
       }
+      syncWindowChrome(false);
     };
+
+    function syncWindowChrome(active) {
+      if (typeof document === 'undefined' || !document.getElementById) return;
+      const pageEl = document.getElementById('bloraAgentPage');
+      if (pageEl) {
+        if (active) pageEl.setAttribute('data-settings-open', 'true');
+        else pageEl.removeAttribute('data-settings-open');
+      }
+      const sidebar = document.getElementById('baHistory');
+      if (sidebar && active) {
+        if (sidebar.classList) sidebar.classList.add('bui-glass');
+        if (typeof window !== 'undefined' && window.BloraUIGlass && typeof window.BloraUIGlass.scheduleScan === 'function') {
+          window.BloraUIGlass.scheduleScan(document);
+        }
+      }
+    }
     root.addEventListener('blora-close', event => {
       if (event.target === root) cleanup();
     });
@@ -2492,9 +2574,10 @@
       page.setAttribute('aria-label', '设置');
       page.innerHTML = '<div class="ba-settings-shell" data-settings-root>'
         + '<div class="ba-settings-topbar">'
-        + '<button type="button" class="blora-button ba-settings-back" data-variant="ghost" data-size="sm" data-action="close"><span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span><span>返回对话</span></button>'
+        + '<button type="button" class="blora-button ba-settings-back bui-glass-capsule" data-variant="ghost" data-size="sm" data-action="close"><span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span><span>返回对话</span></button>'
         + '<span class="ba-settings-topbar__title">设置</span>'
         + '</div>'
+        + '<nav class="ba-settings-mobile-nav" aria-label="设置分类" data-settings-mobile-nav></nav>'
         + '<div class="ba-settings-main"><div class="ba-settings-body" data-settings-body></div></div>'
         + '</div>';
     }
@@ -2546,9 +2629,12 @@
       modal.promise.then(() => {
         if (currentModal === modal) currentModal = null;
       });
+      const agentPage = typeof document !== 'undefined' && document.getElementById
+        ? document.getElementById('bloraAgentPage') : null;
+      if (agentPage) agentPage.setAttribute('data-settings-open', 'true');
       try {
         if (window.innerWidth <= 800 && window.BloraAgentPage && typeof window.BloraAgentPage.toggleHistory === 'function') {
-          window.BloraAgentPage.toggleHistory(true);
+          window.BloraAgentPage.toggleHistory(false);
         }
       } catch (_) { /* ignore */ }
       return modal;
