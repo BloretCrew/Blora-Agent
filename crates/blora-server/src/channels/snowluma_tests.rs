@@ -774,3 +774,66 @@ process.on('SIGTERM', () => { srv.close(() => process.exit(0)); setTimeout(() =>
     assert!(mgr.store.get("sl-local-e2e").unwrap().is_none());
     assert!(!deploy.supervisor.data_dir().exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_command_toggle_patches_configs_and_persists_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ChannelManager::new(
+        tmp.path().join("channels"),
+        tmp.path().to_path_buf(),
+        "http://127.0.0.1:8788".to_owned(),
+    );
+    let deploy = SnowLumaDeployManager::new(
+        tmp.path().join("deploy"),
+        mgr,
+        "http://127.0.0.1:8788".to_owned(),
+    );
+    let config_dir = deploy.supervisor.data_dir().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    for (name, payload) in [
+        (
+            "onebot.json",
+            json!({
+                "statusCommand": {
+                    "enabled": true,
+                    "swallow": false,
+                    "cooldownSeconds": 5,
+                    "trigger": "#sl"
+                }
+            }),
+        ),
+        (
+            "onebot_3189462258.json",
+            json!({
+                "mode": "overlay",
+                "statusCommand": { "enabled": true, "trigger": "#sl" }
+            }),
+        ),
+    ] {
+        std::fs::write(
+            config_dir.join(name),
+            serde_json::to_string_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(deploy.status_json()["statusCommandEnabled"], true);
+
+    let result = deploy.set_status_command_enabled(false).unwrap();
+    assert_eq!(result["enabled"], false);
+    assert_eq!(result["updatedFiles"].as_array().unwrap().len(), 2);
+    assert_eq!(deploy.status_json()["statusCommandEnabled"], false);
+    for name in ["onebot.json", "onebot_3189462258.json"] {
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(config_dir.join(name)).unwrap()).unwrap();
+        assert_eq!(saved["statusCommand"]["enabled"], false, "{name}");
+        assert_eq!(saved["statusCommand"]["trigger"], "#sl", "{name}");
+    }
+
+    let result = deploy.set_status_command_enabled(true).unwrap();
+    assert_eq!(result["enabled"], true);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(config_dir.join("onebot.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["statusCommand"]["enabled"], true);
+    assert_eq!(deploy.status_json()["statusCommandEnabled"], true);
+}

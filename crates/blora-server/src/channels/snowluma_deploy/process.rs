@@ -143,6 +143,7 @@ pub(crate) struct DeployState {
     pub hook_autoload: bool,
     pub github_repo: Option<String>,
     pub mirror: Option<String>,
+    pub status_command_enabled: bool,
 }
 
 impl Default for DeployState {
@@ -167,6 +168,7 @@ impl Default for DeployState {
             hook_autoload: true,
             github_repo: None,
             mirror: None,
+            status_command_enabled: true,
         }
     }
 }

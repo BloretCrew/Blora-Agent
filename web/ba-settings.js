@@ -2217,6 +2217,29 @@
         case 'refresh-logs':
           await slRefreshLogs();
           break;
+        case 'toggle-status-command': {
+          const enabled = ds.enabled === 'true';
+          sl.panelBusy = true;
+          render();
+          try {
+            const res = await request('/api/snowluma/deploy/status-command', {
+              method: 'POST',
+              body: { enabled },
+            });
+            sl.notice = {
+              text: (res && res.message) || (enabled ? '已开启 #sl 状态回复' : '已关闭 #sl 状态回复'),
+              tone: 'success',
+            };
+          } catch (err) {
+            sl.notice = { text: err.message || '更新 #sl 状态回复设置失败', tone: 'danger' };
+          } finally {
+            sl.panelBusy = false;
+            await slRefreshStatus();
+            await slRefreshLogs();
+            render();
+          }
+          break;
+        }
         case 'process-start':
         case 'process-stop':
         case 'process-restart': {

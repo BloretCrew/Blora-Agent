@@ -82,6 +82,7 @@ pub(crate) struct InstallRequest {
     pub api_base: Option<String>,
     pub release_base: Option<String>,
     pub enable_channel: bool,
+    pub status_command_enabled: Option<bool>,
 }
 
 impl Default for InstallRequest {
@@ -115,6 +116,7 @@ impl Default for InstallRequest {
             api_base: None,
             release_base: None,
             enable_channel: true,
+            status_command_enabled: None,
         }
     }
 }
@@ -288,6 +290,7 @@ impl SnowLumaDeployManager {
             "webuiPassword": state.webui_password,
             "qqRuntime": self.supervisor.qq_runtime_snapshot(),
             "autoStart": state.auto_start,
+            "statusCommandEnabled": state.status_command_enabled,
             "installDir": state.install_dir,
             "deployRoot": self.supervisor.deploy_root(),
             "releases": releases,
@@ -452,6 +455,9 @@ impl SnowLumaDeployManager {
         next_state.mode = mode.mode.clone();
         next_state.channel_id = Some(req.channel_id.clone());
         next_state.auto_start = req.auto_start;
+        if let Some(enabled) = req.status_command_enabled {
+            next_state.status_command_enabled = enabled;
+        }
         next_state.accept_consent = req.accept_eula && req.accept_privacy;
         next_state.github_repo =
             opt_nonempty(req.github_repo.clone()).or_else(|| opt_nonempty(prev_github_repo));
@@ -487,7 +493,7 @@ impl SnowLumaDeployManager {
             next_state.ws_port,
             &req.config_policy,
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => plan.with_status_command_enabled(next_state.status_command_enabled),
             Err(err) => {
                 self.fail_job(id, err);
                 return;
@@ -692,6 +698,15 @@ impl SnowLumaDeployManager {
                 return;
             }
         };
+        if mode.policy != "skip" {
+            if let Err(err) = config::apply_status_command_enabled(
+                &self.supervisor.data_dir(),
+                next_state.status_command_enabled,
+            ) {
+                self.supervisor
+                    .append_log(&format!("failed to sync #sl statusCommand setting: {err}"));
+            }
+        }
         next_state.webui_port = next_state.webui_port.max(1);
         next_state.installed = true;
         if next_state.method == "native" {
@@ -819,6 +834,45 @@ impl SnowLumaDeployManager {
         }
         drop(jobs);
         json!({"cancelled": cancelled_ids})
+    }
+
+    pub(crate) fn set_status_command_enabled(&self, enabled: bool) -> Result<Value, String> {
+        let _lock = self.supervisor.acquire_operation_lock()?;
+        let mut state = self.supervisor.state_snapshot();
+        let updated_files =
+            config::apply_status_command_enabled(&self.supervisor.data_dir(), enabled)?;
+        state.status_command_enabled = enabled;
+        self.supervisor.save_state(state)?;
+        let was_running = self.supervisor.is_running();
+        let mut restarted = false;
+        if was_running && !updated_files.is_empty() {
+            self.supervisor.restart()?;
+            let _ = self
+                .supervisor
+                .check_health(Duration::from_secs(15), &AtomicBool::new(false));
+            restarted = true;
+        }
+        let action = if enabled {
+            "已开启 #sl 状态回复"
+        } else {
+            "已关闭 #sl 状态回复"
+        };
+        let message = if updated_files.is_empty() {
+            format!("{action}；未找到 SnowLuma 配置文件，将在下次部署或重新配置后生效")
+        } else if restarted {
+            format!("{action}，已重启 SnowLuma 生效")
+        } else if was_running {
+            format!("{action}，配置文件已更新")
+        } else {
+            format!("{action}，SnowLuma 下次启动时生效")
+        };
+        Ok(json!({
+            "ok": true,
+            "enabled": enabled,
+            "updatedFiles": updated_files,
+            "restarted": restarted,
+            "message": message
+        }))
     }
 
     pub(crate) fn process_action(&self, action: &str) -> Result<Value, String> {
@@ -1043,6 +1097,10 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
             "/api/snowluma/deploy/configure-channel",
             post(configure_channel_handler),
         )
+        .route(
+            "/api/snowluma/deploy/status-command",
+            post(status_command_handler),
+        )
         .route("/api/snowluma/deploy/test", post(test_handler))
         .route(
             "/api/snowluma/deploy/refresh-qq-qr",
@@ -1172,6 +1230,26 @@ async fn process_restart(
     Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
 ) -> axum::response::Response {
     match tokio::task::spawn_blocking(move || mgr.process_action("restart")).await {
+        Ok(Ok(v)) => ok_json(v),
+        Ok(Err(err)) => err_resp(StatusCode::BAD_REQUEST, err),
+        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct StatusCommandBody {
+    enabled: Option<bool>,
+}
+
+async fn status_command_handler(
+    Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
+    Json(body): Json<StatusCommandBody>,
+) -> axum::response::Response {
+    let Some(enabled) = body.enabled else {
+        return err_resp(StatusCode::BAD_REQUEST, "缺少 enabled 布尔参数".to_owned());
+    };
+    match tokio::task::spawn_blocking(move || mgr.set_status_command_enabled(enabled)).await {
         Ok(Ok(v)) => ok_json(v),
         Ok(Err(err)) => err_resp(StatusCode::BAD_REQUEST, err),
         Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),

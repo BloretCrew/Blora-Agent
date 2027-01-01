@@ -46,6 +46,7 @@ pub(crate) enum SlAction {
     CopyWebuiUrl,
     ToggleAdvanced,
     ShowQqQr,
+    ToggleStatusCommand,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +383,25 @@ fn build_fields_for_step(
             true,
             "随 Blora daemon 启动自动启动 SnowLuma",
         ),
+        field(
+            "status_command_enabled",
+            "#sl 状态回复",
+            keep(
+                "status_command_enabled",
+                if status
+                    .get("statusCommandEnabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            false,
+            true,
+            "允许回复 #sl 状态查询（true 开启 / false 关闭）",
+        ),
     ]
 }
 
@@ -394,7 +414,9 @@ fn choices_for_key(key: &str) -> &'static [&'static str] {
         "dm_policy" => &["pairing", "allowlist", "open", "disabled"],
         "group_policy" => &["disabled", "mention", "allowlist", "open", "pairing"],
         "config_policy" => &["overwrite", "merge", "skip"],
-        "accept_consent" | "auto_start" | "allow_all_users" => &["true", "false"],
+        "accept_consent" | "auto_start" | "allow_all_users" | "status_command_enabled" => {
+            &["true", "false"]
+        }
         _ => &[],
     }
 }
@@ -406,6 +428,7 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
             SlRow::Action(SlAction::ShowQqQr),
             SlRow::Action(SlAction::OpenWebui),
             SlRow::Action(SlAction::TestConnection),
+            SlRow::Action(SlAction::ToggleStatusCommand),
             SlRow::Action(SlAction::Refresh),
             SlRow::Action(SlAction::ToggleManage),
         ];
@@ -585,6 +608,18 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
                 "高级选项（端口 / 版本 / 镜像 / 令牌等，一般不用改）".to_owned()
             }
         }
+        SlAction::ToggleStatusCommand => {
+            let enabled = state
+                .deploy_status
+                .get("statusCommandEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if enabled {
+                "回复 #sl 状态查询：已开启（Enter 关闭）".to_owned()
+            } else {
+                "回复 #sl 状态查询：已关闭（Enter 开启）".to_owned()
+            }
+        }
     }
 }
 
@@ -738,6 +773,7 @@ pub(crate) fn build_install_body(state: &ChannelsState) -> Value {
         "webuiPassword": opt_of("webui_password"),
         "configPolicy": if lookup("config_policy").is_empty() { "overwrite".to_owned() } else { lookup("config_policy") },
         "autoStart": bool_v("auto_start", true),
+        "statusCommandEnabled": bool_v("status_command_enabled", true),
         "allowAllUsers": bool_v("allow_all_users", false),
         "enableChannel": true,
         "webuiPort": cached_u16("webui_port", 5099),
@@ -1004,6 +1040,38 @@ fn execute_action(
                             .snowluma_deploy_action("rollback", &json!({}))
                             .map_err(|e| e.to_string()),
                         submit: false,
+                    },
+                );
+            }
+            *status = settings.channels.status.clone();
+        }
+        SlAction::ToggleStatusCommand => {
+            if let Some(client) = require_client_ref(settings, client) {
+                let enabled = !settings
+                    .channels
+                    .deploy_status
+                    .get("statusCommandEnabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                settings.channels.status = if enabled {
+                    "正在开启 #sl 状态回复…".to_owned()
+                } else {
+                    "正在关闭 #sl 状态回复…".to_owned()
+                };
+                settings.channels.sl_wizard.notice = None;
+                spawn_job(
+                    &mut settings.channels,
+                    &client,
+                    JobKey::DeployStatusCommand,
+                    move |client| {
+                        JobOutcome::DeployStatusCommand(
+                            client
+                                .snowluma_deploy_action(
+                                    "status-command",
+                                    &json!({ "enabled": enabled }),
+                                )
+                                .map_err(|e| e.to_string()),
+                        )
                     },
                 );
             }
@@ -1645,6 +1713,30 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
             }
             true
         }
+        JobOutcome::DeployStatusCommand(result) => {
+            match result {
+                Ok(v) => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        if let Some(obj) = dialog.deploy_status.as_object_mut() {
+                            obj.insert("statusCommandEnabled".to_owned(), json!(enabled));
+                        }
+                    }
+                    let message = v
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("已更新 #sl 状态回复设置")
+                        .to_owned();
+                    dialog.sl_wizard.notice = Some((message.clone(), false));
+                    dialog.status = message;
+                    dialog.sl_wizard.last_poll = None;
+                }
+                Err(err) => {
+                    dialog.sl_wizard.notice = Some((err.clone(), true));
+                    dialog.status = err.clone();
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -1875,11 +1967,13 @@ mod tests {
         set_field(&mut settings, "http_port", "13200");
         set_field(&mut settings, "ws_port", "13001");
         set_field(&mut settings, "snowluma_mode", "http-webhook");
+        set_field(&mut settings, "status_command_enabled", "false");
         set_field(&mut settings, "github_repo", "TomyJan/SnowLuma");
 
         assert!(validate_step(&settings.channels, 1).is_ok());
         let body = build_install_body(&settings.channels);
         assert_eq!(body["mode"], "http-webhook");
+        assert_eq!(body["statusCommandEnabled"], false);
         assert_eq!(body["githubRepo"], "TomyJan/SnowLuma");
         assert_eq!(body["webuiPort"], 15200);
         assert_eq!(body["httpPort"], 13200);
@@ -2042,8 +2136,8 @@ mod tests {
         assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(settings.channels.sl_wizard.panel_mode);
 
-        // 默认面板精简为 5 个主操作（含二维码入口），展开更多管理后才显示卸载等高级项
-        assert_eq!(rows(&settings.channels).len(), 5);
+        // 默认面板精简为 6 个主操作（含二维码入口与 #sl 状态回复开关），展开更多管理后才显示卸载等高级项
+        assert_eq!(rows(&settings.channels).len(), 6);
         assert!(matches!(
             rows(&settings.channels)[0],
             SlRow::Action(SlAction::ShowQqQr)
@@ -2052,6 +2146,11 @@ mod tests {
             rows(&settings.channels)[1],
             SlRow::Action(SlAction::OpenWebui)
         ));
+        assert!(
+            rows(&settings.channels)
+                .iter()
+                .any(|r| matches!(r, SlRow::Action(SlAction::ToggleStatusCommand)))
+        );
         press(&mut settings, KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(settings.channels.sl_wizard.manage_open);
 

@@ -158,6 +158,7 @@ blora channels add snowluma \
   - 本地链接按扩展名区分 `[语音](x.mp3)` → `record`、`[视频](x.mp4)` → `video`、其他 `[文件](x.pdf)` → `file`。图片/语音/视频直接作为消息段发送；**文件通过 `upload_group_file` / `upload_private_file`（`upload_file=true`）发送**，失败自动降级文本。
 - **其他能力**：私聊「正在输入」状态（`set_input_status`，4 秒节流）、昵称查询（`get_stranger_info` / `get_group_member_info` 缓存）、群通知（授权变更自动推送）、`notice` / `request` / `meta_event` 结构化日志记录，以及 `bot_offline` 离线告警。
 - **防回环**：默认忽略 `post_type="message_sent"` 与 `user_id == self_id` 的消息（Blora 配置文件 `reportSelfMessage` 也为 `false`），且按消息 ID + 序号做有界去重。
+- **`#sl` 状态回复开关**：SnowLuma 自带 `statusCommand`（默认 `trigger: "#sl"`）会自动回复版本/平台/运行时长。可在 Blora 设置的 SnowLuma 面板（或部署向导）中关闭「允许 SnowLuma 回复 #sl 状态查询」；Blora 会同步改写全局 `onebot.json` 与所有 `onebot_<uin>.json` 的 `statusCommand.enabled`，并在运行中自动重启 SnowLuma 使其生效。
 - **平台能力联动**：SnowLuma 渠道在线时与 QQ 官方机器人一样开启「Group 群聊」入口（TUI、Web、模式选择器）。
 
 ## 5. 部署 API 一览
@@ -166,7 +167,7 @@ blora channels add snowluma \
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/snowluma/deploy/status` | 安装/运行状态、版本、端口、Node/Docker 支持情况、WebUI 地址与初始密码 |
+| GET | `/api/snowluma/deploy/status` | 安装/运行状态、版本、端口、Node/Docker 支持情况、WebUI 地址与初始密码、`statusCommandEnabled`（是否回复 `#sl`） |
 | GET | `/api/snowluma/deploy/releases?mirror=` | 查询官方可用版本与资产列表 |
 | POST | `/api/snowluma/deploy/install` | 提交安装/离线安装任务，返回任务 JSON（含 `id`） |
 | GET | `/api/snowluma/deploy/job/{id}` | 查询任务阶段、进度、消息与安装结果摘要 |
@@ -178,6 +179,7 @@ blora channels add snowluma \
 | POST | `/api/snowluma/deploy/uninstall` | 卸载（`purgeData`、`removeChannel`、`deleteRuntime`） |
 | GET | `/api/snowluma/deploy/logs?tail=N` | 获取最近 N 行日志 |
 | POST | `/api/snowluma/deploy/configure-channel` | 创建或更新关联的 Blora SnowLuma 渠道 |
+| POST | `/api/snowluma/deploy/status-command` | 开启/关闭 SnowLuma `#sl` 状态回复（body `{enabled: bool}`），同步改写 `onebot.json` 与账号配置并在运行中重启生效 |
 | POST | `/api/snowluma/deploy/test` | 测试 WebUI 可达性与 OneBot `get_login_info` |
 
 ## 6. 常见问题与已知限制

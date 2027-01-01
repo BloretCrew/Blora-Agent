@@ -825,6 +825,7 @@ pub(crate) enum JobKey {
     DeployJob,
     DeployLogs,
     DeployTest,
+    DeployStatusCommand,
 }
 
 struct JobResult {
@@ -870,6 +871,7 @@ pub(crate) enum JobOutcome {
     },
     DeployLogs(Result<serde_json::Value, String>),
     DeployTest(Result<serde_json::Value, String>),
+    DeployStatusCommand(Result<serde_json::Value, String>),
 }
 
 struct ChannelsJobs {
@@ -1787,7 +1789,10 @@ fn apply_job_result(
             }
             service.changed |= changed;
         }
-        JobOutcome::DeployJob { .. } | JobOutcome::DeployLogs(_) | JobOutcome::DeployTest(_) => {
+        JobOutcome::DeployJob { .. }
+        | JobOutcome::DeployLogs(_)
+        | JobOutcome::DeployTest(_)
+        | JobOutcome::DeployStatusCommand(_) => {
             let changed = crate::snowluma_wizard::apply_job_outcome(dialog, &job.outcome);
             service.changed |= changed;
         }

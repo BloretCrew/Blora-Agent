@@ -56,6 +56,7 @@ pub(crate) struct OneBotConfigPlan {
     pub callback_ws_url: String,
     pub callback_base: String,
     pub policy: String,
+    pub status_command_enabled: bool,
 }
 
 impl OneBotConfigPlan {
@@ -108,7 +109,13 @@ impl OneBotConfigPlan {
             callback_ws_url: cb_ws,
             callback_base: callback_base.trim_end_matches('/').to_owned(),
             policy,
+            status_command_enabled: true,
         })
+    }
+
+    pub(crate) fn with_status_command_enabled(mut self, enabled: bool) -> Self {
+        self.status_command_enabled = enabled;
+        self
     }
 
     pub(crate) fn desired_networks(&self) -> Value {
@@ -193,12 +200,7 @@ impl OneBotConfigPlan {
     pub(crate) fn default_document(&self) -> Value {
         json!({
             "networks": self.desired_networks(),
-            "statusCommand": {
-                "enabled": true,
-                "swallow": false,
-                "cooldownSeconds": 5,
-                "trigger": "#sl"
-            },
+            "statusCommand": status_command_document(self.status_command_enabled),
             "historySync": { "enabled": false },
             "notifications": { "channelIds": [] }
         })
@@ -276,6 +278,7 @@ impl OneBotConfigPlan {
                 doc = merged;
             }
         }
+        set_status_command_enabled(&mut doc, self.status_command_enabled);
 
         write_private_json(&config_dir, &path, &doc)?;
         Ok(outcome)
@@ -299,6 +302,87 @@ impl OneBotConfigPlan {
         }
         cfg
     }
+}
+
+fn status_command_document(enabled: bool) -> Value {
+    json!({
+        "enabled": enabled,
+        "swallow": false,
+        "cooldownSeconds": 5,
+        "trigger": "#sl"
+    })
+}
+
+fn set_status_command_enabled(doc: &mut Value, enabled: bool) {
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
+    let entry = root
+        .entry("statusCommand".to_owned())
+        .or_insert_with(|| status_command_document(enabled));
+    if let Some(status) = entry.as_object_mut() {
+        status.insert("enabled".to_owned(), Value::Bool(enabled));
+    } else {
+        *entry = status_command_document(enabled);
+    }
+}
+
+/// Patch `statusCommand.enabled` in the global `onebot.json` and every
+/// per-account `onebot_<uin>.json` config that already exists. Returns the
+/// patched file names (relative to the config directory).
+pub(crate) fn apply_status_command_enabled(
+    data_dir: &Path,
+    enabled: bool,
+) -> Result<Vec<String>, String> {
+    let config_dir = data_dir.join("config");
+    if !config_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names: Vec<String> = Vec::new();
+    if config_dir.join("onebot.json").is_file() {
+        names.push("onebot.json".to_owned());
+    }
+    let mut extra: Vec<String> = fs::read_dir(&config_dir)
+        .map_err(|e| format!("读取 SnowLuma 配置目录失败: {e}"))?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            (entry.path().is_file()
+                && name.starts_with("onebot_")
+                && name.ends_with(".json")
+                && !name.contains(".bak"))
+            .then_some(name)
+        })
+        .collect();
+    extra.sort();
+    names.extend(extra);
+
+    let mut updated = Vec::new();
+    for name in names {
+        let path = config_dir.join(&name);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                tracing::warn!(file = %path.display(), error = %err, "读取 SnowLuma 配置失败，跳过");
+                continue;
+            }
+        };
+        let mut doc: Value = match serde_json::from_str(&raw) {
+            Ok(doc) => doc,
+            Err(err) => {
+                tracing::warn!(file = %path.display(), error = %err, "解析 SnowLuma 配置失败，跳过");
+                continue;
+            }
+        };
+        if !doc.is_object() {
+            continue;
+        }
+        set_status_command_enabled(&mut doc, enabled);
+        write_private_json(&config_dir, &path, &doc)
+            .map_err(|e| format!("写入 {name} 失败: {e}"))?;
+        updated.push(name);
+    }
+    Ok(updated)
 }
 
 fn url_port(url: &str) -> Option<u16> {
@@ -395,10 +479,92 @@ mod tests {
             )
             .unwrap();
             assert_eq!(saved["statusCommand"]["trigger"], "#sl");
+            assert_eq!(saved["statusCommand"]["enabled"], true);
             let cfg = plan.blora_channel_config("sl-1");
             cfg.validate(true).unwrap();
             assert_eq!(cfg.snowluma_mode(), mode);
         }
+        let disabled = OneBotConfigPlan::new(
+            "sl-1",
+            "websocket",
+            "tok1234567890abcdef",
+            "http://127.0.0.1:8788",
+            3000,
+            3001,
+            "overwrite",
+        )
+        .unwrap()
+        .with_status_command_enabled(false);
+        let tmp = tempfile::tempdir().unwrap();
+        disabled.write(tmp.path()).unwrap();
+        let saved: Value = serde_json::from_str(
+            &fs::read_to_string(tmp.path().join("config/onebot.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["statusCommand"]["enabled"], false);
+        assert_eq!(saved["statusCommand"]["trigger"], "#sl");
+    }
+
+    #[test]
+    fn apply_status_command_patches_global_and_per_uin_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("onebot.json"),
+            serde_json::to_string_pretty(&json!({
+                "statusCommand": {
+                    "enabled": true,
+                    "swallow": true,
+                    "cooldownSeconds": 9,
+                    "trigger": "#sl"
+                },
+                "other": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config_dir.join("onebot_12345.json"),
+            serde_json::to_string_pretty(&json!({
+                "mode": "overlay",
+                "statusCommand": { "enabled": true, "trigger": "#sl" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config_dir.join("onebot.json.bak.1"),
+            r#"{"statusCommand":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let updated = apply_status_command_enabled(tmp.path(), false).unwrap();
+        assert_eq!(
+            updated,
+            vec!["onebot.json".to_owned(), "onebot_12345.json".to_owned()]
+        );
+        let global: Value =
+            serde_json::from_str(&fs::read_to_string(config_dir.join("onebot.json")).unwrap())
+                .unwrap();
+        assert_eq!(global["statusCommand"]["enabled"], false);
+        assert_eq!(global["statusCommand"]["swallow"], true);
+        assert_eq!(global["statusCommand"]["cooldownSeconds"], 9);
+        assert_eq!(global["other"], 1);
+        let per_uin: Value = serde_json::from_str(
+            &fs::read_to_string(config_dir.join("onebot_12345.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(per_uin["statusCommand"]["enabled"], false);
+        assert_eq!(per_uin["statusCommand"]["trigger"], "#sl");
+        let backup = fs::read_to_string(config_dir.join("onebot.json.bak.1")).unwrap();
+        assert!(backup.contains("\"enabled\":true"));
+
+        apply_status_command_enabled(tmp.path(), true).unwrap();
+        let global: Value =
+            serde_json::from_str(&fs::read_to_string(config_dir.join("onebot.json")).unwrap())
+                .unwrap();
+        assert_eq!(global["statusCommand"]["enabled"], true);
     }
 
     #[test]

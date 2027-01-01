@@ -94,6 +94,7 @@
       webuiPassword: '',
       configPolicy: 'overwrite',
       autoStart: true,
+      statusCommandEnabled: true,
       enableChannel: true,
       acceptEula: false,
       acceptPrivacy: false,
@@ -113,6 +114,9 @@
     if (s.httpPort) form.httpPort = Number(s.httpPort) || 3000;
     if (s.wsPort) form.wsPort = Number(s.wsPort) || 3001;
     if (s.channelId) form.channelId = s.channelId;
+    if (typeof s.statusCommandEnabled === 'boolean') {
+      form.statusCommandEnabled = s.statusCommandEnabled;
+    }
     return form;
   }
 
@@ -139,6 +143,7 @@
       webuiPassword: String(f.webuiPassword || '').trim() || null,
       configPolicy: f.configPolicy || 'overwrite',
       autoStart: Boolean(f.autoStart),
+      statusCommandEnabled: f.statusCommandEnabled !== false,
       enableChannel: Boolean(f.enableChannel),
       acceptEula: Boolean(f.acceptEula),
       acceptPrivacy: Boolean(f.acceptPrivacy),
@@ -318,6 +323,19 @@
       + '</div></section>';
   }
 
+  function renderStatusCommandCard(state) {
+    const s = (state && state.status) || {};
+    const enabled = s.statusCommandEnabled !== false;
+    const busy = Boolean(state && state.panelBusy);
+    return '<section class="ba-settings-card ba-settings-form-section" data-sl-status-command-card>'
+      + '<div class="ba-connect-card__head"><strong>#sl 状态回复</strong>'
+      + badge(enabled ? '已开启' : '已关闭', enabled ? 'ok' : 'muted', false)
+      + '</div>'
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-action="toggle-status-command" data-enabled="' + (enabled ? 'false' : 'true') + '"' + (enabled ? ' checked' : '') + (busy ? ' disabled' : '') + '><span>允许 SnowLuma 回复 #sl 状态查询</span></label>'
+      + '<p class="ba-settings-hint">开启后，QQ 群聊或私聊中发送 #sl 会收到 SnowLuma 的版本、平台与运行时长状态信息；关闭后不再自动回复。</p>'
+      + '</section>';
+  }
+
   function renderStepConfig(state) {
     const f = state.form || initialForm();
     return '<section class="ba-settings-card ba-settings-form-section">'
@@ -358,6 +376,7 @@
         { value: 'skip', label: '跳过写入：完全手动配置 SnowLuma' },
       ], f.configPolicy) + '</select></label>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="autoStart"' + (f.autoStart ? ' checked' : '') + '><span>随 Blora daemon 启动时自动拉起 SnowLuma</span></label>'
+      + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="statusCommandEnabled"' + (f.statusCommandEnabled !== false ? ' checked' : '') + '><span>允许 SnowLuma 回复 #sl 状态查询</span></label>'
       + '<label class="ba-settings-field ba-settings-check"><input type="checkbox" data-sl-field="allowAllUsers"' + (f.allowAllUsers ? ' checked' : '') + '><span>允许所有用户（仅策略为 open 时需要）</span></label>'
       + '</div>'
       + '<pre class="ba-sl-hint-box">' + escapeHtml(callbackHint(f, state.daemonBase)) + '</pre>'
@@ -566,6 +585,7 @@
       + renderNotice(state)
       + testHtml
       + renderStatusSummary(state)
+      + renderStatusCommandCard(state)
       + renderQqQrBox(state)
       + (running ? '<p class="ba-settings-hint">登录后台无需手动输密码：点击上方「打开 SnowLuma WebUI（自动登录）」直接进入，然后在「QQ 进程」页确认 QQ 已接入。初始密码仅在自动登录失败时备用。</p>' : '')
       + '<div class="ba-settings-actions ba-sl-actions-row">' + actions.join('') + '</div>'

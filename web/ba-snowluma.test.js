@@ -56,6 +56,10 @@ test('snowluma install payload and step validation enforce consent and fields', 
   assert.equal(payload.acceptEula, true);
   assert.equal(payload.acceptPrivacy, true);
   assert.equal(payload.token, null);
+  assert.equal(payload.statusCommandEnabled, true);
+  assert.equal(sl.buildInstallPayload(Object.assign({}, form, { statusCommandEnabled: false })).statusCommandEnabled, false);
+  const disabledForm = sl.formFromStatus({ statusCommandEnabled: false });
+  assert.equal(disabledForm.statusCommandEnabled, false);
 });
 
 test('settings page integrates snowluma platform, form, and deploy section', () => {
@@ -97,6 +101,10 @@ test('snowluma panel and completion steps expose one-click auto-login URL', () =
   const panel = sl.renderPanel({ status, logs: [] });
   assert.ok(panel.includes('打开 SnowLuma WebUI（自动登录）'));
   assert.ok(panel.includes('data-auto-url="http://127.0.0.1:5107/blora-login.html#dGVzdA"'));
+  assert.ok(panel.includes('data-sl-action="toggle-status-command"'));
+  const disabledPanel = sl.renderPanel({ status: Object.assign({}, status, { statusCommandEnabled: false }), logs: [] });
+  assert.ok(disabledPanel.includes('已关闭'));
+  assert.ok(disabledPanel.includes('data-enabled="true"'));
   const done = sl.renderBody({ mode: 'wizard', step: 7, form: sl.initialForm(), status });
   assert.ok(done.includes('data-auto-url="http://127.0.0.1:5107/blora-login.html#dGVzdA"'));
 });
