@@ -37,6 +37,15 @@ if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && 
   delete qqEnv.NODE_OPTIONS;
   delete qqEnv.SNOWLUMA_UPDATE_ROOT;
   delete qqEnv.BLORA_QQ_MANAGED;
+  // Isolate QQ's native ~/.config/QQ (login databases / MSF state) from other QQ
+  // instances sharing the machine's root HOME, which can corrupt QR login sessions.
+  if (process.env.BLORA_QQ_HOME) {
+    qqEnv.HOME = process.env.BLORA_QQ_HOME;
+    qqEnv.XDG_CONFIG_HOME = process.env.BLORA_QQ_HOME + '/.config';
+    qqEnv.XDG_DATA_HOME = process.env.BLORA_QQ_HOME + '/.local/share';
+    qqEnv.XDG_CACHE_HOME = process.env.BLORA_QQ_HOME + '/.cache';
+  }
+  delete qqEnv.BLORA_QQ_HOME;
   // Keep QQ in the same process group (detached: false) so stopping SnowLuma's
   // process group also terminates QQ and its helpers.
   const child = spawn(bin, args, { env: qqEnv, stdio: ['ignore', logFd, logFd], detached: false });
@@ -179,6 +188,11 @@ impl QqRuntime {
         std::fs::write(&self.preload_path, QQ_PRELOAD_MJS)
             .map_err(|e| format!("写入 QQ 托管脚本失败: {e}"))?;
 
+        // Dedicated native HOME so ~/.config/QQ is never shared with other instances.
+        let qq_home = self.root.join("qq").join("home");
+        std::fs::create_dir_all(qq_home.join(".config"))
+            .map_err(|e| format!("创建 QQ 隔离 HOME 失败: {e}"))?;
+
         let profile_str = self.data_dir.to_string_lossy().to_string();
         let args = serde_json::to_string(&vec![
             "--no-sandbox",
@@ -186,6 +200,13 @@ impl QqRuntime {
             "--disable-crash-reporter",
             "--disable-breakpad",
             "--ozone-platform=x11",
+            // QQ's login page rotates its QR from a JS timer. On an unfocused Xvfb
+            // display Chromium throttles background timers, which leaves the expired
+            // QR on screen forever (phones report "二维码已过期"). Disable throttling.
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
             &format!("--user-data-dir={profile_str}"),
         ])
         .unwrap_or_else(|_| "[]".to_owned());
@@ -210,6 +231,10 @@ impl QqRuntime {
         if !display.is_empty() {
             envs.push(("DISPLAY".to_owned(), display));
         }
+        envs.push((
+            "BLORA_QQ_HOME".to_owned(),
+            qq_home.to_string_lossy().to_string(),
+        ));
         envs.push((
             "NODE_OPTIONS".to_owned(),
             format!("--import={}", self.preload_path.display()),
@@ -314,6 +339,7 @@ impl QqRuntime {
             } else {
                 st.display.clone()
             };
+            focus_login_window(&display);
             if let Some(url) = read_qr_url_from_display(&display) {
                 st.last_qr_url = Some(url);
                 st.qr_miss_count = 0;
@@ -457,6 +483,7 @@ fn click_login_qr_center(display: &str) -> bool {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, MapState};
 
+    focus_login_window(display);
     let Ok((conn, screen_num)) = x11rb::connect(Some(display)) else {
         return false;
     };
@@ -862,22 +889,128 @@ fn x11_capture_rgb(display: &str) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn decode_qr_from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<String> {
-    let mut img = image024::RgbaImage::new(width, height);
-    for (idx, px) in img.pixels_mut().enumerate() {
-        let o = idx * 3;
-        if o + 2 < rgb.len() {
-            *px = image024::Rgba([rgb[o], rgb[o + 1], rgb[o + 2], 255]);
-        }
+    let pixels = (width as usize).saturating_mul(height as usize);
+    if pixels == 0 || rgb.len() < pixels * 3 {
+        return None;
     }
-    let decoder = bardecoder::default_decoder::<image024::RgbaImage>();
-    for item in decoder.decode(&img).into_iter().flatten() {
-        let trimmed = item.trim().to_owned();
-        if trimmed.len() >= 16 && (trimmed.starts_with("http") || trimmed.contains("qrcode")) {
-            return Some(trimmed);
+    let mut gray = Vec::with_capacity(pixels);
+    for px in rgb.chunks_exact(3).take(pixels) {
+        let luma =
+            (u32::from(px[0]) * 299 + u32::from(px[1]) * 587 + u32::from(px[2]) * 114) / 1000;
+        gray.push(luma as u8);
+    }
+    // QQ renders a stylized dot-matrix QR with a large center logo. RXing verifies
+    // Reed-Solomon error correction; only accept a payload if it also looks like a
+    // genuine QQ login URL so partial decodes can never surface a corrupted token.
+    for global in [false, true] {
+        if let Some(url) = decode_qr_luma(&gray, width, height, global) {
+            return Some(url);
         }
     }
     None
 }
+
+fn decode_qr_luma(gray: &[u8], width: u32, height: u32, global: bool) -> Option<String> {
+    let src = rxing::Luma8Source::new(gray.to_vec(), width, height).ok()?;
+    let mut reader = rxing::MultiFormatReader::default();
+    let mut hints = rxing::DecodeHints::default();
+    hints.PossibleFormats = Some(std::collections::HashSet::from([
+        rxing::BarcodeFormat::QR_CODE,
+    ]));
+    hints.TryHarder = Some(true);
+    reader.set_hints(&hints);
+    let text = if global {
+        let bin = rxing::common::GlobalHistogramBinarizer::new(src);
+        let mut bitmap = rxing::BinaryBitmap::new(bin);
+        reader
+            .decode_with_state(&mut bitmap)
+            .ok()?
+            .getText()
+            .to_owned()
+    } else {
+        let bin = rxing::common::HybridBinarizer::new(src);
+        let mut bitmap = rxing::BinaryBitmap::new(bin);
+        reader
+            .decode_with_state(&mut bitmap)
+            .ok()?
+            .getText()
+            .to_owned()
+    };
+    let trimmed = text.trim();
+    if is_plausible_qq_qr_url(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_plausible_qq_qr_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || !url.is_ascii() {
+        return false;
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if !(url.contains("qq.com") || url.contains("qrcode")) {
+        return false;
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(("k", val)) = pair.split_once('=') {
+                let len = val.len();
+                if !(16..=64).contains(&len)
+                    || !val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'_'))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Raise and focus the QQ login window so Chromium treats its page as active.
+#[cfg(target_os = "linux")]
+fn focus_login_window(display: &str) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ConfigureWindowAux, ConnectionExt, InputFocus, MapState, StackMode,
+    };
+    let Ok((conn, screen_num)) = x11rb::connect(Some(display)) else {
+        return;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    if let Some(reply) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
+        for win in reply.children.into_iter().rev() {
+            let Some(attrs) = conn
+                .get_window_attributes(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Some(geom) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            if !(180..=650).contains(&geom.width) || !(300..=720).contains(&geom.height) {
+                continue;
+            }
+            let _ =
+                conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ = conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
+            let _ = conn.flush();
+            break;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn focus_login_window(_display: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -886,6 +1019,24 @@ mod tests {
     #[test]
     fn click_login_qr_center_handles_missing_display_gracefully() {
         assert!(!click_login_qr_center(":198"));
+    }
+
+    #[test]
+    fn qr_url_validation_rejects_corrupted_decodes() {
+        // Real garbage produced by an error-correcting decoder failing on stylized QRs.
+        assert!(!is_plausible_qq_qr_url(
+            "htxÀs://txz.qq.com/p?k=1HxKñf3FrÜQJ&zGIunÞC*dy6cieGo12m&f=1600001615"
+        ));
+        assert!(!is_plausible_qq_qr_url(
+            "https://txz.qq.com/p?k=short&f=1600001615"
+        ));
+        assert!(!is_plausible_qq_qr_url(
+            "https://example.com/?k=123456789012345678901234"
+        ));
+        assert!(is_plausible_qq_qr_url(
+            "https://txz.qq.com/p?k=-pq7AbCdefGhijKlmnoPQRstuVWXyzKNY&f=1600001615"
+        ));
+        assert!(is_plausible_qq_qr_url("https://im.qq.com/r/qrlogin-test"));
     }
 
     #[test]
