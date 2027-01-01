@@ -212,9 +212,19 @@ pub(super) async fn vendor_asset(headers: HeaderMap, AxumPath(path): AxumPath<St
 }
 
 const BRAND_AVATAR_PNG: &[u8] = include_bytes!("../../../web/brand/avatar.png");
+const BRAND_ICON_JPG: &[u8] = include_bytes!("../../../ICO.jpg");
+const FAVICON_ICO: &[u8] = include_bytes!("../../../web/favicon.ico");
 
 pub(super) async fn favicon(headers: HeaderMap) -> Response {
+    bytes_response(&headers, "image/x-icon", FAVICON_ICO)
+}
+
+pub(super) async fn brand_avatar(headers: HeaderMap) -> Response {
     bytes_response(&headers, "image/png", BRAND_AVATAR_PNG)
+}
+
+pub(super) async fn brand_avatar_jpg(headers: HeaderMap) -> Response {
+    bytes_response(&headers, "image/jpeg", BRAND_ICON_JPG)
 }
 
 mod vendor_assets {
@@ -416,6 +426,48 @@ mod tests {
         assert!(resolve_vendor("components/alert/alert.rs").is_none());
         assert!(resolve_vendor("tokens.css").is_some());
         assert!(resolve_vendor("foundations/reset.css").is_some());
+    }
+
+    #[tokio::test]
+    async fn brand_icons_serve_matching_bytes_and_content_types() {
+        let cases = [
+            (super::favicon(HeaderMap::new()).await, "image/x-icon"),
+            (super::brand_avatar(HeaderMap::new()).await, "image/png"),
+            (super::brand_avatar_jpg(HeaderMap::new()).await, "image/jpeg"),
+        ];
+        let mut bodies = Vec::new();
+        for (response, expected_type) in cases {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_type)
+            );
+            assert!(response.headers().contains_key(header::ETAG));
+            bodies.push(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            );
+        }
+        assert_eq!(&bodies[0][..4], &[0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(
+            &bodies[1][..8],
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+        assert_eq!(&bodies[2][..3], &[0xff, 0xd8, 0xff]);
+
+        // ETag revalidation still works for binary icons.
+        let first = super::favicon(HeaderMap::new()).await;
+        let etag = first.headers().get(header::ETAG).unwrap().clone();
+        let mut revalidate = HeaderMap::new();
+        revalidate.insert(header::IF_NONE_MATCH, etag);
+        assert_eq!(
+            super::favicon(revalidate).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
     }
 
     #[test]

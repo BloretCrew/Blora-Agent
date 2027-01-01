@@ -28,6 +28,11 @@ assert.deepEqual(
   fs.readFileSync(`${root}/web/brand/avatar.png`),
   'desktop and web brand icons must use the same image',
 );
+assert.deepEqual(
+  fs.readFileSync(`${root}/crates/blora-desktop/icons/icon.ico`),
+  fs.readFileSync(`${root}/web/favicon.ico`),
+  'desktop and web .ico favicons must use the same multi-size icon.ico',
+);
 
 const html = read('crates/blora-desktop/dist/index.html');
 assert.ok(!/正在连接|重新连接|启动后台服务|<script/i.test(html), 'bundled document must not be a connection status page');

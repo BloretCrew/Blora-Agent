@@ -121,8 +121,9 @@ pub(super) fn build(
             "/vendor/fluent-icons.css",
             get(assets::vendor_fluent_icons_css),
         )
-        .route("/brand/avatar.png", get(assets::favicon))
-        .route("/brand/avatar.jpg", get(assets::favicon))
+        .route("/brand/avatar.png", get(assets::brand_avatar))
+        .route("/brand/avatar.jpg", get(assets::brand_avatar_jpg))
+        .route("/ICO.jpg", get(assets::brand_avatar_jpg))
         .route("/favicon.ico", get(assets::favicon))
         .route("/auth/start", get(auth_api::passport_start))
         .route("/api/auth/url", get(auth_api::passport_url))
