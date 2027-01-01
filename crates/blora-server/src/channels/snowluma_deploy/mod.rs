@@ -166,7 +166,17 @@ impl SnowLumaDeployManager {
             {
                 let ok = tokio::task::spawn_blocking({
                     let sup = me.supervisor.clone();
-                    move || sup.start().is_ok()
+                    move || {
+                        // If an orphan SnowLuma from a previous daemon is still running,
+                        // restart it so this supervisor owns its child handle, Xvfb
+                        // display and managed QQ preload consistently.
+                        let res = if sup.is_running() {
+                            sup.restart()
+                        } else {
+                            sup.start()
+                        };
+                        res.is_ok()
+                    }
                 })
                 .await
                 .unwrap_or(false);
@@ -1016,6 +1026,10 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
             post(configure_channel_handler),
         )
         .route("/api/snowluma/deploy/test", post(test_handler))
+        .route(
+            "/api/snowluma/deploy/refresh-qq-qr",
+            post(refresh_qq_qr_handler),
+        )
         .layer(Extension(manager))
 }
 
@@ -1030,7 +1044,9 @@ fn ok_json(value: Value) -> axum::response::Response {
 async fn status_handler(
     Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
 ) -> axum::response::Response {
-    ok_json(mgr.status_json())
+    tokio::task::spawn_blocking(move || ok_json(mgr.status_json()))
+        .await
+        .unwrap_or_else(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize, Default)]
@@ -1226,6 +1242,14 @@ async fn test_handler(
     Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
 ) -> axum::response::Response {
     ok_json(mgr.test_connection().await)
+}
+
+async fn refresh_qq_qr_handler(
+    Extension(mgr): Extension<Arc<SnowLumaDeployManager>>,
+) -> axum::response::Response {
+    let sup = mgr.supervisor.clone();
+    let _ = tokio::task::spawn_blocking(move || sup.refresh_qq_qr()).await;
+    ok_json(mgr.status_json())
 }
 
 #[allow(dead_code)]

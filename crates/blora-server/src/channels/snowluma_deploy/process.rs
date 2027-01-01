@@ -678,6 +678,10 @@ impl ProcessSupervisor {
         self.qq_runtime.status_snapshot()
     }
 
+    pub(crate) fn refresh_qq_qr(&self) {
+        self.qq_runtime.refresh_qr();
+    }
+
     pub(crate) fn auto_login_url(&self) -> Option<String> {
         let state = self.state_snapshot();
         if state.method != "native" || !self.is_running() {

@@ -1254,8 +1254,18 @@ pub(crate) fn handle_deploy_key(
             }
             _ if plain_char(key, 'r') => {
                 settings.channels.sl_wizard.last_poll = None;
-                settings.channels.status = "正在刷新 QQ 登录二维码…".to_owned();
+                settings.channels.status = "正在点击 QQ 刷新按钮并读取新二维码…".to_owned();
                 *status = settings.channels.status.clone();
+                let client_opt = client.filter(|c| c.supports("channels.manage")).cloned();
+                if let Some(c) = client_opt {
+                    let c2 = c.clone();
+                    spawn_job(&mut settings.channels, &c, JobKey::Deploy, move |_| {
+                        JobOutcome::DeployStatus(
+                            c2.snowluma_deploy_action("refresh-qq-qr", &serde_json::json!({}))
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
             }
             _ if plain_char(key, 'o') => {
                 execute_action(settings, SlAction::OpenWebui, client, status);
@@ -1481,6 +1491,18 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                 dialog.deploy_status = value.clone();
                 if dialog.sl_wizard.panel_mode && dialog.sl_wizard.cursor >= rows(dialog).len() {
                     dialog.sl_wizard.cursor = rows(dialog).len().saturating_sub(1);
+                }
+                if dialog.sl_wizard.show_full_qr {
+                    let has_qr = value
+                        .pointer("/qqRuntime/qrLoginUrl")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    dialog.status = if has_qr {
+                        "当前二维码已就绪（过期会自动续码，按 r 重新读取）".to_owned()
+                    } else {
+                        "二维码暂未就绪（QQ 可能正在重绘），可再按 r 刷新或按 o 打开 WebUI"
+                            .to_owned()
+                    };
                 }
             }
             true

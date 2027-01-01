@@ -123,6 +123,7 @@ struct QqRuntimeState {
     last_qr_url: Option<String>,
     last_qr_checked: Option<Instant>,
     qr_miss_count: u32,
+    last_qr_click: Option<Instant>,
 }
 
 impl QqRuntime {
@@ -143,6 +144,7 @@ impl QqRuntime {
                 last_qr_url: None,
                 last_qr_checked: None,
                 qr_miss_count: 0,
+                last_qr_click: None,
             }),
         }
     }
@@ -316,12 +318,27 @@ impl QqRuntime {
                 st.last_qr_url = Some(url);
                 st.qr_miss_count = 0;
             } else {
-                // Clear stale/expired QR URLs once the login QR leaves the screen
-                // (e.g. after login or when QQ replaces it with a refresh prompt).
+                // Clear stale/expired QR URLs once the QR leaves the screen
+                // (e.g. QQ shows an expired overlay after a minute or two).
                 st.qr_miss_count = st.qr_miss_count.saturating_add(1);
-                if st.qr_miss_count >= 6 {
+                if st.qr_miss_count >= 3 {
                     st.last_qr_url = None;
                 }
+            }
+
+            // QQ Linux shows a refresh mask over an expired QR; a synthetic click on
+            // the QR center asks QQ for a fresh code without restarting. Keep clicks
+            // gentle (>=30s apart, only after sustained misses) to avoid QQ rate limits.
+            if st.qr_miss_count >= 3
+                && st
+                    .last_qr_click
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && click_login_qr_center(&display)
+            {
+                st.last_qr_click = Some(Instant::now());
+                st.qr_miss_count = 0;
+                // Allow QQ ~2s to fetch and redraw the new QR before re-reading.
+                st.last_qr_checked = Some(Instant::now() + Duration::from_secs(2));
             }
         }
         serde_json::json!({
@@ -333,6 +350,35 @@ impl QqRuntime {
             "qrLoginUrl": st.last_qr_url,
             "lastError": st.last_error,
         })
+    }
+
+    pub(crate) fn refresh_qr(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Debounce rapid repeated r presses so QQ is not rate-limited.
+        if st
+            .last_qr_click
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            st.last_qr_checked = None;
+            return true;
+        }
+        let display = {
+            st.last_qr_url = None;
+            st.qr_miss_count = 0;
+            if st.display.is_empty() {
+                ":91".to_owned()
+            } else {
+                st.display.clone()
+            }
+        };
+        drop(st);
+        let clicked = click_login_qr_center(&display);
+        // Give QQ time to redraw the new QR, then force the next status snapshot to re-read.
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_qr_checked = None;
+        st.last_qr_click = Some(Instant::now());
+        clicked
     }
 
     pub(crate) fn note_error(&self, err: &str) {
@@ -354,6 +400,129 @@ impl QqRuntime {
 
 fn xvfb_args() -> &'static [&'static str] {
     &["-screen", "0", "1280x800x24", "-nolisten", "tcp"]
+}
+
+#[cfg(target_os = "linux")]
+const QT_CLICK_PY: &str = r#"import ctypes, sys, time
+x11 = ctypes.CDLL('libX11.so.6')
+xtst = ctypes.CDLL('libXtst.so.6')
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+x11.XFlush.argtypes = [ctypes.c_void_p]
+xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+d = x11.XOpenDisplay(sys.argv[1].encode())
+if not d:
+    sys.exit(2)
+x, y = int(sys.argv[2]), int(sys.argv[3])
+xtst.XTestFakeMotionEvent(d, -1, x, y, 0)
+x11.XFlush(d)
+time.sleep(0.08)
+xtst.XTestFakeButtonEvent(d, 1, 1, 0)
+time.sleep(0.04)
+xtst.XTestFakeButtonEvent(d, 1, 0, 0)
+x11.XFlush(d)
+x11.XCloseDisplay(d)
+"#;
+
+#[cfg(target_os = "linux")]
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn click_login_qr_center(display: &str) -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, MapState};
+
+    let Ok((conn, screen_num)) = x11rb::connect(Some(display)) else {
+        return false;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    // Locate the topmost visible login-sized window (QQ login dialog ~320x460);
+    // avoid blind clicks on the root center once QQ's main window is open.
+    let mut target: Option<(i16, i16)> = None;
+    if let Some(reply) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
+        for win in reply.children.into_iter().rev() {
+            let Some(attrs) = conn
+                .get_window_attributes(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Some(geom) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            if !(180..=650).contains(&geom.width) || !(300..=720).contains(&geom.height) {
+                continue;
+            }
+            if let Some(tr) = conn
+                .translate_coordinates(win, root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                let cx = tr.dst_x.saturating_add((geom.width / 2) as i16);
+                let cy = tr
+                    .dst_y
+                    .saturating_add((u32::from(geom.height) * 468 / 1000) as i16);
+                target = Some((cx, cy));
+                break;
+            }
+        }
+    }
+    drop(conn);
+    let Some((cx, cy)) = target else {
+        return false;
+    };
+
+    // Use proven libX11/libXtst sequence via python3 ctypes (or xdotool fallback).
+    // Never block longer than a few seconds if X server misbehaves.
+    let mut py = Command::new("python3");
+    py.args(["-c", QT_CLICK_PY, display, &cx.to_string(), &cy.to_string()]);
+    if run_with_timeout(&mut py, Duration::from_secs(4)) {
+        return true;
+    }
+    let mut xd = Command::new("xdotool");
+    xd.env("DISPLAY", display).args([
+        "mousemove",
+        "--",
+        &cx.to_string(),
+        &cy.to_string(),
+        "click",
+        "1",
+    ]);
+    run_with_timeout(&mut xd, Duration::from_secs(3))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn click_login_qr_center(_display: &str) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -713,6 +882,11 @@ fn decode_qr_from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_login_qr_center_handles_missing_display_gracefully() {
+        assert!(!click_login_qr_center(":198"));
+    }
 
     #[test]
     fn xvfb_args_include_screen_number_zero() {

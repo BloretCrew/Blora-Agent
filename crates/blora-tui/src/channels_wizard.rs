@@ -1766,10 +1766,14 @@ fn apply_job_result(
                 }
             }
         }
-        JobOutcome::DeployStatus(_)
-        | JobOutcome::DeployJob { .. }
-        | JobOutcome::DeployLogs(_)
-        | JobOutcome::DeployTest(_) => {
+        JobOutcome::DeployStatus(_) => {
+            let changed = crate::snowluma_wizard::apply_job_outcome(dialog, &job.outcome);
+            if dialog.sl_wizard.show_full_qr {
+                service.status = Some(dialog.status.clone());
+            }
+            service.changed |= changed;
+        }
+        JobOutcome::DeployJob { .. } | JobOutcome::DeployLogs(_) | JobOutcome::DeployTest(_) => {
             let changed = crate::snowluma_wizard::apply_job_outcome(dialog, &job.outcome);
             service.changed |= changed;
         }
