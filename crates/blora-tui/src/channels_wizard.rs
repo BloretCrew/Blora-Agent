@@ -1362,7 +1362,7 @@ impl ChannelsState {
         self.group_cursor = self
             .group_cursor
             .min(self.groups.approved.len().saturating_sub(1));
-        self.group_field = self.group_field.min(GROUP_FIELD_COUNT.saturating_sub(1));
+        self.group_field = self.group_field.min(GROUP_ROW_COUNT.saturating_sub(1));
     }
 
     pub(crate) fn request_list_refresh(&mut self) {
@@ -1410,6 +1410,20 @@ impl ChannelsState {
 }
 
 pub(crate) const GROUP_FIELD_COUNT: usize = 11;
+/// 群聊页可选行数：第 0 行是「当前群聊」选择器，第 1..=11 行对应 0..11 号配置字段。
+pub(crate) const GROUP_ROW_COUNT: usize = GROUP_FIELD_COUNT + 1;
+
+pub(crate) const fn group_row_for_field(field: usize) -> usize {
+    field + 1
+}
+
+pub(crate) const fn group_field_for_row(row: usize) -> Option<usize> {
+    if row == 0 || row > GROUP_FIELD_COUNT {
+        None
+    } else {
+        Some(row - 1)
+    }
+}
 
 fn screen_menu_len(dialog: &ChannelsState) -> usize {
     match dialog.screen {
@@ -2564,35 +2578,69 @@ fn handle_group_key(
             dialog.group_field = dialog.group_field.saturating_sub(1);
         }
         KeyCode::Down => {
-            dialog.group_field = (dialog.group_field + 1).min(GROUP_FIELD_COUNT - 1);
+            dialog.group_field = (dialog.group_field + 1).min(GROUP_ROW_COUNT - 1);
         }
         KeyCode::Left | KeyCode::Right => {
             let forward = key.code == KeyCode::Right;
-            if dialog.groups.approved.is_empty() {
+            if dialog.group_field == 0 {
+                switch_group(dialog, client, forward);
+                status.clone_from(&dialog.status);
                 return ChannelsInputOutcome::Consumed;
             }
-            let max = dialog.groups.approved.len().saturating_sub(1);
-            dialog.group_cursor = if forward {
-                dialog.group_cursor.saturating_add(1).min(max)
-            } else {
-                dialog.group_cursor.saturating_sub(1)
+            let Some(field) = group_field_for_row(dialog.group_field) else {
+                return ChannelsInputOutcome::Consumed;
             };
-            dialog.group_timeline.clear();
-            dialog.group_logs.clear();
-            spawn_group_refresh(dialog, client);
-        }
-        KeyCode::Enter => {
             let Some(group) = dialog.selected_group().cloned() else {
                 dialog.status = "暂无已批准群聊".to_owned();
                 return ChannelsInputOutcome::Consumed;
             };
-            match dialog.group_field {
+            match field {
                 0 => {
-                    let next = match group.group_mode.as_str() {
-                        "mention" => "observe",
-                        "observe" => "proactive",
-                        _ => "mention",
-                    };
+                    let next = cycle_group_mode(&group.group_mode, forward);
+                    submit_group_patch(
+                        dialog,
+                        client,
+                        group.channel_id.clone(),
+                        group.group_id.clone(),
+                        GroupSettingsPatch {
+                            group_mode: Some(next.to_owned()),
+                            ..GroupSettingsPatch::default()
+                        },
+                    );
+                }
+                6 => {
+                    if group.allow_at_all != forward {
+                        submit_group_patch(
+                            dialog,
+                            client,
+                            group.channel_id.clone(),
+                            group.group_id.clone(),
+                            GroupSettingsPatch {
+                                allow_at_all: Some(forward),
+                                ..GroupSettingsPatch::default()
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        KeyCode::Enter => {
+            if dialog.group_field == 0 {
+                switch_group(dialog, client, true);
+                status.clone_from(&dialog.status);
+                return ChannelsInputOutcome::Consumed;
+            }
+            let Some(field) = group_field_for_row(dialog.group_field) else {
+                return ChannelsInputOutcome::Consumed;
+            };
+            let Some(group) = dialog.selected_group().cloned() else {
+                dialog.status = "暂无已批准群聊".to_owned();
+                return ChannelsInputOutcome::Consumed;
+            };
+            match field {
+                0 => {
+                    let next = cycle_group_mode(&group.group_mode, true);
                     submit_group_patch(
                         dialog,
                         client,
@@ -2660,6 +2708,36 @@ fn handle_group_key(
     }
     status.clone_from(&dialog.status);
     ChannelsInputOutcome::Consumed
+}
+
+fn switch_group(dialog: &mut ChannelsState, client: Option<&DaemonClient>, forward: bool) {
+    let len = dialog.groups.approved.len();
+    if len == 0 {
+        dialog.status = "暂无已批准群聊".to_owned();
+        return;
+    }
+    let current = dialog.group_cursor.min(len - 1);
+    dialog.group_cursor = if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    };
+    dialog.group_timeline.clear();
+    dialog.group_logs.clear();
+    spawn_group_refresh(dialog, client);
+}
+
+fn cycle_group_mode(current: &str, forward: bool) -> &'static str {
+    const MODES: [&str; 3] = ["mention", "observe", "proactive"];
+    let Some(index) = MODES.iter().position(|mode| *mode == current) else {
+        return "mention";
+    };
+    let next = if forward {
+        (index + 1) % MODES.len()
+    } else {
+        (index + MODES.len() - 1) % MODES.len()
+    };
+    MODES[next]
 }
 
 pub(crate) fn group_field_value(group: &GroupAuthView, field: usize) -> String {
@@ -3406,7 +3484,7 @@ pub(crate) fn handle_channels_pointer(
         (ChannelsRow::GroupField(index), _)
             if group_page || dialog.screen == ChannelsScreen::Group =>
         {
-            dialog.group_field = index.min(GROUP_FIELD_COUNT - 1);
+            dialog.group_field = index.min(GROUP_ROW_COUNT - 1);
         }
         (ChannelsRow::Item(index), ChannelsScreen::List) => {
             if index < dialog.items.len() {
@@ -3682,7 +3760,7 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
             "直接点击权限按钮即可切换 · ↑↓ 选择 · Enter 批准为所有人可用 · Esc 返回"
         }
         ChannelsScreen::Group => {
-            "←→ 切换群 · ↑↓ 字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Esc 返回"
+            "↑↓ 选行 · ←→ 切换/调整 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Esc 返回"
         }
     }
 }
@@ -3695,7 +3773,10 @@ pub(crate) fn group_hint(settings: &SettingsDialog) -> &'static str {
     if !(dialog.group_online || dialog.qq_online()) {
         return "QQ 渠道未在线 · 请先在渠道分页连接 QQ 机器人 · Tab 切页";
     }
-    "←→ 切换群 · ↑↓ 选字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Tab 切页"
+    if dialog.group_field == 0 {
+        return "↑↓ 选行 · ←→ 切换群聊 · Enter 下一个群 · r 刷新 · c 清空时间线 · Tab 切页";
+    }
+    "↑↓ 选行 · ←→ 调整/切换 · Enter 编辑/切换 · r 刷新 · c 清空时间线 · Tab 切页"
 }
 
 #[cfg(test)]
@@ -3894,7 +3975,7 @@ mod tests {
             ..GroupAuthView::default()
         }];
         let group_text = render_channels(&settings, 0);
-        assert!(group_text.contains("平台权限（QQ群内）"), "{group_text}");
+        assert!(group_text.contains("平台权限"), "{group_text}");
         assert!(group_text.contains("群聊全量消息"), "{group_text}");
     }
 
@@ -4795,7 +4876,8 @@ mod tests {
         });
 
         let text = render_channels(&settings, 0);
-        assert!(text.contains("群聊监控·QQ在线"), "{text}");
+        assert!(text.contains("QQ在线"), "{text}");
+        assert!(text.contains("当前群聊"), "{text}");
         assert!(text.contains("G1"));
         assert!(text.contains("主动模式"));
         assert!(text.contains("时间线消息"));
@@ -4804,6 +4886,9 @@ mod tests {
         let mut status = String::new();
         handle_channels_key(&mut settings, key(KeyCode::Down), None, &mut status);
         assert_eq!(settings.channels.group_field, 1);
+        // 第 1 行是群模式字段，Enter 会循环切换模式；再下移到「最小发言间隔」字段再编辑。
+        handle_channels_key(&mut settings, key(KeyCode::Down), None, &mut status);
+        assert_eq!(settings.channels.group_field, 2);
         handle_channels_key(&mut settings, key(KeyCode::Enter), None, &mut status);
         assert_eq!(
             settings.channels.group_edit.as_ref().map(|(f, _)| *f),

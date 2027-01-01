@@ -530,6 +530,13 @@ fn click_login_qr_center(display: &str) -> bool {
     use x11rb::protocol::xproto::{ConnectionExt, MapState};
 
     focus_login_window(display);
+    // QQ 记住账号后会直接显示头像 + 蓝色「登录」按钮的一键登录页，而不是二维码。
+    // 此时优先点击该按钮，否则状态一直读不到二维码（面板卡在「二维码暂未显示」）。
+    if let Some((w, h, rgb)) = x11_capture_rgb(display)
+        && let Some((cx, cy)) = login_button_center_from_rgb(w, h, &rgb)
+    {
+        return click_at(display, cx, cy);
+    }
     let Ok((conn, screen_num)) = x11rb::connect(Some(display)) else {
         return false;
     };
@@ -573,7 +580,55 @@ fn click_login_qr_center(display: &str) -> bool {
     let Some((cx, cy)) = target else {
         return false;
     };
+    click_at(display, cx, cy)
+}
 
+/// 在屏幕截图中查找 QQ 一键登录页的蓝色「登录」按钮（宽条形，约 rgb(0, 153, 255)），
+/// 返回其屏幕中心坐标。
+#[cfg(target_os = "linux")]
+fn login_button_center_from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<(i16, i16)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) {
+        return None;
+    }
+    let is_blue = |x: usize, y: usize| -> bool {
+        let i = (y * w + x) * 3;
+        let (r, g, b) = (rgb[i], rgb[i + 1], rgb[i + 2]);
+        r <= 70 && (110..=200).contains(&g) && b >= 210
+    };
+    let mut box_x0: Option<usize> = None;
+    let mut box_x1 = 0usize;
+    let mut box_y0 = usize::MAX;
+    let mut box_y1 = 0usize;
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if !is_blue(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && is_blue(x, y) {
+                x += 1;
+            }
+            if x - start >= 80 {
+                box_x0 = Some(box_x0.map_or(start, |v| v.min(start)));
+                box_x1 = box_x1.max(x - 1);
+                box_y0 = box_y0.min(y);
+                box_y1 = box_y1.max(y);
+            }
+        }
+    }
+    let x0 = box_x0?;
+    if box_y1.saturating_sub(box_y0) + 1 < 12 {
+        return None;
+    }
+    Some((((x0 + box_x1) / 2) as i16, ((box_y0 + box_y1) / 2) as i16))
+}
+
+#[cfg(target_os = "linux")]
+fn click_at(display: &str, cx: i16, cy: i16) -> bool {
     // Use proven libX11/libXtst sequence via python3 ctypes (or xdotool fallback).
     // Never block longer than a few seconds if X server misbehaves.
     let mut py = Command::new("python3");
@@ -1203,5 +1258,23 @@ mod tests {
             decode_qr_from_rgb((side * scale) as u32, (side * scale) as u32, &rgb).as_deref(),
             Some(text)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quick_login_button_is_detected_from_rgb_frame() {
+        let (w, h) = (1280u32, 800u32);
+        let mut rgb = vec![242u8; (w * h * 3) as usize];
+        for y in 488..520 {
+            for x in 512..768 {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = 0;
+                rgb[i + 1] = 153;
+                rgb[i + 2] = 255;
+            }
+        }
+        assert_eq!(login_button_center_from_rgb(w, h, &rgb), Some((639, 503)));
+        let blank = vec![240u8; (w * h * 3) as usize];
+        assert_eq!(login_button_center_from_rgb(w, h, &blank), None);
     }
 }

@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
+use super::settings_page::{Control, Item, RowModel, StatusTone, render_settings_items};
 use super::{HitMap, catalog_window_offset, ellipsize, spinner};
 
 const ADD_PLATFORM_LABELS: [&str; 6] = [
@@ -1045,7 +1046,7 @@ fn render_sl_full_qq_qr(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         let msg = if managed {
-            format!("{spin} 二维码暂未显示（QQ 启动中或已扫码登录）")
+            format!("{spin} 二维码暂未显示（QQ 启动中，或已记住账号可一键登录）")
         } else {
             format!("{spin} 正在等待 QQ 生成登录二维码…")
         };
@@ -2836,257 +2837,342 @@ pub(crate) fn render_group_settings(
     tick: u64,
     hits: &mut HitMap,
 ) {
-    if area.height < 2 || area.width < 10 {
+    if area.height == 0 || area.width < 8 {
         return;
     }
     let online = channels.group_online || channels.qq_online();
-    let mut y = area.y;
-    let title = if online {
-        let busy = if channels.busy {
-            format!(" · {}", spinner(tick))
-        } else {
-            String::new()
-        };
-        format!("群聊监控 · QQ 在线{busy}")
-    } else {
-        "群聊监控 · QQ 未在线".to_owned()
-    };
-    frame.render_widget(
-        Paragraph::new(ellipsize(&title, usize::from(area.width)))
-            .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-        Rect::new(area.x, y, area.width, 1),
-    );
-    y += 1;
     if !online {
-        if y < area.bottom() {
-            frame.render_widget(
-                Paragraph::new(ellipsize(
-                    "QQ 渠道未在线：请先在「渠道」分页连接 QQ 机器人；在线后此处显示群聊监控与配置。",
-                    usize::from(area.width),
-                ))
-                .style(theme.mute()),
-                Rect::new(area.x, y, area.width, 1),
-            );
-        }
+        let items = vec![Item::Note(
+            "QQ 渠道未在线：请先在「渠道」分页连接 QQ 机器人；在线后此处显示群聊监控与配置。"
+                .to_owned(),
+        )];
+        render_settings_items(frame, area, &items, None, pointer, theme, |_, _| {});
         return;
-    }
-    if y < area.bottom() {
-        frame.render_widget(
-            Paragraph::new(ellipsize(
-                "诊断：若群内非 @ 消息未出现在时间线，请在 QQ 开放平台开通群聊全量消息权限（GROUP_MESSAGE_CREATE）。",
-                usize::from(area.width),
-            ))
-            .style(theme.mute()),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
     }
     let approved = &channels.groups.approved;
     if approved.is_empty() {
-        if y < area.bottom() {
-            frame.render_widget(
-                Paragraph::new(ellipsize(
-                    &format!(
-                        "暂无已批准群聊（待批准 {} 个）；请先在「群聊授权」中批准群。",
-                        channels.groups.pending.len()
-                    ),
-                    usize::from(area.width),
-                ))
-                .style(theme.mute()),
-                Rect::new(area.x, y, area.width, 1),
-            );
-        }
-        return;
-    }
-    if y < area.bottom() {
-        let intro = format!(
-            "已批准群聊 {} 个（待批准 {} 个）· ←→ 切换群 · ↑↓ 选字段 · Enter 编辑/切换 · r 刷新 · c 清空时间线",
-            approved.len(),
+        let items = vec![Item::Note(format!(
+            "暂无已批准群聊（待批准 {} 个）；请先在「群聊授权」中批准群。",
             channels.groups.pending.len()
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&intro, usize::from(area.width))).style(theme.mute()),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
-    }
-    let group_rows = approved.len().min(4) as u16;
-    let offset = catalog_window_offset(channels.group_cursor, group_rows as usize, approved.len());
-    for idx in offset..approved.len().min(offset + group_rows as usize) {
-        if y >= area.bottom() {
-            break;
-        }
-        let g = &approved[idx];
-        let selected = idx == channels.group_cursor;
-        let rect = Rect::new(area.x, y, area.width, 1);
-        if selected {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(theme.bg_select)),
-                rect,
-            );
-        }
-        let line = format!(
-            "{} {}（{}） · {} · {}",
-            if selected { "▸" } else { " " },
-            g.group_id,
-            g.channel_id,
-            g.group_mode_label(),
-            g.mode_label()
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
-            rect,
-        );
-        hits.settings_channel_rows
-            .push((rect, ChannelsRow::GroupItem(idx)));
-        y += 1;
+        ))];
+        render_settings_items(frame, area, &items, None, pointer, theme, |_, _| {});
+        return;
     }
     let Some(group) = channels.selected_group() else {
         return;
     };
+    let selected_row = channels
+        .group_field
+        .min(crate::channels_wizard::GROUP_ROW_COUNT - 1);
+    let editing_field = channels.group_edit.as_ref().map(|(field, _)| *field);
+    let edit_buffer = channels
+        .group_edit
+        .as_ref()
+        .map(|(_, buffer)| buffer.clone())
+        .unwrap_or_default();
+    let row_for = |field: usize, label: &str, display: String| -> Item {
+        let row_index = crate::channels_wizard::group_row_for_field(field);
+        let (value, control) = if editing_field == Some(field) {
+            (
+                format!("{edit_buffer}▏"),
+                Control::Action {
+                    label: "保存".to_owned(),
+                    danger: false,
+                    armed: false,
+                },
+            )
+        } else {
+            (
+                display,
+                Control::Action {
+                    label: "修改".to_owned(),
+                    danger: false,
+                    armed: false,
+                },
+            )
+        };
+        Item::Row(RowModel::new(row_index, label, value, control))
+    };
+
+    let mut items: Vec<Item> = Vec::new();
+    items.push(Item::Section("群聊"));
+    items.push(Item::Row(RowModel::new(
+        0,
+        "当前群聊",
+        format!(
+            "{} · 群 {}",
+            group.channel_id,
+            short_group_id(&group.group_id)
+        ),
+        Control::Cycle {
+            swatches: Vec::new(),
+        },
+    )));
+    let mode_index = match group.group_mode.as_str() {
+        "mention" => 0usize,
+        "observe" => 1,
+        "proactive" => 2,
+        _ => 0,
+    };
+    items.push(Item::Row(RowModel::new(
+        crate::channels_wizard::group_row_for_field(0),
+        "群模式",
+        group.group_mode_label(),
+        Control::Segmented {
+            options: vec![
+                "仅 @ 模式".to_owned(),
+                "观察模式".to_owned(),
+                "主动模式".to_owned(),
+            ],
+            selected: Some(mode_index),
+        },
+    )));
+    items.push(Item::Row(RowModel::new(
+        crate::channels_wizard::group_row_for_field(6),
+        "允许 @全体成员",
+        if group.allow_at_all {
+            "允许"
+        } else {
+            "禁止"
+        }
+        .to_owned(),
+        Control::Toggle {
+            on: group.allow_at_all,
+        },
+    )));
+    let mode_note = if channels.busy || channels.loading {
+        format!("{} 正在同步群聊数据…", spinner(tick))
+    } else {
+        let mut note = match group.group_mode.as_str() {
+            "observe" => "观察模式：记录群消息到时间线，不主动发言".to_owned(),
+            "proactive" => "主动模式：记录时间线，并可按唤醒规则主动发言".to_owned(),
+            _ => "仅 @ 模式：只有 @机器人 的消息会触发回复".to_owned(),
+        };
+        if !channels.groups.pending.is_empty() {
+            note.push_str(&format!(
+                " · 待批准 {} 个（在「群聊授权」处理）",
+                channels.groups.pending.len()
+            ));
+        }
+        note
+    };
+    items.push(Item::Note(mode_note));
+
+    items.push(Item::Section("主动发言"));
+    items.push(row_for(
+        1,
+        "最小发言间隔",
+        format!("{} 秒", group.proactive_min_interval_secs),
+    ));
+    items.push(row_for(
+        2,
+        "每小时最多发言",
+        format!("{} 次", group.proactive_max_per_hour),
+    ));
+    let quiet = group
+        .quiet_hours
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "未设置".to_owned());
+    items.push(row_for(3, "免打扰时段", quiet));
+    let patrol = if group.patrol_interval_secs == 0 {
+        "关闭".to_owned()
+    } else {
+        format!("{} 秒", group.patrol_interval_secs)
+    };
+    items.push(row_for(9, "定时巡场间隔", patrol));
+    let sample = if group.wake_sample_probability > 0.0 {
+        format!("{:.2}", group.wake_sample_probability)
+    } else {
+        "0.00（关闭）".to_owned()
+    };
+    items.push(row_for(10, "随机抽样概率", sample));
+    items.push(Item::Note(if group.group_mode == "proactive" {
+        "主动发言受最小间隔、每小时上限与免打扰时段约束".to_owned()
+    } else {
+        format!(
+            "以上设置仅在「主动」模式下生效（当前为{}）",
+            group.group_mode_label()
+        )
+    }));
+
+    items.push(Item::Section("唤醒与判定"));
+    let join_list = |list: &[String]| {
+        let joined = list
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+        if joined.is_empty() {
+            "未设置".to_owned()
+        } else {
+            joined
+        }
+    };
+    items.push(row_for(4, "唤醒关键词", join_list(&group.wake_keywords)));
+    items.push(row_for(5, "唤醒别名", join_list(&group.wake_aliases)));
+    let classifier_default = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "渠道默认".to_owned())
+    };
+    items.push(row_for(
+        7,
+        "判定模型供应商",
+        classifier_default(&group.wake_classifier_provider),
+    ));
+    items.push(row_for(
+        8,
+        "判定模型名称",
+        classifier_default(&group.wake_classifier_model),
+    ));
+    items.push(Item::Note(
+        "命中关键词/别名、抽样或巡场后，由判定模型决定是否发言；留空时沿用渠道默认配置".to_owned(),
+    ));
+
     let group_perms = channels.group_permissions_for(&group.channel_id, &group.group_id);
-    if !group_perms.is_empty() && y < area.bottom() {
-        frame.render_widget(
-            Paragraph::new(ellipsize("平台权限（QQ 群内）", usize::from(area.width)))
-                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
+    if !group_perms.is_empty() {
+        items.push(Item::Section("平台权限"));
         let admin_prefix = "qq.group.admin.";
-        for perm in group_perms
+        for (index, perm) in group_perms
             .iter()
             .filter(|perm| !perm.id.starts_with(admin_prefix))
+            .enumerate()
         {
-            if y >= area.bottom() {
-                break;
-            }
-            let (icon, style, status_text) = permission_badge(perm.status, theme);
-            let detail = perm.detail.as_deref().unwrap_or("");
-            let text = if detail.is_empty() {
-                format!("  {icon} {}（{status_text}）", perm.label)
-            } else {
-                format!("  {icon} {}：{detail}（{status_text}）", perm.label)
+            let (_, _, status_text) = permission_badge(perm.status, theme);
+            let tone = match perm.status {
+                ChannelPermissionStatus::Available => StatusTone::Good,
+                ChannelPermissionStatus::Unavailable => StatusTone::Bad,
+                ChannelPermissionStatus::Unknown => StatusTone::Warn,
+                ChannelPermissionStatus::Disabled => StatusTone::Mute,
             };
-            frame.render_widget(
-                Paragraph::new(ellipsize(&text, usize::from(area.width))).style(style),
-                Rect::new(area.x, y, area.width, 1),
-            );
-            y += 1;
+            let detail = perm.detail.as_deref().unwrap_or("");
+            let label = if detail.is_empty() {
+                perm.label.clone()
+            } else {
+                format!("{}（{}）", perm.label, detail)
+            };
+            items.push(Item::Row(RowModel::new(
+                100 + index,
+                label,
+                status_text,
+                Control::Status { tone },
+            )));
         }
         let admin_perms: Vec<&ChannelPermissionInfo> = group_perms
             .iter()
             .filter(|perm| perm.id.starts_with(admin_prefix))
             .collect();
-        if !admin_perms.is_empty() && y < area.bottom() {
-            let mut text = String::from("  管理员权限：");
-            for (idx, perm) in admin_perms.iter().enumerate() {
-                if idx > 0 {
-                    text.push_str(" · ");
-                }
-                let (icon, _, status_text) = permission_badge(perm.status, theme);
-                text.push_str(&format!("{} {}({status_text})", perm.label, icon));
-            }
-            frame.render_widget(
-                Paragraph::new(ellipsize(&text, usize::from(area.width))).style(theme.base()),
-                Rect::new(area.x, y, area.width, 1),
-            );
-            y += 1;
-        }
-        if y < area.bottom() {
-            y += 1;
+        if !admin_perms.is_empty() {
+            let summary = admin_perms
+                .iter()
+                .map(|perm| {
+                    let (icon, _, status_text) = permission_badge(perm.status, theme);
+                    format!("{} {}（{status_text}）", perm.label, icon)
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            items.push(Item::Note(format!("管理员权限：{summary}")));
         }
     }
-    let labels = [
-        "群模式",
-        "主动发言最小间隔（秒）",
-        "每小时最多主动发言",
-        "免打扰时段",
-        "唤醒关键词",
-        "唤醒别名",
-        "允许 @全体成员",
-        "判定模型供应商",
-        "判定模型名称",
-        "定时巡场间隔（秒）",
-        "随机抽样概率（0-1）",
-    ];
-    for (field, label) in labels.iter().enumerate() {
-        if y >= area.bottom() {
-            break;
-        }
-        let selected = field == channels.group_field;
-        let rect = Rect::new(area.x, y, area.width, 1);
-        if selected {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(theme.bg_select)),
-                rect,
-            );
-        }
-        let value = if let Some((edit_field, buffer)) = &channels.group_edit
-            && *edit_field == field
-        {
-            format!("{buffer}▏")
-        } else if field == 0 {
-            format!("{}（{}）", group.group_mode_label(), group.group_mode)
-        } else if field == 6 {
-            if group.allow_at_all {
-                "允许".to_owned()
-            } else {
-                "禁止".to_owned()
-            }
-        } else {
-            let raw = crate::channels_wizard::group_field_value(group, field);
-            if raw.trim().is_empty() {
-                "（空）".to_owned()
-            } else {
-                raw
-            }
-        };
-        let line = format!(
-            "{} {:<22} {}",
-            if selected { "▸" } else { " " },
-            label,
-            value
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
-            rect,
-        );
-        hits.settings_channel_rows
-            .push((rect, ChannelsRow::GroupField(field)));
-        y += 1;
+    if group.platform == blora_types::channels::PLATFORM_QQ {
+        items.push(Item::Note(
+            "官方 QQ 机器人需在 QQ 开放平台开通群聊全量消息权限（GROUP_MESSAGE_CREATE），否则非 @ 消息不会进入时间线"
+                .to_owned(),
+        ));
     }
-    if y < area.bottom() {
-        y += 1;
-    }
-    if y < area.bottom() {
-        let header = format!(
-            "持久化时间线（{} 条，显示最近）",
-            channels.group_timeline.len()
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&header, usize::from(area.width)))
-                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
-    }
-    let logs_space = area.bottom().saturating_sub(y).min(4);
-    let timeline_space = area.bottom().saturating_sub(y).saturating_sub(logs_space);
+
     let timeline = &channels.group_timeline;
+    let logs = &channels.group_logs;
+    let timeline_slots = if timeline.is_empty() {
+        1usize
+    } else {
+        timeline.len().min(2)
+    };
+    let log_slots = if logs.is_empty() {
+        1usize
+    } else {
+        logs.len().min(2)
+    };
+    let footer_height = if area.height >= 14 {
+        ((2 + timeline_slots + log_slots).min(6) as u16).min(area.height.saturating_sub(8))
+    } else {
+        0
+    };
+    let config_area = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(footer_height),
+    );
+    render_settings_items(
+        frame,
+        config_area,
+        &items,
+        Some(selected_row),
+        pointer,
+        theme,
+        |rect, row| {
+            if row < crate::channels_wizard::GROUP_ROW_COUNT {
+                hits.settings_channel_rows
+                    .push((rect, ChannelsRow::GroupField(row)));
+            }
+        },
+    );
+    if footer_height > 0 {
+        let footer = Rect::new(area.x, config_area.bottom(), area.width, footer_height);
+        render_group_activity_panel(frame, footer, channels, timeline_slots, log_slots, theme);
+    }
+}
+
+fn render_group_activity_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    timeline_slots: usize,
+    log_slots: usize,
+    theme: &Theme,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let title_style = if theme.painted() {
+        theme.fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    };
+    let width = usize::from(area.width);
+    let mut y = area.y;
+    let timeline = &channels.group_timeline;
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            &format!("持久化时间线（{} 条）· 按 c 清空", timeline.len()),
+            width,
+        ))
+        .style(title_style),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    y += 1;
     if timeline.is_empty() {
         if y < area.bottom() {
             frame.render_widget(
                 Paragraph::new(ellipsize(
-                    "暂无时间线消息（observe/proactive 模式会记录群消息）。",
-                    usize::from(area.width),
+                    "暂无时间线消息（已批准群的消息会记录在这里）",
+                    width,
                 ))
                 .style(theme.mute()),
                 Rect::new(area.x, y, area.width, 1),
             );
-            y += 1;
         }
+        y += 1;
     } else {
-        let start = timeline.len().saturating_sub(timeline_space as usize);
+        let start = timeline.len().saturating_sub(timeline_slots);
         for msg in timeline.iter().skip(start) {
             if y >= area.bottom() {
                 break;
@@ -3111,35 +3197,36 @@ pub(crate) fn render_group_settings(
                 content
             );
             frame.render_widget(
-                Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.base()),
+                Paragraph::new(ellipsize(&line, width)).style(theme.base()),
                 Rect::new(area.x, y, area.width, 1),
             );
             y += 1;
         }
     }
-    if y < area.bottom() {
-        let header = format!("唤醒日志（{} 条，显示最近）", channels.group_logs.len());
-        frame.render_widget(
-            Paragraph::new(ellipsize(&header, usize::from(area.width)))
-                .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        y += 1;
+    if y >= area.bottom() {
+        return;
     }
-    if channels.group_logs.is_empty() {
+    let logs = &channels.group_logs;
+    frame.render_widget(
+        Paragraph::new(ellipsize(&format!("唤醒日志（{} 条）", logs.len()), width))
+            .style(title_style),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    y += 1;
+    if logs.is_empty() {
         if y < area.bottom() {
             frame.render_widget(
-                Paragraph::new(ellipsize("暂无唤醒日志。", usize::from(area.width)))
-                    .style(theme.mute()),
+                Paragraph::new(ellipsize(
+                    "暂无唤醒日志（主动模式命中唤醒规则时会记录）",
+                    width,
+                ))
+                .style(theme.mute()),
                 Rect::new(area.x, y, area.width, 1),
             );
         }
     } else {
-        let start = channels
-            .group_logs
-            .len()
-            .saturating_sub(area.bottom().saturating_sub(y) as usize);
-        for log in channels.group_logs.iter().skip(start) {
+        let start = logs.len().saturating_sub(log_slots);
+        for log in logs.iter().skip(start) {
             if y >= area.bottom() {
                 break;
             }
@@ -3152,13 +3239,12 @@ pub(crate) fn render_group_settings(
                 log.run_id.as_deref().unwrap_or("")
             );
             frame.render_widget(
-                Paragraph::new(ellipsize(&line, usize::from(area.width))).style(theme.mute()),
+                Paragraph::new(ellipsize(&line, width)).style(theme.mute()),
                 Rect::new(area.x, y, area.width, 1),
             );
             y += 1;
         }
     }
-    let _ = (pointer, tick);
 }
 
 #[cfg(test)]

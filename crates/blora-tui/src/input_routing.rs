@@ -436,7 +436,7 @@ impl WheelDialogs<'_> {
                         *field = if up {
                             field.saturating_sub(1)
                         } else {
-                            (*field + 1).min(crate::channels_wizard::GROUP_FIELD_COUNT - 1)
+                            (*field + 1).min(crate::channels_wizard::GROUP_ROW_COUNT - 1)
                         };
                         return;
                     }

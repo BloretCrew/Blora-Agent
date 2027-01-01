@@ -1509,7 +1509,7 @@ pub(crate) fn apply_job_outcome(dialog: &mut ChannelsState, outcome: &JobOutcome
                     dialog.status = if has_qr {
                         "当前二维码已就绪（过期会自动续码，按 r 重新读取）".to_owned()
                     } else {
-                        "二维码暂未就绪（QQ 可能正在重绘），可再按 r 刷新或按 o 打开 WebUI"
+                        "二维码暂未就绪（QQ 可能已记住账号）：按 r 点击登录按钮 / 刷新二维码，或按 o 打开 WebUI"
                             .to_owned()
                     };
                 }

@@ -16,7 +16,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StatusTone {
+pub(crate) enum StatusTone {
     Good,
     Warn,
     Bad,
@@ -35,7 +35,7 @@ impl StatusTone {
 }
 
 #[derive(Clone, Debug)]
-enum Control {
+pub(crate) enum Control {
     Toggle {
         on: bool,
     },
@@ -60,15 +60,15 @@ enum Control {
 }
 
 #[derive(Clone, Debug)]
-struct RowModel {
-    index: usize,
-    label: String,
-    value: String,
-    control: Control,
+pub(crate) struct RowModel {
+    pub(crate) index: usize,
+    pub(crate) label: String,
+    pub(crate) value: String,
+    pub(crate) control: Control,
 }
 
 impl RowModel {
-    fn new(
+    pub(crate) fn new(
         index: usize,
         label: impl Into<String>,
         value: impl Into<String>,
@@ -83,7 +83,7 @@ impl RowModel {
     }
 }
 
-enum Item {
+pub(crate) enum Item {
     Section(&'static str),
     Row(RowModel),
     Note(String),
@@ -1309,14 +1309,53 @@ fn render_items(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
+    render_settings_items(
+        frame,
+        area,
+        items,
+        Some(dialog.selected),
+        model.pointer,
+        theme,
+        |rect, row| hits.settings_rows.push((rect, row)),
+    );
+}
+
+/// 渲染一组设置页风格的条目（分区卡片 / 行控件 / 说明），供自有选择状态的页面复用。
+///
+/// `on_row` 会对每个可见行回调 `(行矩形, 行号)`，由调用方自行登记点击命中。
+pub(crate) fn render_settings_items(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    items: &[Item],
+    selected_row: Option<usize>,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    mut on_row: impl FnMut(Rect, usize),
+) {
     if area.width == 0 || area.height == 0 || items.is_empty() {
         return;
     }
     if area.width >= 28 && area.height >= 4 {
-        render_items_cards(frame, area, model, dialog, items, theme, hits);
+        render_items_cards(
+            frame,
+            area,
+            items,
+            selected_row,
+            pointer,
+            theme,
+            &mut on_row,
+        );
         return;
     }
-    render_items_plain(frame, area, model, dialog, items, theme, hits);
+    render_items_plain(
+        frame,
+        area,
+        items,
+        selected_row,
+        pointer,
+        theme,
+        &mut on_row,
+    );
 }
 
 struct CardBlock<'a> {
@@ -1370,17 +1409,16 @@ fn block_height(block: &CardBlock<'_>) -> usize {
 fn render_items_cards(
     frame: &mut Frame<'_>,
     area: Rect,
-    model: &FrameModel<'_>,
-    dialog: &SettingsDialog,
     items: &[Item],
+    selected_row: Option<usize>,
+    pointer: Option<(u16, u16)>,
     theme: &Theme,
-    hits: &mut HitMap,
+    on_row: &mut dyn FnMut(Rect, usize),
 ) {
     let blocks = build_blocks(items);
     if blocks.is_empty() {
         return;
     }
-    let selected_row = dialog.selected;
     let gap = 1usize;
     let visible = usize::from(area.height);
     let mut starts = Vec::with_capacity(blocks.len());
@@ -1394,10 +1432,12 @@ fn render_items_cards(
     }
     let total = cursor;
     let mut target_line: Option<usize> = None;
-    for (block_index, block) in blocks.iter().enumerate() {
-        if let Some(row_index) = block.rows.iter().position(|row| row.index == selected_row) {
-            target_line = Some(starts[block_index] + 1 + row_index);
-            break;
+    if let Some(selected_row) = selected_row {
+        for (block_index, block) in blocks.iter().enumerate() {
+            if let Some(row_index) = block.rows.iter().position(|row| row.index == selected_row) {
+                target_line = Some(starts[block_index] + 1 + row_index);
+                break;
+            }
         }
     }
     let offset = match target_line {
@@ -1476,10 +1516,9 @@ fn render_items_cards(
                 frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.base()), rect);
             } else {
                 let row = block.rows[line_index - 1];
-                let selected = row.index == selected_row;
-                let hovered = model
-                    .pointer
-                    .is_some_and(|(col, r)| r == y && col >= area.x && col < area.right());
+                let selected = selected_row == Some(row.index);
+                let hovered =
+                    pointer.is_some_and(|(col, r)| r == y && col >= area.x && col < area.right());
                 let inner_rect = Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
                 let row_line =
                     build_row_line(row, label_width, inner_rect.width, hovered, selected, theme);
@@ -1511,7 +1550,7 @@ fn render_items_cards(
                     theme.base()
                 };
                 frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
-                hits.settings_rows.push((inner_rect, row.index));
+                on_row(inner_rect, row.index);
             }
         }
     }
@@ -1520,18 +1559,19 @@ fn render_items_cards(
 fn render_items_plain(
     frame: &mut Frame<'_>,
     area: Rect,
-    model: &FrameModel<'_>,
-    dialog: &SettingsDialog,
     items: &[Item],
+    selected_row: Option<usize>,
+    pointer: Option<(u16, u16)>,
     theme: &Theme,
-    hits: &mut HitMap,
+    on_row: &mut dyn FnMut(Rect, usize),
 ) {
-    let selected_row = dialog.selected;
     let visible = usize::from(area.height);
     let total = items.len();
-    let selected_pos = items
-        .iter()
-        .position(|item| matches!(item, Item::Row(row) if row.index == selected_row));
+    let selected_pos = selected_row.and_then(|selected_row| {
+        items
+            .iter()
+            .position(|item| matches!(item, Item::Row(row) if row.index == selected_row))
+    });
     let offset = selected_pos
         .map(|position| catalog_window_offset(position, visible, total))
         .unwrap_or(0);
@@ -1554,10 +1594,9 @@ fn render_items_plain(
                 rect,
             ),
             Item::Row(row) => {
-                let selected = row.index == selected_row;
-                let hovered = model
-                    .pointer
-                    .is_some_and(|(col, r)| r == y && col >= area.x && col < area.right());
+                let selected = selected_row == Some(row.index);
+                let hovered =
+                    pointer.is_some_and(|(col, r)| r == y && col >= area.x && col < area.right());
                 let line = build_row_line(row, label_width, rect.width, hovered, selected, theme);
                 let style = if selected {
                     theme.base().bg(theme.bg_select)
@@ -1567,7 +1606,7 @@ fn render_items_plain(
                     theme.base()
                 };
                 frame.render_widget(Paragraph::new(line).style(style), rect);
-                hits.settings_rows.push((rect, row.index));
+                on_row(rect, row.index);
             }
         }
     }
