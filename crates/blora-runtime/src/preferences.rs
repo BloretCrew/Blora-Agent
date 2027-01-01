@@ -63,6 +63,14 @@ impl Runtime {
         self.store.set_tui_permission_mode(mode)
     }
 
+    pub fn tui_text_preference(&self, key: &str) -> Result<Option<String>> {
+        self.store.tui_text_value(key)
+    }
+
+    pub fn set_tui_text_preference(&self, key: &str, value: &str) -> Result<()> {
+        self.store.set_tui_text_value(key, value)
+    }
+
     pub fn tui_workspace_default(
         &self,
         workspace: &str,

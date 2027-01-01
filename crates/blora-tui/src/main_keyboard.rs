@@ -471,6 +471,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             code,
             context.modal_presence.theme_dialog,
             context.values.status,
+            context.values.display_preferences,
         ) => {}
         _ if crate::connect_wizard::dispatch_key(
             top_dialog,

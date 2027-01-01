@@ -12,12 +12,15 @@ use super::slash_support::{
 use super::slash_support::{list_skills, workspace_key, workspace_preference_key};
 use super::*;
 
-pub(super) fn apply_theme(args: &str) -> SlashOutcome {
+pub(super) fn apply_theme(
+    args: &str,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+) -> SlashOutcome {
     if args.is_empty() {
         return SlashOutcome::ThemeDialog;
     }
     match theme::ThemePref::parse(args) {
-        Some(pref) => SlashOutcome::Status(apply_theme_pref(pref)),
+        Some(pref) => SlashOutcome::Status(apply_theme_pref(pref, preferences)),
         None => SlashOutcome::Status(
             "usage: /theme [coral|indigo|graphite|mono|circuit|dusk|dark|light|auto]".to_owned(),
         ),
@@ -244,7 +247,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             Err(err) => err.to_string(),
         }),
         "keymap" => panel("keymap", slash::keymap_text()),
-        "theme" => apply_theme(args),
+        "theme" => apply_theme(args, display_preferences),
         "connect" => SlashOutcome::ConnectDialog,
         "channels" => SlashOutcome::ChannelsSettings,
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
@@ -370,8 +373,18 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             SlashOutcome::Status("search cleared".to_owned())
         }
         "tools" => {
-            *hide_tools = !*hide_tools;
-            SlashOutcome::Status(format!("hide-tools={hide_tools}"))
+            let next = !*hide_tools;
+            match crate::appearance_prefs::save_kv(
+                display_preferences,
+                "hide_tools",
+                if next { "true" } else { "false" },
+            ) {
+                Ok(()) => {
+                    *hide_tools = next;
+                    SlashOutcome::Status(format!("hide-tools={hide_tools}"))
+                }
+                Err(error) => SlashOutcome::Status(format!("保存工具显示设置失败：{error}")),
+            }
         }
         "reasoning" => {
             let shown = view::toggle_reasoning();

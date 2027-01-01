@@ -326,6 +326,40 @@ pub(crate) fn image_protocol_label() -> &'static str {
     }
 }
 
+pub(crate) fn image_protocol_index(value: &str) -> Option<u8> {
+    match value.trim() {
+        "auto" => Some(0),
+        "kitty" => Some(1),
+        "unicode" => Some(2),
+        "off" => Some(3),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_image_protocol_index(index: u8) {
+    IMAGE_PROTOCOL_MODE.store(index.min(3), Ordering::Relaxed);
+}
+
+pub(crate) fn set_inline_video_index(index: u8) {
+    INLINE_VIDEO_MODE.store(index.clamp(1, 3), Ordering::Relaxed);
+}
+
+pub(crate) fn set_focus_mode(enabled: bool) {
+    FOCUS_MODE.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn set_hide_empty_sessions(enabled: bool) {
+    HIDE_EMPTY_SESSIONS.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn inline_video_pref_value() -> &'static str {
+    match inline_video_mode() {
+        crate::video::InlineVideoMode::Poster => "poster",
+        crate::video::InlineVideoMode::Play => "play",
+        crate::video::InlineVideoMode::Off => "off",
+    }
+}
+
 pub(crate) fn image_protocol() -> crate::terminal_image::ImageProtocol {
     match image_protocol_label() {
         "kitty" => crate::terminal_image::ImageProtocol::Kitty,
@@ -1817,6 +1851,7 @@ pub(super) fn apply_settings_row(
     model: &mut String,
     provider: &mut String,
 ) -> Result<()> {
+    use crate::appearance_prefs;
     match (page, selected) {
         (1, 0) => {
             let palettes = theme::Palette::ALL;
@@ -1829,10 +1864,13 @@ pub(super) fn apply_settings_row(
             } else {
                 (current + palettes.len() - 1) % palettes.len()
             };
-            let _ = apply_theme_pref(theme::ThemePref {
+            let pref = theme::ThemePref {
                 palette: palettes[next],
                 scheme: theme::scheme(),
-            });
+            };
+            crate::appearance_prefs::save_theme(preferences, pref)
+                .map_err(blora_types::BloraError::Other)?;
+            theme::set_pref(pref);
         }
         (1, 1) => {
             let schemes = [
@@ -1850,10 +1888,13 @@ pub(super) fn apply_settings_row(
             } else {
                 (current + schemes.len() - 1) % schemes.len()
             };
-            let _ = apply_theme_pref(theme::ThemePref {
+            let pref = theme::ThemePref {
                 palette: theme::palette(),
                 scheme: schemes[next],
-            });
+            };
+            crate::appearance_prefs::save_theme(preferences, pref)
+                .map_err(blora_types::BloraError::Other)?;
+            theme::set_pref(pref);
         }
         (1, 2) => {
             let enabled = !*message_roles;
@@ -1864,10 +1905,14 @@ pub(super) fn apply_settings_row(
         }
         (1, 3) => {
             let next = !focus_mode();
+            appearance_prefs::save_kv(preferences, "focus_mode", if next { "true" } else { "false" })
+                .map_err(blora_types::BloraError::Other)?;
             FOCUS_MODE.store(next, Ordering::Relaxed);
         }
         (1, 4) => {
             let next = !hide_empty_sessions();
+            appearance_prefs::save_kv(preferences, "hide_empty_sessions", if next { "true" } else { "false" })
+                .map_err(blora_types::BloraError::Other)?;
             HIDE_EMPTY_SESSIONS.store(next, Ordering::Relaxed);
         }
         (1, 5) => {
@@ -1879,9 +1924,37 @@ pub(super) fn apply_settings_row(
         }
         (1, 6) => {
             let next = (IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed) + 1) % 4;
+            appearance_prefs::save_kv(
+                preferences,
+                "image_protocol",
+                match next {
+                    1 => "kitty",
+                    2 => "unicode",
+                    3 => "off",
+                    _ => "auto",
+                },
+            )
+            .map_err(blora_types::BloraError::Other)?;
             IMAGE_PROTOCOL_MODE.store(next, Ordering::Relaxed);
         }
-        (1, 7) => cycle_inline_video_mode(),
+        (1, 7) => {
+            let next = match inline_video_mode() {
+                crate::video::InlineVideoMode::Poster => 2,
+                crate::video::InlineVideoMode::Play => 3,
+                crate::video::InlineVideoMode::Off => 1,
+            };
+            appearance_prefs::save_kv(
+                preferences,
+                "inline_video",
+                match next {
+                    2 => "play",
+                    3 => "off",
+                    _ => "poster",
+                },
+            )
+            .map_err(blora_types::BloraError::Other)?;
+            cycle_inline_video_mode();
+        }
         (0, 0) => {
             *permission_mode = if increase {
                 permission_mode.cycle()
@@ -1895,7 +1968,12 @@ pub(super) fn apply_settings_row(
                 }
             };
         }
-        (0, 1) => *hide_tools = !*hide_tools,
+        (0, 1) => {
+            let next = !*hide_tools;
+            appearance_prefs::save_kv(preferences, "hide_tools", if next { "true" } else { "false" })
+                .map_err(blora_types::BloraError::Other)?;
+            *hide_tools = next;
+        }
         (2, 0) => provider.clear(),
         (2, 1) => model.clear(),
         _ => {}
@@ -1939,7 +2017,10 @@ pub(super) fn apply_settings(
         "theme" | "palette" => match theme::Palette::parse(value) {
             Some(palette) => {
                 let scheme = theme::scheme();
-                SlashOutcome::Status(apply_theme_pref(theme::ThemePref { palette, scheme }))
+                SlashOutcome::Status(apply_theme_pref(
+                    theme::ThemePref { palette, scheme },
+                    preferences,
+                ))
             }
             None => SlashOutcome::Status(
                 "可用主题：coral、indigo、graphite、mono、circuit、dusk".to_owned(),
@@ -1948,7 +2029,10 @@ pub(super) fn apply_settings(
         "scheme" | "color-scheme" => match theme::Scheme::parse(value) {
             Some(scheme) => {
                 let palette = theme::palette();
-                SlashOutcome::Status(apply_theme_pref(theme::ThemePref { palette, scheme }))
+                SlashOutcome::Status(apply_theme_pref(
+                    theme::ThemePref { palette, scheme },
+                    preferences,
+                ))
             }
             None => SlashOutcome::Status("可用配色模式：auto、dark、light、plain".to_owned()),
         },
@@ -1977,10 +2061,17 @@ pub(super) fn apply_settings(
             _ => SlashOutcome::Status("旧 auto 开关已停用；请使用 /settings permission=auto 自动模式，或 /yes 显式开启全自动".to_owned()),
         },
         "hide-tools" | "tools" => match parse_setting_bool(value) {
-            Some(enabled) => {
-                *hide_tools = enabled;
-                SlashOutcome::Status(format!("hide-tools={enabled}"))
-            }
+            Some(enabled) => match crate::appearance_prefs::save_kv(
+                preferences,
+                "hide_tools",
+                if enabled { "true" } else { "false" },
+            ) {
+                Ok(()) => {
+                    *hide_tools = enabled;
+                    SlashOutcome::Status(format!("hide-tools={enabled}"))
+                }
+                Err(error) => SlashOutcome::Status(format!("保存工具显示设置失败：{error}")),
+            },
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
         },
         "reduce-motion" => match parse_setting_bool(value) {
@@ -2087,6 +2178,87 @@ mod appearance_settings_tests {
         // Restore defaults so parallel tests see the standard state.
         FOCUS_MODE.store(initial_focus, Ordering::Relaxed);
         HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn appearance_settings_rows_persist_and_reload() {
+        let store = std::sync::Arc::new(
+            blora_storage::SqliteStore::open_in_memory().unwrap(),
+        );
+        let runtime = blora_runtime::Runtime::from_store(
+            store,
+            blora_runtime::RuntimeConfig::legacy(),
+        );
+        let prefs: &dyn display_preferences::DisplayPreferencesBackend = &runtime;
+        let original_palette = theme::palette();
+        let original_scheme = theme::scheme();
+        let original_focus = focus_mode();
+        let original_hide_empty = hide_empty_sessions();
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut permission = PermissionMode::Ask;
+        let mut hide_tools = false;
+
+        for row in [0, 1, 3, 4, 6, 7] {
+            apply_settings_row(
+                prefs,
+                &mut reduce_motion,
+                &mut message_roles,
+                1,
+                row,
+                true,
+                &mut permission,
+                &mut hide_tools,
+                &mut String::new(),
+                &mut String::new(),
+            )
+            .unwrap();
+        }
+        apply_settings_row(
+            prefs,
+            &mut reduce_motion,
+            &mut message_roles,
+            0,
+            1,
+            true,
+            &mut permission,
+            &mut hide_tools,
+            &mut String::new(),
+            &mut String::new(),
+        )
+        .unwrap();
+
+        let expected_theme = (theme::palette(), theme::scheme());
+        let expected_focus = focus_mode();
+        let expected_hide_empty = hide_empty_sessions();
+        let expected_image = IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed);
+        let expected_video = INLINE_VIDEO_MODE.load(Ordering::Relaxed);
+        assert!(hide_tools);
+
+        theme::set_pref(theme::ThemePref {
+            palette: theme::Palette::Mineral,
+            scheme: theme::Scheme::Auto,
+        });
+        FOCUS_MODE.store(!expected_focus, Ordering::Relaxed);
+        HIDE_EMPTY_SESSIONS.store(!expected_hide_empty, Ordering::Relaxed);
+        IMAGE_PROTOCOL_MODE.store(0, Ordering::Relaxed);
+        INLINE_VIDEO_MODE.store(1, Ordering::Relaxed);
+        let loaded = crate::appearance_prefs::load_and_apply(prefs);
+        assert_eq!((theme::palette(), theme::scheme()), expected_theme);
+        assert_eq!(focus_mode(), expected_focus);
+        assert_eq!(hide_empty_sessions(), expected_hide_empty);
+        assert_eq!(IMAGE_PROTOCOL_MODE.load(Ordering::Relaxed), expected_image);
+        assert_eq!(INLINE_VIDEO_MODE.load(Ordering::Relaxed), expected_video);
+        assert!(loaded.hide_tools);
+
+        theme::set_pref(theme::ThemePref {
+            palette: original_palette,
+            scheme: original_scheme,
+        });
+        FOCUS_MODE.store(original_focus, Ordering::Relaxed);
+        HIDE_EMPTY_SESSIONS.store(original_hide_empty, Ordering::Relaxed);
+        IMAGE_PROTOCOL_MODE.store(0, Ordering::Relaxed);
+        INLINE_VIDEO_MODE.store(1, Ordering::Relaxed);
     }
 
     #[test]

@@ -37,14 +37,19 @@ impl InputAction {
         })
     }
 
-    pub(super) fn apply(self, slot: &mut Option<view::ThemeDialog>, status: &mut String) {
+    pub(super) fn apply(
+        self,
+        slot: &mut Option<view::ThemeDialog>,
+        status: &mut String,
+        preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+    ) {
         match self {
             Self::CommitPalette(index) => {
                 if let Some(mut dialog) = slot.take() {
                     if let Some(index) = index {
                         dialog.selected = index;
                     }
-                    *status = commit_theme_dialog(&dialog);
+                    *status = commit_theme_dialog(&dialog, preferences);
                 }
             }
             Self::Cancel => {
@@ -74,12 +79,13 @@ pub(super) fn dispatch_key(
     key: KeyCode,
     slot: &mut Option<view::ThemeDialog>,
     status: &mut String,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
 ) -> bool {
     if top != Some(crate::dialogs::DialogId::Theme) || slot.is_none() {
         return false;
     }
     if let Some(action) = InputAction::key(key) {
-        action.apply(slot, status);
+        action.apply(slot, status, preferences);
     }
     true
 }
@@ -90,12 +96,13 @@ pub(super) fn dispatch_pointer(
     click: bool,
     slot: &mut Option<view::ThemeDialog>,
     status: &mut String,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
 ) -> bool {
     if top != Some(crate::dialogs::DialogId::Theme) || slot.is_none() {
         return false;
     }
     if let Some(action) = InputAction::hit(hit, click) {
-        action.apply(slot, status);
+        action.apply(slot, status, preferences);
     }
     true
 }
@@ -152,24 +159,34 @@ fn preview_theme_dialog(dialog: &view::ThemeDialog) {
     });
 }
 
-fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
+fn commit_theme_dialog(
+    dialog: &view::ThemeDialog,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+) -> String {
     preview_theme_dialog(dialog);
-    apply_theme_pref(theme::ThemePref {
-        palette: dialog
-            .options
-            .get(dialog.selected)
-            .and_then(|option| theme::Palette::parse(&option.id))
-            .unwrap_or(theme::Palette::Mineral),
-        scheme: dialog.scheme,
-    })
+    apply_theme_pref(
+        theme::ThemePref {
+            palette: dialog
+                .options
+                .get(dialog.selected)
+                .and_then(|option| theme::Palette::parse(&option.id))
+                .unwrap_or(theme::Palette::Mineral),
+            scheme: dialog.scheme,
+        },
+        preferences,
+    )
 }
 
 pub(super) fn cancel_theme_dialog(dialog: &view::ThemeDialog) {
     theme::set_pref(dialog.original);
 }
 
-pub(super) fn apply_theme_pref(pref: theme::ThemePref) -> String {
+pub(super) fn apply_theme_pref(
+    pref: theme::ThemePref,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+) -> String {
     theme::set_pref(pref);
+    let saved = crate::appearance_prefs::save_theme(preferences, pref);
     let resolved = if theme::Theme::current().is_dark() {
         "dark"
     } else if theme::scheme() == theme::Scheme::Plain {
@@ -177,11 +194,15 @@ pub(super) fn apply_theme_pref(pref: theme::ThemePref) -> String {
     } else {
         "light"
     };
-    format!(
+    let mut text = format!(
         "theme={} scheme={} (resolved {resolved})",
         pref.palette.as_str(),
         pref.scheme.as_str()
-    )
+    );
+    if let Err(error) = saved {
+        text.push_str(&format!("，保存主题偏好失败：{error}"));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -209,6 +230,7 @@ mod tests {
 
     #[test]
     fn pointer_and_key_dispatch_require_the_top_theme_dialog() {
+        let prefs = crate::display_preferences::tests::memory_prefs();
         let mut dialog = Some(open_theme_dialog());
         let mut status = "stable".to_owned();
         let selected = dialog.as_ref().unwrap().selected;
@@ -218,6 +240,7 @@ mod tests {
             false,
             &mut dialog,
             &mut status,
+            &prefs,
         ));
         assert_eq!(dialog.as_ref().unwrap().selected, selected);
         assert!(dispatch_pointer(
@@ -226,6 +249,7 @@ mod tests {
             false,
             &mut dialog,
             &mut status,
+            &prefs,
         ));
         assert_eq!(dialog.as_ref().unwrap().selected, 2);
         assert!(dispatch_pointer(
@@ -234,6 +258,7 @@ mod tests {
             true,
             &mut dialog,
             &mut status,
+            &prefs,
         ));
         assert!(dialog.is_none());
 
@@ -243,7 +268,33 @@ mod tests {
             KeyCode::Esc,
             &mut dialog,
             &mut status,
+            &prefs,
         ));
         assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn committing_theme_dialog_persists_theme_pref() {
+        use crate::display_preferences::DisplayPreferencesBackend;
+        let prefs = crate::display_preferences::tests::memory_prefs();
+        let original = theme::ThemePref {
+            palette: theme::palette(),
+            scheme: theme::scheme(),
+        };
+        let mut dialog = Some(open_theme_dialog());
+        let mut status = String::new();
+        InputAction::CommitPalette(Some(1)).apply(&mut dialog, &mut status, &prefs);
+        assert!(dialog.is_none());
+        assert!(!status.contains("保存主题偏好失败"), "{status}");
+        let stored = prefs.appearance().unwrap();
+        assert_eq!(
+            stored.get("theme_palette").map(String::as_str),
+            Some(theme::palette().as_str())
+        );
+        assert_eq!(
+            stored.get("theme_scheme").map(String::as_str),
+            Some(theme::scheme().as_str())
+        );
+        theme::set_pref(original);
     }
 }

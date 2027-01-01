@@ -244,6 +244,8 @@ pub struct TuiPreferences {
     pub new_session_provider: String,
     #[serde(default)]
     pub new_session_model: String,
+    #[serde(default)]
+    pub appearance: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

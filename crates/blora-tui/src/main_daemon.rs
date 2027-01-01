@@ -4362,6 +4362,7 @@ impl Ui {
                         code,
                         dialogs.theme_dialog,
                         status,
+                        dialogs.display_preferences,
                     )
                 {
                     return;
@@ -4373,6 +4374,7 @@ impl Ui {
                         true,
                         dialogs.theme_dialog,
                         status,
+                        dialogs.display_preferences,
                     )
                 {
                     return;
@@ -5668,7 +5670,12 @@ impl Ui {
                                 *dialogs.theme_dialog = Some(crate::open_theme_dialog());
                             } else {
                                 match crate::theme::ThemePref::parse(args) {
-                                    Some(pref) => *status = crate::apply_theme_pref(pref),
+                                    Some(pref) => {
+                                        *status = crate::apply_theme_pref(
+                                            pref,
+                                            dialogs.display_preferences,
+                                        )
+                                    }
                                     None => {
                                         *status = "用法：/theme [coral|indigo|graphite|mono|circuit|dusk|dark|light|auto]".into();
                                     }
@@ -5715,12 +5722,23 @@ impl Ui {
                             None
                         }
                         "tools" => {
-                            *dialogs.hide_tools = !*dialogs.hide_tools;
-                            *status = if *dialogs.hide_tools {
-                                "已隐藏工具调用".into()
-                            } else {
-                                "已显示工具调用".into()
-                            };
+                            let next = !*dialogs.hide_tools;
+                            let saved = crate::appearance_prefs::save_kv(
+                                dialogs.display_preferences,
+                                "hide_tools",
+                                if next { "true" } else { "false" },
+                            );
+                            match saved {
+                                Ok(()) => {
+                                    *dialogs.hide_tools = next;
+                                    *status = if next {
+                                        "已隐藏工具调用".into()
+                                    } else {
+                                        "已显示工具调用".into()
+                                    };
+                                }
+                                Err(error) => *status = format!("保存工具显示设置失败：{error}"),
+                            }
                             None
                         }
                         "reasoning" => {

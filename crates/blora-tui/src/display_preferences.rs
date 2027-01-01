@@ -65,6 +65,18 @@ pub trait DisplayPreferencesBackend {
         let _ = defaults;
         Ok(blora_storage::NewSessionDefaults::default())
     }
+
+    fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    fn set_appearance(
+        &self,
+        fields: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let _ = fields;
+        Ok(())
+    }
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -157,6 +169,42 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
         blora_runtime::Runtime::save_new_session_defaults(self, defaults)
             .map_err(|error| error.to_string())?;
         DisplayPreferencesBackend::new_session_defaults(self)
+    }
+
+    fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        const KEYS: [&str; 10] = [
+            "theme_palette",
+            "theme_scheme",
+            "focus_mode",
+            "hide_empty_sessions",
+            "hide_tools",
+            "image_protocol",
+            "inline_video",
+            "user_message_tint",
+            "markdown_block_spacing",
+            "info_panel_bars",
+        ];
+        let mut out = std::collections::BTreeMap::new();
+        for key in KEYS {
+            if let Some(value) = self
+                .tui_text_preference(&format!("appearance-{key}"))
+                .map_err(|error| error.to_string())?
+            {
+                out.insert(key.to_owned(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    fn set_appearance(
+        &self,
+        fields: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for (key, value) in fields {
+            self.set_tui_text_preference(&format!("appearance-{key}"), value)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -299,11 +347,56 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
         })
         .map_err(|error| error.to_string())
     }
+
+    fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        self.tui_preferences()
+            .map(|preferences| preferences.appearance)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_appearance(
+        &self,
+        fields: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.update_tui_appearance(fields)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) struct MemoryAppearancePrefs {
+        values: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    }
+
+    impl DisplayPreferencesBackend for MemoryAppearancePrefs {
+        fn reduce_motion(&self) -> Result<bool, String> { Ok(false) }
+        fn set_reduce_motion(&self, _: bool) -> Result<(), String> { Ok(()) }
+        fn message_roles(&self) -> Result<bool, String> { Ok(true) }
+        fn set_message_roles(&self, _: bool) -> Result<(), String> { Ok(()) }
+        fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+            Ok(self.values.lock().unwrap().clone())
+        }
+        fn set_appearance(
+            &self,
+            fields: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(), String> {
+            let mut guard = self.values.lock().unwrap();
+            for (k, v) in fields {
+                guard.insert(k.clone(), v.clone());
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn memory_prefs() -> MemoryAppearancePrefs {
+        MemoryAppearancePrefs {
+            values: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
     use blora_storage::SqliteStore;
     use std::io::{Read, Write};
 

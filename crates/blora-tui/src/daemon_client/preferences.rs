@@ -83,6 +83,16 @@ impl DaemonClient {
         )
     }
 
+    pub fn update_tui_appearance(
+        &self,
+        fields: &std::collections::BTreeMap<String, String>,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({ "appearance": fields }),
+        )
+    }
+
     pub fn set_permission_shadow_evaluation(
         &self,
         enabled: bool,

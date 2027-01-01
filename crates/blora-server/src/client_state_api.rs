@@ -23,6 +23,50 @@ pub(super) struct TuiPreferencesBody {
     new_session_permission_mode: Option<String>,
     new_session_provider: Option<String>,
     new_session_model: Option<String>,
+    #[serde(default)]
+    appearance: Option<std::collections::BTreeMap<String, String>>,
+}
+
+const APPEARANCE_TEXT_PREFIX: &str = "appearance-";
+
+fn validate_appearance(
+    update: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    for (key, value) in update {
+        let valid = match key.as_str() {
+            "theme_palette" => matches!(
+                value.as_str(),
+                "mineral"
+                    | "ice"
+                    | "sand"
+                    | "sage"
+                    | "iris"
+                    | "rose"
+                    | "coral"
+                    | "indigo"
+                    | "graphite"
+                    | "mono"
+                    | "circuit"
+                    | "dusk"
+            ),
+            "theme_scheme" => matches!(value.as_str(), "auto" | "dark" | "light" | "plain"),
+            "focus_mode"
+            | "hide_empty_sessions"
+            | "hide_tools"
+            | "user_message_tint"
+            | "markdown_block_spacing"
+            | "info_panel_bars" => matches!(value.as_str(), "true" | "false"),
+            "image_protocol" => matches!(value.as_str(), "auto" | "kitty" | "unicode" | "off"),
+            "inline_video" => matches!(value.as_str(), "poster" | "play" | "off"),
+            _ => false,
+        };
+        if !valid {
+            return Err(ApiError(format!(
+                "invalid appearance preference {key}={value}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -61,7 +105,29 @@ fn preferences_json(
         .runtime
         .new_session_defaults()
         .map_err(ApiError::from)?;
+    let mut appearance = std::collections::BTreeMap::new();
+    for key in [
+        "theme_palette",
+        "theme_scheme",
+        "focus_mode",
+        "hide_empty_sessions",
+        "hide_tools",
+        "image_protocol",
+        "inline_video",
+        "user_message_tint",
+        "markdown_block_spacing",
+        "info_panel_bars",
+    ] {
+        if let Some(value) = state
+            .runtime
+            .tui_text_preference(&format!("{APPEARANCE_TEXT_PREFIX}{key}"))
+            .map_err(ApiError::from)?
+        {
+            appearance.insert(key.to_owned(), value);
+        }
+    }
     Ok(serde_json::json!({
+        "appearance": appearance,
         "reduce_motion": state.runtime.tui_reduce_motion().map_err(ApiError::from)?,
         "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
         "onboarding_version": state.runtime.tui_onboarding_version().map_err(ApiError::from)?,
@@ -154,6 +220,9 @@ pub(super) async fn update_tui_preferences(
     } else {
         None
     };
+    if let Some(appearance) = &body.appearance {
+        validate_appearance(appearance)?;
+    }
     if let Some(defaults) = &new_session_update {
         // Validate and normalize before any other preference is written.
         state
@@ -190,6 +259,14 @@ pub(super) async fn update_tui_preferences(
             .runtime
             .set_tui_shadow_evaluation(enabled)
             .map_err(ApiError::from)?;
+    }
+    if let Some(appearance) = &body.appearance {
+        for (key, value) in appearance {
+            state
+                .runtime
+                .set_tui_text_preference(&format!("{APPEARANCE_TEXT_PREFIX}{key}"), value)
+                .map_err(ApiError::from)?;
+        }
     }
     let Some(workspace) = workspace else {
         return preferences_json(&state, None).map(Json);
@@ -323,6 +400,7 @@ mod tests {
                 new_session_permission_mode: None,
                 new_session_provider: None,
                 new_session_model: None,
+                appearance: None,
             }),
         )
         .await
@@ -332,6 +410,35 @@ mod tests {
         assert_eq!(
             preferences_json(&state, None).unwrap()["permission_shadow_evaluation"],
             true
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_preferences_round_trip_and_validate() {
+        let state = test_state();
+        let update: TuiPreferencesBody = serde_json::from_str(
+            r#"{"appearance":{"theme_palette":"dusk","theme_scheme":"dark","focus_mode":"true"}}"#,
+        )
+        .unwrap();
+        let saved = update_tui_preferences(State(state.clone()), Json(update))
+            .await
+            .unwrap();
+        assert_eq!(saved.0["appearance"]["theme_palette"], "dusk");
+        assert_eq!(saved.0["appearance"]["theme_scheme"], "dark");
+        assert_eq!(saved.0["appearance"]["focus_mode"], "true");
+
+        let empty: TuiPreferencesBody = serde_json::from_str("{}").unwrap();
+        let reread = update_tui_preferences(State(state.clone()), Json(empty))
+            .await
+            .unwrap();
+        assert_eq!(reread.0["appearance"]["theme_palette"], "dusk");
+
+        let bad: TuiPreferencesBody =
+            serde_json::from_str(r#"{"appearance":{"theme_palette":"neon"}}"#).unwrap();
+        assert!(
+            update_tui_preferences(State(state.clone()), Json(bad))
+                .await
+                .is_err()
         );
     }
 

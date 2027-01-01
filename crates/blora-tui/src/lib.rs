@@ -5,6 +5,7 @@
 
 pub mod add_provider;
 use add_provider::accept_saved_provider;
+mod appearance_prefs;
 mod approval_backend;
 mod clipboard;
 mod conversation;
@@ -177,6 +178,7 @@ fn run_main(
         };
     let mut reduce_motion = preferences.reduce_motion().unwrap_or(false);
     let mut message_roles = preferences.message_roles().unwrap_or(true);
+    let loaded_appearance = appearance_prefs::load_and_apply(preferences);
     let startup = startup_account(workspace);
     let mut account_logged_in = startup.logged_in;
     let mut account_username = if account_logged_in {
@@ -271,11 +273,13 @@ fn run_main(
     let mut scroll = 0usize;
     let mut scroll_animation = ScrollAnimation::default();
     let mut sidebar = view::SidebarState::default();
+    sidebar.collapsed = settings::focus_mode();
     let mut drawer_animation = DrawerAnimation::default();
     let mut right_panel = right_panel::RightPanel::default();
+    right_panel.set_collapsed(settings::focus_mode());
     right_panel.set_chat_wake(background_wake_sender.clone());
     let mut search: Option<String> = None;
-    let mut hide_tools = false;
+    let mut hide_tools = loaded_appearance.hide_tools;
     let mut mentions = session_mentions::SessionMentions::default();
     let mut slash_selected = 0usize;
     let mut last_slash_token = String::new();
@@ -1985,6 +1989,7 @@ fn run_main(
                                         false,
                                         &mut theme_dialog,
                                         &mut status,
+                                        preferences,
                                     ) => {}
                                     _ => {}
                                 }

@@ -737,6 +737,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         true,
         context.theme_dialog,
         context.status,
+        context.display_preferences,
     ) {
         return PointerOutcome::Consumed;
     }
