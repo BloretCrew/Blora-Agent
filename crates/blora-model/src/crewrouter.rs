@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use std::io::BufReader;
+use std::time::Duration;
 
 use blora_crewrouter::Connection;
 use blora_types::{BloraError, CancelToken, Result};
@@ -29,6 +30,10 @@ impl CrewRouterProvider {
 
 /// CrewRouter routes an unspecified model through the Key queue.
 const DEFAULT_MODEL: &str = "auto";
+/// Maximum recovery attempts for token refresh / 401 handling before giving up.
+const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+const BASE_RETRY_DELAY_MS: u64 = 300;
+const REFRESH_SKEW_SECS: i64 = 60;
 
 impl Provider for CrewRouterProvider {
     fn name(&self) -> &str {
@@ -65,60 +70,116 @@ impl CrewRouterProvider {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> Result<Completion> {
-        let connection = self.prepared_connection()?;
-        let used_token = bearer_token(&connection).map(str::to_owned);
-        match self.post(&connection, &body) {
-            Ok(response) => finish(response, cancel, on_event),
-            Err(error)
-                if connection.oauth.is_some()
-                    && matches!(error.as_ref(), ureq::Error::Status(401, _)) =>
-            {
-                let used = used_token.as_deref().unwrap_or_default();
-                let oidc = connection
-                    .oauth
-                    .as_ref()
-                    .is_some_and(blora_crewrouter::is_github_actions_oidc);
-                // Another Blora process may have refreshed while this request
-                // was in flight; adopt its credential and retry once. OIDC
-                // tokens are short-lived, so a 401 forces a fresh exchange.
-                let refreshed = match (self.config_path.as_deref(), oidc) {
-                    (Some(path), true) => {
-                        blora_crewrouter::refresh_connection_forced_at(path, used)
-                    }
-                    (None, true) => blora_crewrouter::refresh_connection_forced(used),
-                    (Some(path), false) => {
-                        blora_crewrouter::refresh_connection_if_stale_at(path, used)
-                    }
-                    (None, false) => blora_crewrouter::refresh_connection_if_stale(used),
-                }
-                .map_err(|error| {
-                    BloraError::provider(format!("CrewRouter 刷新登录失败：{error}"))
-                })?;
-                let Some(refreshed) = refreshed else {
-                    return Err(login_expired());
-                };
-                if bearer_token(&refreshed) == Some(used) {
-                    return Err(login_expired());
-                }
-                match self.post(&refreshed, &body) {
-                    Ok(response) => finish(response, cancel, on_event),
-                    Err(error) => match error.as_ref() {
-                        ureq::Error::Status(401, _) => Err(login_expired()),
-                        _ => Err(http::map_error(*error)),
-                    },
-                }
+        let mut connection = self.prepared_connection(cancel)?;
+        let mut recoveries = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(BloraError::Cancelled);
             }
-            Err(error) => Err(http::map_error(*error)),
+            match self.post(&connection, &body) {
+                Ok(response) => return finish(response, cancel, on_event),
+                Err(error)
+                    if connection.oauth.is_some()
+                        && matches!(error.as_ref(), ureq::Error::Status(401, _)) =>
+                {
+                    if recoveries >= MAX_RECOVERY_ATTEMPTS {
+                        return Err(login_expired());
+                    }
+                    recoveries += 1;
+                    let used = bearer_token(&connection).unwrap_or_default().to_owned();
+                    // Another process may have refreshed while this request was in
+                    // flight (adopt its credential), or the server rejected an
+                    // access token that is not yet near local expiry (force a
+                    // fresh exchange rather than failing straight away).
+                    match self.refresh_after_unauthorized(&used, cancel)? {
+                        Some(refreshed) => {
+                            let unchanged = bearer_token(&refreshed) == Some(used.as_str());
+                            connection = refreshed;
+                            if unchanged
+                                && sleep_cancellable(retry_delay(recoveries - 1, None), cancel)
+                            {
+                                return Err(BloraError::Cancelled);
+                            }
+                        }
+                        None => {
+                            if recoveries >= MAX_RECOVERY_ATTEMPTS {
+                                return Err(login_expired());
+                            }
+                            if sleep_cancellable(retry_delay(recoveries - 1, None), cancel) {
+                                return Err(BloraError::Cancelled);
+                            }
+                        }
+                    }
+                }
+                Err(error) => return Err(http::map_error(*error)),
+            }
         }
     }
 
-    fn prepared_connection(&self) -> Result<Connection> {
-        if self.connection.oauth.is_some() {
-            blora_crewrouter::ensure_fresh(&self.connection, 60)
-                .map_err(|error| BloraError::provider(format!("CrewRouter 刷新登录失败：{error}")))
-        } else {
-            Ok(self.connection.clone())
+    fn prepared_connection(&self, cancel: &CancelToken) -> Result<Connection> {
+        if self.connection.oauth.is_none() {
+            return Ok(self.connection.clone());
         }
+        let mut last_error = None;
+        for attempt in 0..MAX_RECOVERY_ATTEMPTS {
+            let result = match self.config_path.as_deref() {
+                Some(path) => {
+                    blora_crewrouter::ensure_fresh_at(path, &self.connection, REFRESH_SKEW_SECS)
+                }
+                None => blora_crewrouter::ensure_fresh(&self.connection, REFRESH_SKEW_SECS),
+            };
+            match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) if is_transient_refresh_error(&error) => {
+                    if cancel.is_cancelled() {
+                        return Err(BloraError::Cancelled);
+                    }
+                    if attempt + 1 < MAX_RECOVERY_ATTEMPTS
+                        && sleep_cancellable(retry_delay(attempt, Some(&error)), cancel)
+                    {
+                        return Err(BloraError::Cancelled);
+                    }
+                    last_error = Some(error);
+                }
+                Err(_) => return Err(login_expired()),
+            }
+        }
+        Err(refresh_failed(last_error))
+    }
+
+    /// Force a token exchange after a 401, with short cancellable retries on
+    /// transient failures (network errors, timeouts, 429/5xx, refresh lock
+    /// contention). Hard grant rejections fail immediately with a re-login prompt.
+    fn refresh_after_unauthorized(
+        &self,
+        used_access_token: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<Connection>> {
+        let mut last_error = None;
+        for attempt in 0..MAX_RECOVERY_ATTEMPTS {
+            let result = match self.config_path.as_deref() {
+                Some(path) => {
+                    blora_crewrouter::refresh_connection_forced_at(path, used_access_token)
+                }
+                None => blora_crewrouter::refresh_connection_forced(used_access_token),
+            };
+            match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) if is_transient_refresh_error(&error) => {
+                    if cancel.is_cancelled() {
+                        return Err(BloraError::Cancelled);
+                    }
+                    if attempt + 1 < MAX_RECOVERY_ATTEMPTS
+                        && sleep_cancellable(retry_delay(attempt, Some(&error)), cancel)
+                    {
+                        return Err(BloraError::Cancelled);
+                    }
+                    last_error = Some(error);
+                }
+                Err(_) => return Err(login_expired()),
+            }
+        }
+        Err(refresh_failed(last_error))
     }
 
     fn post(
@@ -165,6 +226,40 @@ fn login_expired() -> BloraError {
     BloraError::provider(
         "HTTP 401: CrewRouter 登录已过期或被撤销，请重新登录（blora connect login）",
     )
+}
+
+fn is_transient_refresh_error(error: &BloraError) -> bool {
+    blora_crewrouter::is_transient_refresh_error(error)
+}
+
+fn retry_delay(attempt: u32, error: Option<&BloraError>) -> Duration {
+    if let Some(secs) = error.and_then(crate::retry::retry_after_secs) {
+        return Duration::from_secs(secs.min(10)).max(Duration::from_millis(BASE_RETRY_DELAY_MS));
+    }
+    Duration::from_millis(BASE_RETRY_DELAY_MS * (1u64 << attempt.min(4)))
+}
+
+fn refresh_failed(last_error: Option<BloraError>) -> BloraError {
+    match last_error {
+        Some(error) => BloraError::provider(format!(
+            "CrewRouter 刷新登录失败（已重试 {MAX_RECOVERY_ATTEMPTS} 次）：{error}"
+        )),
+        None => login_expired(),
+    }
+}
+
+/// Sleep in short slices so cancellation interrupts retry backoff promptly.
+/// Returns `true` when cancelled.
+fn sleep_cancellable(total: Duration, cancel: &CancelToken) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < total {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let left = total.saturating_sub(started.elapsed());
+        std::thread::sleep(Duration::from_millis(50).min(left));
+    }
+    cancel.is_cancelled()
 }
 
 fn chat_completions_url(base_url: &str) -> String {

@@ -184,7 +184,7 @@ pub fn exchange_github_actions_oidc_with(
         }
         Err(ureq::Error::Transport(error)) => {
             return Err(BloraError::Other(format!(
-                "连接 CrewRouter OIDC 端点失败：{error}"
+                "连接 CrewRouter OIDC 端点失败（network error）：{error}"
             )));
         }
     };

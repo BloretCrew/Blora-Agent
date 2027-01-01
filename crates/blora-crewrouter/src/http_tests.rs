@@ -274,6 +274,68 @@ fn refresh_oauth_posts_refresh_grant_and_rotates_tokens() {
 }
 
 #[test]
+fn model_library_recovers_from_401_by_forcing_token_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("crewrouter.json");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let first = read_request(&mut stream).to_ascii_lowercase();
+        assert!(first.starts_with("get /api/user/model-library "), "{first}");
+        reply_json(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"error":"invalid_token","code":"invalid_token"}"#,
+        );
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let refresh = read_request(&mut stream);
+        assert!(refresh.starts_with("POST /oauth/token "), "{refresh}");
+        assert!(refresh.contains("grant_type=refresh_token"), "{refresh}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"fresh-access","refresh_token":"fresh-refresh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke","api_key_id":"7"}"#,
+        );
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let retry = read_request(&mut stream).to_ascii_lowercase();
+        assert!(retry.starts_with("get /api/user/model-library "), "{retry}");
+        let expected = format!("authorization: {} {}", "bearer", "fresh-access");
+        assert!(retry.contains(&expected), "{retry}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"teams":[{"team_id":7,"team_name":"Personal","team_description":"mine","is_personal":true,"is_default":true,"providers":[]}],"starred_models":[]}"#,
+        );
+    });
+    // Token is far from local expiry and disk matches memory, so only a forced
+    // refresh on 401 recovers the request.
+    let connection = Connection {
+        base_url: base,
+        api_key: String::new(),
+        key_id: None,
+        oauth: Some(OAuthCredential {
+            client_id: "blora-agent".to_owned(),
+            access_token: "old-access".to_owned(),
+            refresh_token: Some("old-refresh".to_owned()),
+            expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+            scope: DEFAULT_SCOPE.to_owned(),
+            api_key_id: None,
+        }),
+        account_username: None,
+    };
+    crate::save_connection_at(&config_path, &connection).unwrap();
+    let library = Client::with_config_path(connection, &config_path)
+        .model_library_tree()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(library.teams[0].id, "7");
+}
+
+#[test]
 fn model_library_refreshes_expired_oauth_before_authenticated_request() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("crewrouter.json");

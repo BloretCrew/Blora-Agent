@@ -25,6 +25,42 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY: Duration = Duration::from_millis(25);
 pub const DEFAULT_REFRESH_SKEW_SECS: i64 = 60;
 
+/// Whether a credential refresh failure is transient (network, timeout, rate
+/// limit, server 5xx, or refresh-lock contention) and worth retrying before
+/// asking the user to sign in again.
+#[must_use]
+pub fn is_transient_refresh_error(error: &BloraError) -> bool {
+    let text = error.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("invalid_grant") || lower.contains("invalid_token") {
+        return false;
+    }
+    if text.contains("登录已过期，请重新登录") && !text.contains("超时") {
+        return false;
+    }
+    if lower.contains("network error")
+        || lower.contains("transport")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || text.contains("稍后重试")
+        || text.contains("超时")
+        || text.contains("占用")
+        || text.contains("请重试")
+    {
+        return true;
+    }
+    if let Some(rest) = text.split("HTTP ").nth(1)
+        && let Some(digits) = rest.split(|c: char| !c.is_ascii_digit()).next()
+        && let Ok(code) = digits.parse::<u16>()
+    {
+        return matches!(
+            code,
+            408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529
+        );
+    }
+    false
+}
+
 fn locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -111,14 +147,19 @@ pub fn refresh_connection_forced_at(
     path: &Path,
     used_access_token: &str,
 ) -> Result<Option<Connection>> {
-    refresh_connection_at(path, used_access_token, None, i64::MAX / 4)
+    refresh_inner(
+        path,
+        used_access_token,
+        None,
+        DEFAULT_REFRESH_SKEW_SECS,
+        None,
+        true,
+    )
 }
 
-pub(crate) fn ensure_fresh_at(
-    path: &Path,
-    connection: &Connection,
-    skew_secs: i64,
-) -> Result<Connection> {
+/// Path-aware variant of `ensure_fresh` for embedders and tests that keep the
+/// connection file outside the default config directory.
+pub fn ensure_fresh_at(path: &Path, connection: &Connection, skew_secs: i64) -> Result<Connection> {
     ensure_fresh_inner(path, connection, skew_secs, None)
 }
 
@@ -157,6 +198,7 @@ fn ensure_fresh_inner(
         Some(connection),
         skew_secs,
         guard,
+        false,
     )?
     .ok_or_else(|| BloraError::Other("CrewRouter 登录已过期，请重新登录".into()))
 }
@@ -167,7 +209,7 @@ pub(crate) fn refresh_connection_at(
     fallback: Option<&Connection>,
     skew_secs: i64,
 ) -> Result<Option<Connection>> {
-    refresh_inner(path, used_access_token, fallback, skew_secs, None)
+    refresh_inner(path, used_access_token, fallback, skew_secs, None, false)
 }
 
 fn refresh_inner(
@@ -176,6 +218,7 @@ fn refresh_inner(
     fallback: Option<&Connection>,
     skew_secs: i64,
     guard: Option<RefreshGuard<'_>>,
+    force: bool,
 ) -> Result<Option<Connection>> {
     let deadline = guard.map(|(deadline, _)| deadline);
     let timeout_error = || BloraError::Other("CrewRouter 凭据刷新超时".into());
@@ -217,7 +260,7 @@ fn refresh_inner(
                 // Another process refreshed this chain while we waited.
                 return Ok(disk);
             }
-            if !needs_refresh(oauth, skew_secs) {
+            if !force && !needs_refresh(oauth, skew_secs) {
                 return Ok(disk);
             }
             oauth.clone()
@@ -255,7 +298,16 @@ fn refresh_inner(
             Some("invalid_grant") | Some("invalid_token") => {
                 BloraError::Other("CrewRouter 登录已过期，请重新登录".into())
             }
-            _ => BloraError::Other(error.to_string()),
+            // Transport failures (status 0) and rate limits / server errors are
+            // transient: keep status / network markers so retry classifiers can
+            // back off and retry instead of prompting for a new login.
+            _ if error.status == 0 => BloraError::Other(format!(
+                "CrewRouter 刷新登录网络错误（network error）：{error}"
+            )),
+            _ => BloraError::Other(format!(
+                "CrewRouter 刷新登录服务错误（HTTP {}）：{}",
+                error.status, error.message
+            )),
         })?
     };
     let mut connection = disk
@@ -489,6 +541,40 @@ mod tests {
         assert!(err.to_string().contains("redirected"));
         assert_eq!(load_connection_at(&path).unwrap(), Some(bound));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn transient_refresh_error_detection_distinguishes_grant_rejection() {
+        assert!(!is_transient_refresh_error(&BloraError::Other(
+            "CrewRouter 登录已过期，请重新登录".into(),
+        )));
+        assert!(!is_transient_refresh_error(&BloraError::Other(
+            "CrewRouter HTTP 400 (invalid_grant): bad grant".into(),
+        )));
+        assert!(is_transient_refresh_error(&BloraError::Other(
+            "CrewRouter 刷新登录网络错误（network error）：CrewRouter HTTP 0".into(),
+        )));
+        assert!(is_transient_refresh_error(&BloraError::Other(
+            "CrewRouter 刷新登录服务错误（HTTP 503）：busy".into(),
+        )));
+        assert!(is_transient_refresh_error(&BloraError::Other(
+            "CrewRouter 凭据刷新被其他进程占用，请稍后重试".into(),
+        )));
+    }
+
+    #[test]
+    fn forced_refresh_exchanges_unexpired_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = refresh_server(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crewrouter.json");
+        save_connection_at(&path, &connection(&base, "old-access", "old-refresh", 3600)).unwrap();
+        let refreshed = refresh_connection_forced_at(&path, "old-access")
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.oauth.unwrap().access_token, "new-access");
+        assert_eq!(server.join().unwrap(), 1);
     }
 
     #[test]

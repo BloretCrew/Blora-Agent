@@ -31,10 +31,11 @@ pub use github_actions_oidc::{
     save_oidc_connection_at,
 };
 mod oauth_refresh;
-use oauth_refresh::{DEFAULT_REFRESH_SKEW_SECS, ensure_fresh_at};
+use oauth_refresh::DEFAULT_REFRESH_SKEW_SECS;
 pub use oauth_refresh::{
-    ensure_fresh, ensure_fresh_until, refresh_connection_forced, refresh_connection_forced_at,
-    refresh_connection_if_stale, refresh_connection_if_stale_at,
+    ensure_fresh, ensure_fresh_at, ensure_fresh_until, is_transient_refresh_error,
+    refresh_connection_forced, refresh_connection_forced_at, refresh_connection_if_stale,
+    refresh_connection_if_stale_at,
 };
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -311,19 +312,41 @@ impl Client {
     /// Refresh an expiring OAuth access token before a management request.
     /// Model calls already do this through `CrewRouterProvider`; the catalog,
     /// routing and key management endpoints need it too or they start returning
-    /// 401 once the 15-minute access token expires.
+    /// 401 once the 15-minute access token expires. Transient refresh failures
+    /// are retried briefly before surfacing an error.
     fn prepared_connection(&self) -> std::result::Result<Connection, CrewError> {
         if self.connection.oauth.is_none() {
             return Ok(self.connection.clone());
         }
-        let result = match self.config_path.as_deref() {
-            Some(path) => ensure_fresh_at(path, &self.connection, DEFAULT_REFRESH_SKEW_SECS),
-            None => ensure_fresh(&self.connection, DEFAULT_REFRESH_SKEW_SECS),
-        };
-        result.map_err(|error| CrewError {
+        let mut last_error = None;
+        for attempt in 0..3u32 {
+            let result = match self.config_path.as_deref() {
+                Some(path) => ensure_fresh_at(path, &self.connection, DEFAULT_REFRESH_SKEW_SECS),
+                None => ensure_fresh(&self.connection, DEFAULT_REFRESH_SKEW_SECS),
+            };
+            match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) if is_transient_refresh_error(&error) => {
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(200 * (1u64 << attempt)));
+                    }
+                    last_error = Some(error);
+                }
+                Err(error) => {
+                    return Err(CrewError {
+                        status: 0,
+                        code: Some("login_expired".to_owned()),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        let error =
+            last_error.unwrap_or_else(|| BloraError::Other("令牌刷新暂时失败，请稍后重试".into()));
+        Err(CrewError {
             status: 0,
-            code: Some("login_expired".to_owned()),
-            message: error.to_string(),
+            code: Some("refresh_retryable".to_owned()),
+            message: format!("CrewRouter 刷新登录暂时失败（已重试）：{error}"),
         })
     }
     pub fn set_oauth_credential(&mut self, credential: OAuthCredential) {
@@ -782,60 +805,127 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> std::result::Result<Value, CrewError> {
-        let connection = self.prepared_connection()?;
-        let url = format!("{}{}", connection.base_url, path);
-        let mut req = self
-            .agent
-            .request(method, &url)
-            .set("Accept", "application/json");
-        req = apply_auth(req, &connection);
-        req = req.set("User-Agent", "blora-agent/0.1 CrewRouter-client");
-        if method == "PUT" || method == "POST" {
-            req = req.set("Content-Type", "application/json");
-        }
-        match body {
-            Some(value) => req.send_json(value),
-            None => req.call(),
-        }
-        .map(|res| res.into_reader())
-        .map_err(|error| match error {
-            ureq::Error::Status(status, res) => redact_error(
-                &connection,
-                parse_error(status, &res.into_string().unwrap_or_default()),
-            ),
-            ureq::Error::Transport(error) => CrewError {
-                status: 0,
-                code: None,
-                message: format!("网络连接失败：{error}"),
-            },
+        let idempotent = method == "GET" || method == "HEAD";
+        self.send_with_recovery(true, idempotent, |connection| {
+            let url = format!("{}{}", connection.base_url, path);
+            let mut req = self
+                .agent
+                .request(method, &url)
+                .set("Accept", "application/json");
+            req = apply_auth(req, connection);
+            req = req.set("User-Agent", "blora-agent/0.1 CrewRouter-client");
+            if method == "PUT" || method == "POST" {
+                req = req.set("Content-Type", "application/json");
+            }
+            match &body {
+                Some(value) => req.send_json(value.clone()),
+                None => req.call(),
+            }
+            .map_err(Box::new)
         })
-        .and_then(read_json)
     }
-    fn get(&self, path: &str, authenticated: bool) -> std::result::Result<Value, CrewError> {
-        let connection = if authenticated {
+
+    fn send_with_recovery(
+        &self,
+        authenticated: bool,
+        idempotent: bool,
+        send_once: impl Fn(&Connection) -> std::result::Result<ureq::Response, Box<ureq::Error>>,
+    ) -> std::result::Result<Value, CrewError> {
+        const MAX_AUTH_RECOVERIES: u32 = 2;
+        const MAX_TRANSPORT_RETRIES: u32 = 2;
+        let mut connection = if authenticated {
             self.prepared_connection()?
         } else {
             self.connection.clone()
         };
-        let url = format!("{}{}", connection.base_url, path);
-        let mut req = self.agent.get(&url).set("Accept", "application/json");
-        if authenticated {
-            req = apply_auth(req, &connection);
+        let mut auth_retries = 0u32;
+        let mut transport_retries = 0u32;
+        loop {
+            match send_once(&connection).map_err(|e| *e) {
+                Ok(res) => return read_json(res.into_reader()),
+                Err(ureq::Error::Status(status, res)) => {
+                    let raw = res.into_string().unwrap_or_default();
+                    if authenticated
+                        && status == 401
+                        && connection.oauth.is_some()
+                        && auth_retries < MAX_AUTH_RECOVERIES
+                    {
+                        auth_retries += 1;
+                        let used = connection
+                            .oauth
+                            .as_ref()
+                            .map(|oauth| oauth.access_token.as_str())
+                            .unwrap_or_default();
+                        let refreshed = match self.config_path.as_deref() {
+                            Some(path) => refresh_connection_forced_at(path, used),
+                            None => refresh_connection_forced(used),
+                        };
+                        match refreshed {
+                            Ok(Some(fresh)) => {
+                                let changed = fresh
+                                    .oauth
+                                    .as_ref()
+                                    .map(|oauth| oauth.access_token.as_str())
+                                    != Some(used);
+                                connection = fresh;
+                                if !changed {
+                                    std::thread::sleep(Duration::from_millis(
+                                        200 * u64::from(auth_retries),
+                                    ));
+                                }
+                                continue;
+                            }
+                            Ok(None) => {
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                            Err(error) if is_transient_refresh_error(&error) => {
+                                std::thread::sleep(Duration::from_millis(
+                                    200 * u64::from(auth_retries),
+                                ));
+                                continue;
+                            }
+                            Err(_) => {
+                                return Err(CrewError {
+                                    status: 401,
+                                    code: Some("login_expired".to_owned()),
+                                    message:
+                                        "CrewRouter 登录已过期，请重新登录（blora connect login）"
+                                            .into(),
+                                });
+                            }
+                        }
+                    }
+                    let error = redact_error(&connection, parse_error(status, &raw));
+                    return Err(error);
+                }
+                Err(ureq::Error::Transport(error)) => {
+                    if idempotent && transport_retries < MAX_TRANSPORT_RETRIES {
+                        transport_retries += 1;
+                        std::thread::sleep(Duration::from_millis(
+                            200 * u64::from(transport_retries),
+                        ));
+                        continue;
+                    }
+                    return Err(CrewError {
+                        status: 0,
+                        code: None,
+                        message: format!("网络连接失败：{error}"),
+                    });
+                }
+            }
         }
-        req.call()
-            .map(|res| res.into_reader())
-            .map_err(|error| match error {
-                ureq::Error::Status(status, res) => redact_error(
-                    &connection,
-                    parse_error(status, &res.into_string().unwrap_or_default()),
-                ),
-                ureq::Error::Transport(error) => CrewError {
-                    status: 0,
-                    code: None,
-                    message: format!("网络连接失败：{error}"),
-                },
-            })
-            .and_then(read_json)
+    }
+
+    fn get(&self, path: &str, authenticated: bool) -> std::result::Result<Value, CrewError> {
+        self.send_with_recovery(authenticated, true, |connection| {
+            let url = format!("{}{}", connection.base_url, path);
+            let mut req = self.agent.get(&url).set("Accept", "application/json");
+            if authenticated {
+                req = apply_auth(req, connection);
+            }
+            req.call().map_err(Box::new)
+        })
     }
 }
 fn apply_auth(request: ureq::Request, connection: &Connection) -> ureq::Request {

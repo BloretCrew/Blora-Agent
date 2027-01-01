@@ -42,6 +42,8 @@ pub fn http_status(err: &BloraError) -> Option<u16> {
     rest.split(|ch: char| !ch.is_ascii_digit())
         .next()
         .and_then(|digits| digits.parse::<u16>().ok())
+        // HTTP 0 is used for transport failures where no response arrived.
+        .filter(|status| *status != 0)
 }
 
 #[must_use]
@@ -69,12 +71,14 @@ pub fn classify(err: &BloraError) -> RetryClass {
     }
     let text = err.to_string().to_ascii_lowercase();
     if text.contains("transport:")
+        || text.contains("network error")
         || text.contains("timed out")
         || text.contains("timeout")
         || text.contains("connection")
         || text.contains("stream ended before")
         || text.contains("temporar")
         || text.contains("overloaded")
+        || text.contains("稍后重试")
     {
         RetryClass::Retry
     } else {
@@ -123,6 +127,32 @@ mod tests {
             RetryClass::Retry
         );
         assert_eq!(classify(&BloraError::Cancelled), RetryClass::Fatal);
+    }
+
+    #[test]
+    fn crewrouter_refresh_errors_classify_by_transient_vs_fatal() {
+        // HTTP 0 is a transport failure, not a client status.
+        let network = BloraError::provider(
+            "CrewRouter 刷新登录失败：CrewRouter 刷新登录网络错误（network error）：CrewRouter HTTP 0: Network error: timed out",
+        );
+        assert_eq!(http_status(&network), None);
+        assert_eq!(classify(&network), RetryClass::Retry);
+        assert_eq!(
+            classify(&BloraError::provider(
+                "CrewRouter HTTP 503: Service Unavailable"
+            )),
+            RetryClass::Retry
+        );
+        assert_eq!(
+            classify(&BloraError::provider(
+                "CrewRouter 凭据刷新被其他进程占用，请稍后重试",
+            )),
+            RetryClass::Retry
+        );
+        assert_eq!(
+            classify(&BloraError::provider("CrewRouter 登录已过期，请重新登录")),
+            RetryClass::Fatal
+        );
     }
 
     #[test]

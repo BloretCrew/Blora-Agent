@@ -183,6 +183,17 @@ mod oauth_tests {
         assert_eq!(completion.text, "hi");
     }
 
+    fn refreshed_token_body(access: &str, refresh: &str) -> String {
+        serde_json::json!({
+            "access_token": access,
+            "refresh_token": refresh,
+            "token_type": "Bearer",
+            "expires_in": 900,
+            "scope": "gateway:invoke",
+        })
+        .to_string()
+    }
+
     #[test]
     fn oauth_401_without_newer_credential_asks_to_sign_in_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -191,10 +202,17 @@ mod oauth_tests {
         let path = write_credential(&dir, &connection(&base, "", Some(oauth("old-token"))));
         let (server, _seen) = serve(
             listener,
-            vec![(
-                "401 Unauthorized".into(),
-                r#"{"error":"unauthorized"}"#.into(),
-            )],
+            vec![
+                (
+                    "401 Unauthorized".into(),
+                    r#"{"error":"unauthorized"}"#.into(),
+                ),
+                (
+                    "400 Bad Request".into(),
+                    r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#
+                        .into(),
+                ),
+            ],
         );
         let mut provider = CrewRouterProvider::new(connection(&base, "", Some(oauth("old-token"))));
         provider.config_path = Some(path);
@@ -203,6 +221,138 @@ mod oauth_tests {
             .unwrap_err();
         server.join().unwrap();
         assert!(format!("{error}").contains("重新登录"), "{error}");
+    }
+
+    #[test]
+    fn oauth_401_with_unexpired_local_token_forces_refresh_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Disk still holds the same token with plenty of lifetime left; a stale-only
+        // refresh would skip the token exchange and fail with 401 again.
+        let path = write_credential(&dir, &connection(&base, "", Some(oauth("old-token"))));
+        let (server, seen) = serve(
+            listener,
+            vec![
+                (
+                    "401 Unauthorized".into(),
+                    r#"{"error":"unauthorized"}"#.into(),
+                ),
+                (
+                    "200 OK".into(),
+                    refreshed_token_body("forced-new-token", "rotated-refresh"),
+                ),
+                ("200 OK".into(), sse_body()),
+            ],
+        );
+        let mut provider = CrewRouterProvider::new(connection(&base, "", Some(oauth("old-token"))));
+        provider.config_path = Some(path);
+        let completion = provider
+            .complete(&request(), &CancelToken::new(), &mut |_| Ok(()))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(completion.text, "hi");
+        let heads = seen.lock().unwrap();
+        assert_eq!(heads.len(), 3);
+        assert!(
+            heads[1].contains("grant_type=refresh_token"),
+            "{}",
+            heads[1]
+        );
+        let expected_auth = format!("authorization: {} {}", "bearer", "forced-new-token");
+        assert!(heads[2].contains(&expected_auth), "{}", heads[2]);
+    }
+
+    #[test]
+    fn oauth_transient_preflight_refresh_failures_are_retried_until_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut expired = oauth("old-token");
+        expired.expires_at = Some(chrono::Utc::now().timestamp() + 5);
+        let path = write_credential(&dir, &connection(&base, "", Some(expired.clone())));
+        let (server, seen) = serve(
+            listener,
+            vec![
+                ("503 Service Unavailable".into(), "upstream busy".into()),
+                (
+                    "200 OK".into(),
+                    refreshed_token_body("preflight-token", "r-pre"),
+                ),
+                ("200 OK".into(), sse_body()),
+            ],
+        );
+        let mut provider = CrewRouterProvider::new(connection(&base, "", Some(expired)));
+        provider.config_path = Some(path);
+        let completion = provider
+            .complete(&request(), &CancelToken::new(), &mut |_| Ok(()))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(completion.text, "hi");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn oauth_transient_refresh_failure_on_401_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let path = write_credential(&dir, &connection(&base, "", Some(oauth("old-token"))));
+        let (server, seen) = serve(
+            listener,
+            vec![
+                (
+                    "401 Unauthorized".into(),
+                    r#"{"error":"unauthorized"}"#.into(),
+                ),
+                ("502 Bad Gateway".into(), "bad gateway".into()),
+                (
+                    "200 OK".into(),
+                    refreshed_token_body("after-retry-token", "r-401"),
+                ),
+                ("200 OK".into(), sse_body()),
+            ],
+        );
+        let mut provider = CrewRouterProvider::new(connection(&base, "", Some(oauth("old-token"))));
+        provider.config_path = Some(path);
+        let completion = provider
+            .complete(&request(), &CancelToken::new(), &mut |_| Ok(()))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(completion.text, "hi");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn oauth_persistent_401_retries_are_bounded_and_ask_for_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let path = write_credential(&dir, &connection(&base, "", Some(oauth("old-token"))));
+        let mut responses = Vec::new();
+        for i in 0..3 {
+            responses.push((
+                "401 Unauthorized".into(),
+                r#"{"error":"unauthorized"}"#.to_owned(),
+            ));
+            responses.push((
+                "200 OK".into(),
+                refreshed_token_body(&format!("cycle-{i}-token"), &format!("r-cycle-{i}")),
+            ));
+        }
+        responses.push((
+            "401 Unauthorized".into(),
+            r#"{"error":"unauthorized"}"#.to_owned(),
+        ));
+        let (server, seen) = serve(listener, responses);
+        let mut provider = CrewRouterProvider::new(connection(&base, "", Some(oauth("old-token"))));
+        provider.config_path = Some(path);
+        let error = provider
+            .complete(&request(), &CancelToken::new(), &mut |_| Ok(()))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{error}").contains("重新登录"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 7);
     }
 
     #[test]
