@@ -9,7 +9,7 @@ use crate::channels_wizard::{
     permission_mode_label, platform_label, qr_halfblock_rows, scope_label, short_group_id,
 };
 use crate::snowluma_wizard::{
-    LAST_STEP, STEP_TITLES, SlAction, SlRow, action_label, rows as sl_rows,
+    LAST_STEP, STEP_TITLES, SlAction, SlRow, action_label, rows as sl_rows, sl_channel_online,
 };
 use crate::theme::Theme;
 use blora_types::channels::{ChannelPermissionInfo, ChannelPermissionStatus};
@@ -434,6 +434,14 @@ fn sl_field_line(
 }
 
 fn render_sl_notice(lines: &mut Vec<Line<'static>>, channels: &ChannelsState, theme: &Theme) {
+    // Suppress stale "QQ not logged in" test hints once the SnowLuma channel is
+    // already connected online (notices persist across polls until replaced).
+    if sl_channel_online(channels)
+        && let Some((text, _)) = &channels.sl_wizard.notice
+        && text.contains("尚未登录")
+    {
+        return;
+    }
     if let Some((text, is_err)) = &channels.sl_wizard.notice {
         let style = if *is_err {
             theme.fg(theme.rose)
@@ -659,7 +667,12 @@ fn render_snowluma_wizard(
             .pointer("/qqRuntime/qrLoginUrl")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        if has_qr {
+        if sl_channel_online(channels) {
+            info_lines.push(Line::from(Span::styled(
+                "  QQ 已登录在线：Blora 已通过 OneBot WebSocket 连接，可直接在 QQ 私聊或群内 @ 机器人对话。",
+                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+            )));
+        } else if has_qr {
             let msg = if draw_qq_qr {
                 "  QQ 已自动拉起并注入：请用手机 QQ 扫描右侧二维码登录，扫码后渠道自动上线。"
             } else {
@@ -1070,9 +1083,16 @@ fn render_sl_full_qq_qr(
         )));
     }
     info.push(Line::from(""));
-    info.push(Line::from("1. 用手机 QQ「扫一扫」扫描二维码"));
-    info.push(Line::from("2. 在手机上确认登录（必要时按提示做设备验证）"));
-    info.push(Line::from("3. 登录后 OneBot 自动监听，渠道自动上线"));
+    if online && qr_url.is_none() {
+        info.push(Line::from(Span::styled(
+            "QQ 已完成扫码登录，无需再次扫码；可直接在 QQ 私聊或群内 @ 机器人对话。",
+            theme.fg(theme.sage),
+        )));
+    } else {
+        info.push(Line::from("1. 用手机 QQ「扫一扫」扫描二维码"));
+        info.push(Line::from("2. 在手机上确认登录（必要时按提示做设备验证）"));
+        info.push(Line::from("3. 登录后 OneBot 自动监听，渠道自动上线"));
+    }
     if !online && qr_url.is_none() {
         info.push(Line::from(Span::styled(
             "提示：也可按 o 打开 SnowLuma WebUI 后台查看 QQ 窗口扫码",

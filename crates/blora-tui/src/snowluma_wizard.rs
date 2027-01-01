@@ -477,6 +477,13 @@ pub(crate) fn rows(state: &ChannelsState) -> Vec<SlRow> {
     }
 }
 
+pub(crate) fn sl_channel_online(state: &ChannelsState) -> bool {
+    state
+        .items
+        .iter()
+        .any(|i| i.config.platform == "snowluma" && i.state == "online")
+}
+
 pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
     let w = &state.sl_wizard;
     match action {
@@ -565,6 +572,8 @@ pub(crate) fn action_label(action: SlAction, state: &ChannelsState) -> String {
                 .is_some_and(|s| !s.trim().is_empty());
             if has_qr {
                 "显示 QQ 登录二维码（全屏大字，推荐手机 QQ 扫码）".to_owned()
+            } else if sl_channel_online(state) {
+                "QQ 已登录在线（查看登录与连接状态）".to_owned()
             } else {
                 "QQ 登录二维码（等待生成 / 未就绪，点击查看）".to_owned()
             }
@@ -2080,5 +2089,46 @@ mod tests {
         handle_channels_pointer(&mut settings, Some(&hit), None, &mut status);
         assert_eq!(settings.channels.screen, ChannelsScreen::Deploy);
         assert!(settings.channels.sl_wizard.panel_mode);
+    }
+
+    #[test]
+    fn panel_online_hides_stale_not_logged_in_hints() {
+        let mut settings = SettingsDialog::default();
+        open_panel(&mut settings, None);
+        settings.channels.loading = false;
+        settings.channels.deploy_status = json!({
+            "running": true, "installed": true, "version": "2.4.2",
+            "method": "native", "mode": "websocket",
+            "webuiUrl": "http://127.0.0.1:5099",
+            "qqRuntime": { "managed": true, "display": ":91", "qrLoginUrl": Value::Null }
+        });
+        let cfg = blora_types::channels::ChannelConfig::new("snowluma", "sl-online");
+        let (_, previews) = cfg.redacted();
+        settings.channels.items = vec![blora_types::channels::ChannelStatusInfo {
+            config: cfg,
+            previews,
+            state: "online".to_owned(),
+            last_error: None,
+            connected_at: None,
+            platform_permissions: vec![],
+            group_permissions: Default::default(),
+        }];
+        settings.channels.sl_wizard.notice = Some((
+            "SnowLuma 运行中但 QQ 尚未登录/加载。请启动 QQ 客户端".to_owned(),
+            true,
+        ));
+
+        assert_eq!(
+            action_label(SlAction::ShowQqQr, &settings.channels),
+            "QQ 已登录在线（查看登录与连接状态）"
+        );
+        let rendered = render_sl_text(&settings, 0);
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("QQ已登录在线：Blora已通过OneBotWebSocket连接"),
+            "{compact}"
+        );
+        assert!(!compact.contains("尚未登录/加载"), "{compact}");
+        assert!(!compact.contains("二维码尚未生成或正在刷新"), "{compact}");
     }
 }
