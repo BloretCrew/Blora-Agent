@@ -43,6 +43,10 @@ async function testLocalAdapterSideSessions() {
   const requests = [];
   const sessions = [
     { id: 'ses_main', workspace_path: '/tmp/ws', title: '主会话', mode: 'code', updated_at: '2026-01-01T00:00:00Z', last_sequence: 4 },
+    { id: 'ses_fork', parent_session_id: 'ses_main', workspace_path: '/tmp/ws', title: '主会话 (fork)', mode: 'code', updated_at: '2026-01-01T00:02:00Z', last_sequence: 2 },
+    { id: 'ses_recap', parent_session_id: 'ses_main', workspace_path: '/tmp/ws', title: '[recap] 自动回顾', mode: 'code', updated_at: '2026-01-01T00:03:00Z', last_sequence: 2 },
+    { id: 'ses_subagent', parent_session_id: 'ses_main', workspace_path: '/tmp/ws', title: 'subagent: worker', mode: 'code', updated_at: '2026-01-01T00:04:00Z', last_sequence: 2 },
+    { id: 'ses_child_untitled', parent_session_id: 'ses_main', workspace_path: '/tmp/ws', title: null, mode: 'code', updated_at: '2026-01-01T00:05:00Z', last_sequence: 2 },
   ];
   const nativeFetch = async (url, init = {}) => {
     const parsed = new URL(String(url), 'http://127.0.0.1:18571');
@@ -72,9 +76,10 @@ async function testLocalAdapterSideSessions() {
   assert.equal(side.id, 'ses_side');
   assert.equal(side.parentThreadId, 'ses_main');
   assert.match(requests.at(-1).body, /"title":"侧边对话"/);
+  assert.match(requests.at(-1).body, /"kind":"side"/);
 
   const mainThreads = await (await window.fetch('/api/connectors/threads')).json();
-  assert.deepEqual(mainThreads.map(item => item.id), ['ses_main']);
+  assert.deepEqual(mainThreads.map(item => item.id).sort(), ['ses_fork', 'ses_main']);
 
   const sideThreads = await (await window.fetch('/api/connectors/threads?kind=side&parentThreadId=ses_main')).json();
   assert.deepEqual(sideThreads.map(item => item.id), ['ses_side']);

@@ -75,7 +75,7 @@ impl RightPanel {
         }
         let workspace_path = workspace.display().to_string();
         let created = client
-            .create_session_with_options(None, Some(&workspace_path), Some(Mode::Code.as_str()))
+            .create_side_session(&workspace_path)
             .map_err(|error| format!("无法创建侧聊会话：{error}"))?;
         let id = created
             .get("id")

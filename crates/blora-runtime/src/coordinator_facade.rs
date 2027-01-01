@@ -25,6 +25,29 @@ impl Runtime {
         self.store.list_sessions()
     }
 
+    pub fn mark_side_session(&self, session_id: &SessionId) -> Result<()> {
+        self.store
+            .set_session_setting(session_id, "session.kind", "side")
+    }
+
+    pub fn is_side_session(&self, session_id: &SessionId) -> Result<bool> {
+        Ok(self
+            .store
+            .get_session_setting(session_id, "session.kind")?
+            .as_deref()
+            == Some("side"))
+    }
+
+    pub fn list_main_sessions(&self) -> Result<Vec<SessionSummary>> {
+        let mut visible = Vec::new();
+        for session in self.list_sessions()? {
+            if !self.is_side_session(&session.id)? {
+                visible.push(session);
+            }
+        }
+        Ok(visible)
+    }
+
     pub fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
         self.store.prune_empty_sessions(keep)
     }

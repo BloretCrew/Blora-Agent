@@ -303,6 +303,35 @@ mod tests {
     use blora_types::Mode;
 
     #[test]
+    fn local_summaries_exclude_marked_side_sessions() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runtime = blora_runtime::Runtime::new(store);
+        let main = runtime
+            .create_session(CreateSession {
+                title: Some("main".into()),
+                workspace_path: "/tmp/project".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let side = runtime
+            .create_session(CreateSession {
+                title: Some("侧边对话".into()),
+                workspace_path: "/tmp/project".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        runtime.mark_side_session(&side).unwrap();
+
+        let summaries = SessionPickerBackend::session_summaries(&runtime).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, main);
+        assert!(runtime.is_side_session(&side).unwrap());
+        assert!(!runtime.is_side_session(&main).unwrap());
+    }
+
+    #[test]
     fn session_key_gates_consume_only_their_original_edit_and_navigation_keys() {
         let sessions = Vec::new();
         let coordinator = PickerCoordinator::new(1);
@@ -765,7 +794,7 @@ pub trait SessionPickerBackend: Send + Sync {
 
 impl SessionPickerBackend for blora_runtime::Runtime {
     fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
-        blora_runtime::Runtime::list_sessions(self).map_err(|error| error.to_string())
+        blora_runtime::Runtime::list_main_sessions(self).map_err(|error| error.to_string())
     }
 
     fn session_message_previews(

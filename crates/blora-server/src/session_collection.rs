@@ -25,6 +25,8 @@ pub(crate) struct CreateBody {
     pub(crate) model: Option<String>,
     #[serde(default)]
     pub(crate) permission_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +34,8 @@ pub(super) struct SessionListQuery {
     q: Option<String>,
     #[serde(default)]
     include_children: bool,
+    #[serde(default)]
+    include_side: bool,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +115,10 @@ pub(super) async fn search_session_page(
         .filter(|hit| {
             SessionId::parse(&hit.session_id)
                 .ok()
-                .is_some_and(|session_id| ensure_session(&state, &headers, &session_id).is_ok())
+                .is_some_and(|session_id| {
+                    !state.runtime.is_side_session(&session_id).unwrap_or(false)
+                        && ensure_session(&state, &headers, &session_id).is_ok()
+                })
         })
         .collect::<Vec<_>>();
     let next_cursor = next.map(|(at, rowid)| {
@@ -168,27 +175,40 @@ pub(super) async fn list_sessions(
     headers: HttpHeaderMap,
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<Vec<SessionListItem>>, ApiError> {
-    let user = current_user(&state, &headers)?;
-    let owned_user_id = user.filter(|_| !query.include_children).map(|item| item.id);
+    // Visibility is decided uniformly by ensure_session below, independent of
+    // include_children. Filtering by user_id only when include_children=false
+    // both bypassed user scoping for TUI clients and hid unowned (user_id IS NULL)
+    // CLI/TUI sessions from logged-in Passport sessions that ensure_session
+    // explicitly allows opening.
+    current_user(&state, &headers)?;
     let runtime = state.runtime.clone();
     let search_q = query.q.filter(|value| !value.trim().is_empty());
+    let include_children = query.include_children;
+    let include_side = query.include_side;
     let sessions = tokio::task::spawn_blocking(move || {
-        let user_id = owned_user_id.as_deref();
-        if let Some(q) = search_q {
-            runtime.search_sessions_for_user(&q, user_id)
+        let sessions = if let Some(q) = search_q {
+            runtime.search_sessions_for_user(&q, None)
         } else {
-            runtime.list_sessions_for_user(user_id)
+            runtime.list_sessions()
+        }?;
+        let mut visible = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            if !include_children && session.parent_session_id.is_some() {
+                continue;
+            }
+            if !include_side && runtime.is_side_session(&session.id).unwrap_or(false) {
+                continue;
+            }
+            visible.push(session);
         }
+        Ok::<_, blora_types::BloraError>(visible)
     })
     .await
     .map_err(|error| ApiError(error.to_string()))?
     .map_err(ApiError::from)?;
     let out = sessions
         .into_iter()
-        .filter(|session| {
-            (query.include_children || session.parent_session_id.is_none())
-                && ensure_session(&state, &headers, &session.id).is_ok()
-        })
+        .filter(|session| ensure_session(&state, &headers, &session.id).is_ok())
         .map(|session| SessionListItem {
             id: session.id.to_string(),
             parent_session_id: session.parent_session_id.as_ref().map(ToString::to_string),
@@ -211,6 +231,9 @@ pub(super) async fn create_session(
     Json(body): Json<CreateBody>,
 ) -> Result<Json<SessionJson>, ApiError> {
     let user = current_user(&state, &headers)?;
+    if body.kind.as_deref().is_some_and(|kind| kind != "side") {
+        return Err(ApiError("invalid session kind".to_owned()));
+    }
     let workspace = workbench::bounded_path(&state, body.workspace.as_deref().unwrap_or("."))?
         .display()
         .to_string();
@@ -300,6 +323,12 @@ pub(super) async fn create_session(
             .set_session_user(&id, &user.id)
             .map_err(ApiError::from)?;
     }
+    if body.kind.as_deref() == Some("side") {
+        state
+            .runtime
+            .mark_side_session(&id)
+            .map_err(ApiError::from)?;
+    }
     to_json(&state, &id).map(Json)
 }
 
@@ -360,6 +389,7 @@ mod tests {
                 provider: None,
                 model: None,
                 permission_mode: None,
+                kind: None,
             }),
         )
         .await
@@ -381,6 +411,7 @@ mod tests {
                 provider: Some("openai".to_owned()),
                 model: Some("gpt-4o".to_owned()),
                 permission_mode: Some("plan".to_owned()),
+                kind: None,
             }),
         )
         .await

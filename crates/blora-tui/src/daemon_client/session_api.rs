@@ -81,6 +81,18 @@ impl DaemonClient {
         )
     }
 
+    pub fn create_side_session(&self, workspace: &str) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            "/api/sessions",
+            &serde_json::json!({
+                "title": Value::Null,
+                "workspace": workspace,
+                "mode": "code",
+                "kind": "side",
+            }),
+        )
+    }
+
     pub fn set_session_harness(
         &self,
         session_id: &str,

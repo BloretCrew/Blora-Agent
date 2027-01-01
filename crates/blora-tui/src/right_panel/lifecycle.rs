@@ -261,6 +261,7 @@ impl RightPanel {
                     parent_session_id: None,
                 }) {
                     Ok(session) => {
+                        let _ = runtime.mark_side_session(&session);
                         self.chat = Some(SideChat::new(session, workspace));
                         self.chat_projection_dirty = true;
                     }

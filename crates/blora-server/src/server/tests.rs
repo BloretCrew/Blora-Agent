@@ -1273,6 +1273,255 @@ async fn session_picker_search_and_previews_hide_other_users_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_visibility_is_consistent_with_session_access() {
+    let h = OAuthHarness::new(false).await;
+    let web_user = h
+        .state
+        .runtime
+        .upsert_passport_user("web-alice", None, None, None, None, None, None)
+        .unwrap();
+    h.state.passport_sessions.lock().unwrap().insert(
+        "passport-web".to_owned(),
+        (
+            "web-alice".to_owned(),
+            Instant::now() + Duration::from_secs(3600),
+        ),
+    );
+    let cookie = "blora_passport_user=passport-web";
+
+    // Created like a local TUI / CLI session: no owning user_id row.
+    let tui_session = h
+        .state
+        .runtime
+        .create_session(CreateSession {
+            title: Some("tui session".to_owned()),
+            workspace_path: h.state.workspace.display().to_string(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    // A fork carries parent_session_id; user-facing and owned by web_user.
+    let (fork_status, _, fork_body) = h
+        .request(
+            &format!("/api/sessions/{tui_session}/fork"),
+            cookie,
+            Some(serde_json::json!({})),
+            "",
+        )
+        .await;
+    assert_eq!(fork_status, 200, "{fork_body}");
+    let fork_id: SessionId = serde_json::from_str::<serde_json::Value>(&fork_body)
+        .ok()
+        .and_then(|v| v["id"].as_str().map(ToOwned::to_owned))
+        .and_then(|id| SessionId::parse(&id).ok())
+        .expect("fork id");
+
+    let web_created = h
+        .request(
+            "/api/sessions",
+            cookie,
+            Some(serde_json::json!({"title":"web session"})),
+            "",
+        )
+        .await;
+    assert_eq!(web_created.0, 200, "{}", web_created.2);
+    let web_session = serde_json::from_str::<serde_json::Value>(&web_created.2)
+        .ok()
+        .and_then(|v| v["id"].as_str().map(ToOwned::to_owned))
+        .and_then(|id| SessionId::parse(&id).ok())
+        .unwrap();
+
+    let other_user = h.state.runtime.create_user("web-bob").unwrap().0;
+    let other_session = h
+        .state
+        .runtime
+        .create_session(CreateSession {
+            title: Some("bob private".to_owned()),
+            workspace_path: h.state.workspace.display().to_string(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    h.state
+        .runtime
+        .set_session_user(&other_session, &other_user.id)
+        .unwrap();
+
+    let ids = |body: &str| -> std::collections::BTreeSet<String> {
+        serde_json::from_str::<Vec<serde_json::Value>>(body)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row["id"].as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+
+    // Logged-in web list: sees the unowned TUI session and its own session,
+    // not Bob's session; default list omits children (the fork).
+    let (status, _, body) = h.request("/api/sessions", cookie, None, "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        ids(&body),
+        [tui_session.to_string(), web_session.to_string()]
+            .into_iter()
+            .collect()
+    );
+
+    // With include_children (TUI query), ownership scoping still applies and
+    // the user-facing fork is returned.
+    let (status, _, body) = h
+        .request("/api/sessions?include_children=true", cookie, None, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        ids(&body),
+        [
+            tui_session.to_string(),
+            fork_id.to_string(),
+            web_session.to_string()
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(!ids(&body).contains(&other_session.to_string()));
+    assert_ne!(web_user.id, other_user.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_include_children_does_not_bypass_require_auth_owner_scope() {
+    let h = OAuthHarness::new(true).await;
+    let (owner, owner_token) = h.state.runtime.create_user("list-owner").unwrap();
+    let (other, _) = h.state.runtime.create_user("list-other").unwrap();
+    for (title, user) in [("mine", &owner), ("theirs", &other)] {
+        let id = h
+            .state
+            .runtime
+            .create_session(CreateSession {
+                title: Some(title.to_owned()),
+                workspace_path: h.state.workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        h.state.runtime.set_session_user(&id, &user.id).unwrap();
+    }
+
+    for query in ["", "?include_children=true"] {
+        let (status, _, body) = h
+            .request(&format!("/api/sessions{query}"), "", None, &owner_token)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows.len(), 1, "query {query}: {body}");
+        assert_eq!(rows[0]["title"], "mine");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_sessions_are_hidden_from_main_lists_but_reachable_by_id() {
+    let h = OAuthHarness::new(false).await;
+    let create = |body: serde_json::Value| {
+        let h = &h;
+        async move {
+            let (status, _, text) = h.request("/api/sessions", "", Some(body), "").await;
+            (status, text)
+        }
+    };
+    let (status, main_body) = create(serde_json::json!({"title":"main topic"})).await;
+    assert_eq!(status, 200, "{main_body}");
+    let main_id = serde_json::from_str::<serde_json::Value>(&main_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, side_body) = create(serde_json::json!({"title":"侧边对话","kind":"side"})).await;
+    assert_eq!(status, 200, "{side_body}");
+    let side_id = serde_json::from_str::<serde_json::Value>(&side_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, _) = create(serde_json::json!({"title":"bad","kind":"other"})).await;
+    assert_eq!(status, 400);
+
+    for session_id in [&main_id, &side_id] {
+        let sid = SessionId::parse(session_id).unwrap();
+        let is_side = session_id == &side_id;
+        h.state
+            .runtime
+            .append_event(
+                &sid,
+                None,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: if is_side {
+                        "sidechatneedle".to_owned()
+                    } else {
+                        "mainchatneedle".to_owned()
+                    },
+                    ..blora_events::UserInput::default()
+                }),
+            )
+            .unwrap();
+    }
+
+    for (query, expected) in [
+        ("", 1),
+        ("?include_children=true", 1),
+        ("?q=%E4%BE%A7%E8%BE%B9", 0),
+        ("?q=%E4%BE%A7%E8%BE%B9&include_side=true", 1),
+    ] {
+        let (status, _, body) = h
+            .request(&format!("/api/sessions{query}"), "", None, "")
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows.len(), expected, "query {query}: {body}");
+        if expected == 1 && !query.contains("include_side") {
+            assert_eq!(rows[0]["id"], main_id);
+        }
+    }
+
+    let (status, _, body) = h
+        .request("/api/sessions?include_side=true", "", None, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&body)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, _, body) = h
+        .request("/api/sessions/search?q=sidechatneedle", "", None, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let (status, _, body) = h
+        .request("/api/sessions/search?q=mainchatneedle", "", None, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Opening a side session directly by id still works.
+    let (status, _, _) = h
+        .request(&format!("/api/sessions/{side_id}"), "", None, "")
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events() {
     let h = OAuthHarness::new(false).await;
     let (status, _, created) = h

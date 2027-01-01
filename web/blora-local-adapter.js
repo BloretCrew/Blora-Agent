@@ -633,15 +633,21 @@
     };
   }
 
+  function isInternalChildSession(row) {
+    if (!row || !row.parent_session_id) return false;
+    const title = String(row.title ?? '').trim();
+    return !title || title.startsWith('[recap') || title.startsWith('subagent:');
+  }
+
   async function handleThreads(pathname, url, method, body, signal) {
     if (pathname === '/api/connectors/threads') {
       if (method !== 'GET') return errorResponse(405, 'method not allowed');
-      const { response, data } = await nativeJson('/api/sessions');
-      if (!response.ok) return jsonResponse(data, response.status);
-      const all = Array.isArray(data) ? data : [];
       if (url.searchParams.get('kind') === 'side') {
         const parent = url.searchParams.get('parentThreadId') || '';
         if (!parent) return jsonResponse([]);
+        const { response, data } = await nativeJson('/api/sessions?include_children=true&include_side=true');
+        if (!response.ok) return jsonResponse(data, response.status);
+        const all = Array.isArray(data) ? data : [];
         const tracked = sideSessions()
           .filter(entry => entry.parentThreadId === parent)
           .map(entry => entry.id);
@@ -649,8 +655,15 @@
         const rows = tracked.map(id => byId.get(id)).filter(Boolean);
         return jsonResponse(await Promise.all(rows.map(threadSummary)));
       }
+      // Match TUI: include child rows from the API so user-facing forks stay
+      // visible, and hide only internal recap/subagent child sessions.
+      const { response, data } = await nativeJson('/api/sessions?include_children=true');
+      if (!response.ok) return jsonResponse(data, response.status);
+      const all = Array.isArray(data) ? data : [];
       const sideIds = sideSessionIds();
-      const rows = all.filter(row => !sideIds.has(String(row?.id ?? '')));
+      const rows = all.filter(row =>
+        !sideIds.has(String(row?.id ?? '')) && !isInternalChildSession(row)
+      );
       return jsonResponse(await Promise.all(rows.map(threadSummary)));
     }
     const threadMatch = pathname.match(/^\/api\/connectors\/threads\/([^/]+)(?:\/(.*))?$/);
@@ -1397,6 +1410,7 @@
             ...(title ? { title } : {}),
             ...(workspace ? { workspace } : {}),
             ...(explicitMode ? { mode: explicitMode } : {}),
+            ...(side ? { kind: 'side' } : {}),
           }),
         });
         if (!result.response.ok) return jsonResponse(result.data, result.response.status);

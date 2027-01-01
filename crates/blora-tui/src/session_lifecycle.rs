@@ -643,7 +643,7 @@ pub(crate) fn initialize_sessions(
     if let Some(runtime) = runtime {
         let keep = sessions.first().map(|row| row.id.clone());
         if runtime.prune_empty_sessions(keep.as_ref()).unwrap_or(0) > 0 {
-            sessions = runtime.list_sessions()?;
+            sessions = runtime.list_main_sessions()?;
         }
         if sessions.is_empty() {
             let defaults = runtime.new_session_defaults().ok();
@@ -656,7 +656,7 @@ pub(crate) fn initialize_sessions(
             let id = create_session(runtime, workspace, mode, None)?;
             let ws_key = crate::slash_support::workspace_preference_key(workspace);
             let _ = runtime.apply_new_session_defaults(&id, &ws_key);
-            sessions = runtime.list_sessions()?;
+            sessions = runtime.list_main_sessions()?;
         } else if let Some(initial) = sessions.get(initial_session_index(&sessions)) {
             // An empty session restored on startup should still inherit the
             // configured new-conversation defaults.
