@@ -20,6 +20,7 @@ mod event_pump;
 mod event_routing;
 mod foreground_run;
 mod frame_coordinator;
+mod group_timeline_sync;
 mod update_settings;
 use foreground_run::{Draft, ForegroundRun, RunTarget, SubmitCommit, commit_submit_outcome};
 mod git_dialog;
@@ -334,6 +335,12 @@ fn run_main(
         let mut git_frame =
             git_status::GitFrameCoordinator::new_with_wake(background_wake_sender.clone());
         let mut mcp_refresh = mcp_dialog_actions::LocalMcpRefresh::default();
+        let mut group_timeline_sync = group_timeline_sync::GroupTimelineSync::start(
+            scope,
+            runtime,
+            client.as_ref(),
+            background_wake_sender.clone(),
+        );
         let (update_notice_tx, update_notice_rx) =
             std::sync::mpsc::channel::<(String, Option<String>)>();
         let mut next_update_check = std::time::Instant::now() + std::time::Duration::from_secs(45);
@@ -343,6 +350,22 @@ fn run_main(
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
         loop {
+            for (sync_session_id, maybe_records) in group_timeline_sync.poll() {
+                if selected_session_id.as_ref() == Some(&sync_session_id) {
+                    match maybe_records {
+                        Some(records) => {
+                            transcript_cache.set_group_timeline(records);
+                            // Group timeline records are rendered via TranscriptCache; do not
+                            // mark model projection dirty or we would thrash run transcripts.
+                            needs_redraw = true;
+                        }
+                        None => {
+                            transcript_cache.clear_group_timeline();
+                            needs_redraw = true;
+                        }
+                    }
+                }
+            }
             let _ = traffic_controls::prepare_loop_permission_state_with_settings(
                 permission_mode,
                 &mut confirmed_permission,
@@ -584,6 +607,7 @@ fn run_main(
             let current_session_id = sessions.get(index).map(|item| &item.id);
             if selected_session_id.as_ref() != current_session_id {
                 selected_session_id = current_session_id.cloned();
+                group_timeline_sync.set_target(selected_session_id.as_ref());
                 active_workspace = sessions
                     .get(index)
                     .map(|session| PathBuf::from(&session.workspace_path))
@@ -657,6 +681,7 @@ fn run_main(
                 }
             }
             let session_id = selected_session_id.clone();
+            group_timeline_sync.set_target(session_id.as_ref());
             if mcp_session.as_ref() != session_id.as_ref() {
                 mcp_session = session_id.clone();
                 mcp_dialog = None;

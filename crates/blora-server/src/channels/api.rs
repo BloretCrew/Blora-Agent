@@ -629,8 +629,12 @@ async fn update_group_settings(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GroupTimelineQuery {
+    #[serde(default)]
     channel_id: String,
+    #[serde(default)]
     group_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     limit: Option<usize>,
     before_seq: Option<i64>,
     after_seq: Option<i64>,
@@ -644,18 +648,39 @@ async fn group_timeline(
         return err_json(StatusCode::SERVICE_UNAVAILABLE, "运行时尚未就绪");
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let result = tokio::task::spawn_blocking(move || {
-        if let Some(after) = q.after_seq {
-            runtime.list_group_messages_after(&q.channel_id, &q.group_id, after, limit)
-        } else if let Some(before) = q.before_seq {
-            runtime.list_group_messages_before(&q.channel_id, &q.group_id, before, limit)
+    let result = tokio::task::spawn_blocking(move || -> Result<(Value,), String> {
+        let scope = if q.channel_id.trim().is_empty() || q.group_id.trim().is_empty() {
+            let session_key = q.session_id.as_deref().unwrap_or_default().trim();
+            let sid = blora_types::SessionId::parse(session_key).map_err(|err| err.to_string())?;
+            runtime
+                .group_timeline_scope_for_session(&sid)
+                .map_err(|err| err.to_string())?
         } else {
-            runtime.list_group_messages(&q.channel_id, &q.group_id, limit)
+            Some((q.channel_id, q.group_id))
+        };
+        let Some((channel_id, group_id)) = scope else {
+            return Ok((
+                json!({ "messages": [], "bound": false, "channelId": null, "groupId": null }),
+            ));
+        };
+        let messages = if let Some(after) = q.after_seq {
+            runtime.list_group_messages_after(&channel_id, &group_id, after, limit)
+        } else if let Some(before) = q.before_seq {
+            runtime.list_group_messages_before(&channel_id, &group_id, before, limit)
+        } else {
+            runtime.list_group_messages(&channel_id, &group_id, limit)
         }
+        .map_err(|err| err.to_string())?;
+        Ok((json!({
+            "messages": messages,
+            "bound": true,
+            "channelId": channel_id,
+            "groupId": group_id,
+        }),))
     })
     .await;
     match result {
-        Ok(Ok(messages)) => (StatusCode::OK, Json(json!({ "messages": messages }))).into_response(),
+        Ok(Ok((body,))) => (StatusCode::OK, Json(body)).into_response(),
         Ok(Err(err)) => err_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("读取群时间线失败: {err}"),

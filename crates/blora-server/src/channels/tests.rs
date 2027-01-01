@@ -3313,6 +3313,31 @@ async fn qq_group_observe_proactive_im_send_and_silent_e2e() {
         );
         assert!(sent.2.get("msg_seq").is_none());
     }
+    // Bot replies and im_send messages are persisted into the group timeline
+    // as already-consumed rows so the UI sees a complete conversation without
+    // feeding bot output back into the wake gate.
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            runtime
+                .list_group_messages("qq-main", "G_FINAL", 20)
+                .map(|rows| {
+                    rows.iter().any(|r| {
+                        r.content.contains("PROACTIVE_FINAL_TEXT") && r.consumed_at.is_some()
+                    })
+                })
+                .unwrap_or(false)
+        })
+        .await,
+        "proactive bot reply should be persisted in group timeline"
+    );
+    assert!(
+        runtime
+            .list_group_messages("qq-main", "G_PROACTIVE", 20)
+            .unwrap()
+            .iter()
+            .any(|r| r.content.contains("大家好") && r.consumed_at.is_some()),
+        "im_send message should be persisted in group timeline"
+    );
 
     tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
         .await
@@ -3499,6 +3524,67 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
         timeline_body["messages"][0]["content"],
         json!("接口时间线消息")
     );
+
+    // 按 sessionId 查询群时间线：创建绑定群作用域的会话。
+    let group_sid = runtime
+        .create_session(blora_storage::CreateSession {
+            title: Some("QQ群 · G_API".to_owned()),
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            mode: blora_types::Mode::Group,
+            parent_session_id: None,
+        })
+        .unwrap();
+    runtime
+        .set_session_im_context(
+            &group_sid,
+            "im:qq-main:group:G_API",
+            r#"{"platform":"qq","chat_type":"group","user_id":"u1"}"#,
+        )
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/channels/groups/timeline?sessionId={group_sid}&limit=10"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let by_session_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(by_session_body["bound"], json!(true));
+    assert_eq!(by_session_body["channelId"], json!("qq-main"));
+    assert_eq!(by_session_body["groupId"], json!("G_API"));
+    assert_eq!(by_session_body["messages"].as_array().unwrap().len(), 1);
+
+    // 非群会话按 sessionId 查询返回 bound=false 空列表。
+    let dm_sid = runtime
+        .create_session(blora_storage::CreateSession {
+            title: Some("普通会话".to_owned()),
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            mode: blora_types::Mode::Agent,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/channels/groups/timeline?sessionId={dm_sid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let unbound_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(unbound_body["bound"], json!(false));
+    assert_eq!(unbound_body["messages"].as_array().unwrap().len(), 0);
 
     // 唤醒日志接口。
     let resp = app

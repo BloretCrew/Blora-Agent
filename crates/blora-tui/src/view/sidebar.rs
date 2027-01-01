@@ -75,7 +75,15 @@ enum ImChatKind {
     Dm,
 }
 
-const IM_PLATFORM_LABELS: &[&str] = &["QQ", "飞书", "企微", "微信", "bluebubbles"];
+const IM_PLATFORM_LABELS: &[&str] = &[
+    "QQ",
+    "飞书",
+    "企微",
+    "微信",
+    "bluebubbles",
+    "snowluma",
+    "SnowLuma",
+];
 
 fn im_chat_kind(title: &str) -> Option<ImChatKind> {
     let (prefix, _) = title.split_once(" · ")?;

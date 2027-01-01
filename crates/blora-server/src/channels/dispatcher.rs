@@ -16,8 +16,8 @@ use blora_runtime::{PermissionMode, RunOptions};
 use blora_session::SessionProjection;
 use blora_storage::{ApprovalRecord, CreateSession, GroupMessageRecord, GroupWakeLogRecord};
 use blora_types::channels::{
-    ChannelConfig, GROUP_MODE_MENTION, GROUP_MODE_OBSERVE, GROUP_MODE_PROACTIVE, GROUP_SCOPE_ALL,
-    GroupAuthView, quiet_hours_active,
+    ChannelConfig, GROUP_MODE_MENTION, GROUP_MODE_PROACTIVE, GROUP_SCOPE_ALL, GroupAuthView,
+    quiet_hours_active,
 };
 use blora_types::group_timeline::{
     GROUP_TIMELINE_CLOSE, GROUP_TIMELINE_OPEN, is_silent_marker, strip_group_timeline,
@@ -570,6 +570,48 @@ async fn record_group_timeline(
     .ok()
     .unwrap_or(false);
     if inserted { Some(record) } else { None }
+}
+
+/// Persist an outbound bot reply into the group's timeline (already consumed so
+/// it never re-triggers a wake) so the UI and future context show what the bot said.
+pub(crate) async fn record_bot_reply_timeline(
+    app_state: &crate::AppState,
+    channel_id: &str,
+    group_id: &str,
+    body: &str,
+    _message_id: Option<String>,
+) -> Option<GroupMessageRecord> {
+    let body = body.trim();
+    if body.is_empty() || is_silent_marker(body) {
+        return None;
+    }
+    let now = chrono::Utc::now();
+    let record = GroupMessageRecord {
+        seq: 0,
+        id: format!("gm-{}", uuid::Uuid::new_v4().simple()),
+        channel_id: channel_id.to_owned(),
+        group_id: group_id.to_owned(),
+        message_id: format!("bot-{}", uuid::Uuid::new_v4().simple()),
+        timestamp: now,
+        sender_id: "bot".to_owned(),
+        sender_name: Some("Blora".to_owned()),
+        sender_role: Some("bot".to_owned()),
+        content: body.to_owned(),
+        mentions: Vec::new(),
+        reply_to_message_id: None,
+        attachments: "[]".to_owned(),
+        mentioned_bot: false,
+        consumed_at: Some(now),
+        created_at: now,
+    };
+    let runtime = app_state.runtime.clone();
+    let rec = record.clone();
+    tokio::task::spawn_blocking(move || runtime.insert_group_message(&rec))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .filter(|inserted| *inserted)
+        .map(|_| record)
 }
 
 fn format_group_timeline(records: &[GroupMessageRecord]) -> String {
@@ -1759,6 +1801,8 @@ async fn ensure_session(
         ""
     };
     let im_ctx_json = serde_json::json!({
+        "channel_id": msg.channel_id,
+        "chat_id": msg.chat_id,
         "platform": msg.platform,
         "chat_type": if msg.chat_type == ChatType::Group { "group" } else { "dm" },
         "user_id": msg.user_id,
@@ -2359,6 +2403,8 @@ async fn tick_active(
                         allow_at_all: finished.allow_at_all,
                         workspace: finished.workspace.clone(),
                     };
+                    let mut sent_bodies: Vec<String> = Vec::new();
+                    let mut first_message_id: Option<String> = None;
                     if adapter.supports_editing()
                         && let Some(preview_id) = finished.preview_message_id.as_deref()
                         && !chunks.is_empty()
@@ -2368,7 +2414,7 @@ async fn tick_active(
                             .await
                             .is_err()
                         {
-                            if adapter
+                            if let Ok(receipt) = adapter
                                 .send_text_with_options(
                                     &finished.target,
                                     &chunks[0],
@@ -2376,20 +2422,26 @@ async fn tick_active(
                                     &send_opts,
                                 )
                                 .await
-                                .is_ok()
                             {
                                 sent_any = true;
+                                first_message_id = receipt.message_id.clone();
+                                sent_bodies.push(chunks[0].clone());
                             }
                         } else {
                             sent_any = true;
+                            first_message_id = Some(preview_id.to_owned());
+                            sent_bodies.push(chunks[0].clone());
                         }
                         for chunk in chunks.iter().skip(1) {
-                            if adapter
+                            if let Ok(receipt) = adapter
                                 .send_text_with_options(&finished.target, chunk, None, &send_opts)
                                 .await
-                                .is_ok()
                             {
                                 sent_any = true;
+                                if first_message_id.is_none() {
+                                    first_message_id = receipt.message_id.clone();
+                                }
+                                sent_bodies.push(chunk.clone());
                             }
                         }
                     } else {
@@ -2408,12 +2460,30 @@ async fn tick_active(
                                 )
                                 .await
                             {
-                                Ok(_) => sent_any = true,
+                                Ok(receipt) => {
+                                    sent_any = true;
+                                    if first_message_id.is_none() {
+                                        first_message_id = receipt.message_id.clone();
+                                    }
+                                    sent_bodies.push(chunk.clone());
+                                }
                                 Err(err) => {
                                     tracing::warn!(channel = %channel_id, error = %err.message, "final reply send failed");
                                     break;
                                 }
                             }
+                        }
+                    }
+                    if sent_any && finished.shared_group {
+                        if let Some(group_id) = finished.group_id.as_deref() {
+                            record_bot_reply_timeline(
+                                app_state,
+                                &channel_id,
+                                group_id,
+                                &sent_bodies.join("\n\n"),
+                                first_message_id,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2657,7 +2727,7 @@ mod tests {
             .approve_group("qq-main", "qq", "G1", None, None, 1)
             .unwrap();
         mgr.groups
-            .set_group_mode("qq-main", "G1", GROUP_MODE_OBSERVE)
+            .set_group_mode("qq-main", "G1", blora_types::channels::GROUP_MODE_OBSERVE)
             .unwrap();
         let mut cfg = ChannelConfig::new("qq", "qq-main");
         cfg.workspace = Some(ws.to_string_lossy().to_string());

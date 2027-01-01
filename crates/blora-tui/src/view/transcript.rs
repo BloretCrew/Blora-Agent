@@ -282,6 +282,288 @@ fn transcript_fingerprints(projection: &SessionProjection) -> (u64, u64) {
     (head, tail)
 }
 
+struct GroupDisplayProjection {
+    projection: SessionProjection,
+    /// For each item in `projection.transcript`, the corresponding index in the
+    /// raw session transcript (`usize::MAX` for synthetic group timeline rows).
+    original_index: Vec<usize>,
+}
+
+impl std::ops::Deref for GroupDisplayProjection {
+    type Target = SessionProjection;
+
+    fn deref(&self) -> &SessionProjection {
+        &self.projection
+    }
+}
+
+/// Build the transcript shown inside a group chat session:
+/// - Persisted group messages are shown as per-sender chat bubbles in chronological order,
+///   including messages that arrived while the model stayed silent (`[SILENT]`).
+/// - Synthetic proactive-wake prompts (`群聊主动唤醒`) and `[SILENT]` markers are hidden.
+/// - Tool calls / reasoning from model turns are preserved with their original transcript
+///   indices mapped so tool-detail clicks still resolve the right item.
+fn group_chat_display_projection(
+    projection: &SessionProjection,
+    records: &[blora_storage::GroupMessageRecord],
+) -> Option<GroupDisplayProjection> {
+    use blora_types::group_timeline::{
+        is_silent_marker, parse_group_timelines, strip_group_timeline,
+    };
+
+    let is_group_session = projection
+        .session
+        .as_ref()
+        .is_some_and(|session| session.mode == Mode::Group);
+    if !is_group_session && records.is_empty() {
+        return None;
+    }
+
+    struct Row {
+        original_index: usize,
+        timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        seq_order: usize,
+        is_assistant_reply: bool,
+        item: TranscriptItem,
+    }
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seq_order = 0usize;
+    let mut fallback_counter = 0u32;
+
+    for (idx, item) in projection.transcript.iter().enumerate() {
+        match item {
+            TranscriptItem::User { text, origin, .. } if origin.is_user() => {
+                let entries = parse_group_timelines(text);
+                let stripped = strip_group_timeline(text);
+                if records.is_empty() {
+                    for entry in &entries {
+                        fallback_counter += 1;
+                        let time_label = entry
+                            .timestamp
+                            .map(|ts| ts.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                            .unwrap_or_default();
+                        let body = if time_label.is_empty() {
+                            entry.content.clone()
+                        } else {
+                            format!("`{time_label}`  {}", entry.content)
+                        };
+                        let row_item = if entry.is_bot {
+                            TranscriptItem::Assistant {
+                                text: entry.content.clone(),
+                                event_id: event_id_for_key(&format!("fallback-{fallback_counter}")),
+                            }
+                        } else {
+                            let meta = blora_types::im_sender::ImSenderMeta {
+                                name: entry.sender_name.clone(),
+                                id: entry.sender_id.clone(),
+                                platform: String::new(),
+                                chat_type: "group".to_owned(),
+                                dm_authorized: false,
+                                is_owner: false,
+                                guide: None,
+                                sender_role: None,
+                                chat_name: None,
+                                chat_member_count: None,
+                            };
+                            TranscriptItem::User {
+                                text: blora_types::im_sender::encode_prompt(&meta, &body),
+                                attachments: Vec::new(),
+                                event_id: event_id_for_key(&format!("fallback-{fallback_counter}")),
+                                origin: blora_session::UserInputOrigin::User,
+                            }
+                        };
+                        seq_order += 1;
+                        rows.push(Row {
+                            original_index: usize::MAX,
+                            timestamp: entry.timestamp,
+                            seq_order,
+                            is_assistant_reply: entry.is_bot,
+                            item: row_item,
+                        });
+                    }
+                }
+                // Preserve non-wake envelope messages (e.g. user typed directly in this session).
+                if let Some(segments) = blora_types::im_sender::split_envelope_segments(&stripped)
+                    .filter(|s| !s.is_empty())
+                {
+                    for (meta, body) in segments {
+                        let is_wake_prompt = meta.name.trim() == "群聊主动唤醒"
+                            || meta.id == "system"
+                            || body.contains("请根据 <group-timeline>");
+                        if !is_wake_prompt && !body.trim().is_empty() {
+                            seq_order += 1;
+                            rows.push(Row {
+                                original_index: idx,
+                                timestamp: None,
+                                seq_order,
+                                is_assistant_reply: false,
+                                item: TranscriptItem::User {
+                                    text: blora_types::im_sender::encode_prompt(&meta, &body),
+                                    attachments: Vec::new(),
+                                    event_id: event_id_for_key(&format!("env-{idx}-{}", meta.id)),
+                                    origin: *origin,
+                                },
+                            });
+                        }
+                    }
+                } else if entries.is_empty() && !stripped.trim().is_empty() {
+                    seq_order += 1;
+                    rows.push(Row {
+                        original_index: idx,
+                        timestamp: None,
+                        seq_order,
+                        is_assistant_reply: false,
+                        item: item.clone(),
+                    });
+                }
+            }
+            TranscriptItem::Assistant { text, .. } => {
+                let clean = strip_group_timeline(text);
+                if clean.is_empty() || is_silent_marker(&clean) {
+                    continue;
+                }
+                seq_order += 1;
+                rows.push(Row {
+                    original_index: idx,
+                    timestamp: None,
+                    seq_order,
+                    is_assistant_reply: true,
+                    item: item.clone(),
+                });
+            }
+            _ => {
+                seq_order += 1;
+                rows.push(Row {
+                    original_index: idx,
+                    timestamp: None,
+                    seq_order,
+                    is_assistant_reply: false,
+                    item: item.clone(),
+                });
+            }
+        }
+    }
+
+    for record in records {
+        let is_bot = record.sender_id == "bot"
+            || record.sender_name.as_deref() == Some("Blora")
+            || record.sender_role.as_deref() == Some("bot");
+        let content = record.content.replace("\r\n", "\n");
+        if content.trim().is_empty() || (is_bot && is_silent_marker(&content)) {
+            continue;
+        }
+        seq_order += 1;
+        let ts = record.timestamp;
+        let row_item = if is_bot {
+            TranscriptItem::Assistant {
+                text: content,
+                event_id: event_id_for_key(&format!("bot-{}", record.id)),
+            }
+        } else {
+            let sender_name = record
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&record.sender_id)
+                .to_owned();
+            let meta = blora_types::im_sender::ImSenderMeta {
+                name: sender_name,
+                id: record.sender_id.clone(),
+                platform: String::new(),
+                chat_type: "group".to_owned(),
+                dm_authorized: false,
+                is_owner: false,
+                guide: None,
+                sender_role: record.sender_role.clone(),
+                chat_name: None,
+                chat_member_count: None,
+            };
+            let local_time = ts.with_timezone(&chrono::Local).format("%H:%M").to_string();
+            let body = format!("`{local_time}`  {content}");
+            TranscriptItem::User {
+                text: blora_types::im_sender::encode_prompt(&meta, &body),
+                attachments: Vec::new(),
+                event_id: event_id_for_key(&format!("gm-{}", record.id)),
+                origin: blora_session::UserInputOrigin::User,
+            }
+        };
+        rows.push(Row {
+            original_index: usize::MAX,
+            timestamp: Some(ts),
+            seq_order,
+            is_assistant_reply: is_bot,
+            item: row_item,
+        });
+    }
+
+    // Stable sort: rows with timestamps sort by timestamp; undated model rows keep relative
+    // order and sit between adjacent dated group records according to their position.
+    // Concretely: date each undated model row with the timestamp of the most recent dated row
+    // that precedes it (or the first dated row minus 1s if none), preserving model step order.
+    let first_ts = rows.iter().filter_map(|r| r.timestamp).min();
+    let mut last_ts = first_ts.map(|t| t - chrono::Duration::milliseconds(500));
+    for row in &mut rows {
+        if let Some(ts) = row.timestamp {
+            last_ts = Some(ts);
+        } else {
+            row.timestamp = last_ts;
+        }
+    }
+    rows.sort_by_key(|row| (row.timestamp, row.seq_order));
+
+    // Deduplicate assistant replies that were persisted into the bot timeline records:
+    // if a persisted bot record has the same (trimmed) text as an assistant reply, prefer the
+    // persisted record (already rendered in order).
+    let bot_texts: HashSet<String> = records
+        .iter()
+        .filter(|r| {
+            r.sender_id == "bot"
+                || r.sender_name.as_deref() == Some("Blora")
+                || r.sender_role.as_deref() == Some("bot")
+        })
+        .map(|r| r.content.trim().to_owned())
+        .collect();
+    if !bot_texts.is_empty() {
+        rows.retain(|row| {
+            !(row.original_index != usize::MAX
+                && row.is_assistant_reply
+                && match &row.item {
+                    TranscriptItem::Assistant { text, .. } => {
+                        bot_texts.contains(strip_group_timeline(text).trim())
+                    }
+                    _ => false,
+                })
+        });
+    }
+
+    // When only synthetic assistant turns existed and no group rows survived, keep normal view.
+    if rows.is_empty() {
+        return None;
+    }
+
+    // Interleave non-group rows (e.g. tool calls, reasoning, assistant replies) close to the group
+    // messages of their turn by stable seq_order; group rows themselves already sort by time.
+    let mut full = projection.clone();
+    full.transcript = rows.iter().map(|r| r.item.clone()).collect();
+    let original_index = rows.iter().map(|r| r.original_index).collect();
+    Some(GroupDisplayProjection {
+        projection: full,
+        original_index,
+    })
+}
+
+fn event_id_for_key(key: &str) -> blora_types::EventId {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    let hash = h.finish();
+    let hex = format!("{:016x}{:016x}", hash, hash ^ 0x9e3779b97f4a7c15);
+    blora_types::EventId::parse(format!("evt_{hex}"))
+        .unwrap_or_else(|_| blora_types::EventId::generate())
+}
+
 /// Cached transcript layout. `tick` repaints only the trailing spinner.
 #[derive(Default)]
 pub(crate) struct TranscriptCache {
@@ -308,9 +590,40 @@ pub(crate) struct TranscriptCache {
     assistant_blocks: Vec<AssistantBlock>,
     reveal: RevealState,
     rebuilds: u64,
+    group_timeline: Vec<blora_storage::GroupMessageRecord>,
+    group_timeline_key: u64,
 }
 
 impl TranscriptCache {
+    /// Attach the persisted group timeline for the currently selected group
+    /// session. Records are merged with the session's model turns at render time.
+    pub(crate) fn set_group_timeline(&mut self, records: Vec<blora_storage::GroupMessageRecord>) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        records.len().hash(&mut hasher);
+        if let (Some(first), Some(last)) = (records.first(), records.last()) {
+            first.seq.hash(&mut hasher);
+            last.seq.hash(&mut hasher);
+            last.content.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.group_timeline_key != key || self.group_timeline != records {
+            self.group_timeline = records;
+            self.group_timeline_key = key;
+            self.key = None;
+            self.base_key = None;
+        }
+    }
+
+    pub(crate) fn clear_group_timeline(&mut self) {
+        if !self.group_timeline.is_empty() {
+            self.group_timeline.clear();
+            self.group_timeline_key = 0;
+            self.key = None;
+            self.base_key = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn rebuilds(&self) -> u64 {
         self.rebuilds
@@ -376,8 +689,13 @@ impl TranscriptCache {
             self.key = None;
             self.base_key = None;
         }
-        let sequence = projection.last_sequence;
-        let live = projection.live_assistant().unwrap_or("");
+        let effective_for_key = group_chat_display_projection(projection, &self.group_timeline);
+        let source_projection = effective_for_key.as_deref().unwrap_or(projection);
+        let sequence = source_projection
+            .last_sequence
+            .wrapping_add((self.group_timeline.len() as u64) << 32)
+            .wrapping_add(source_projection.transcript.len() as u64);
+        let live = source_projection.live_assistant().unwrap_or("");
         let search_text = search.unwrap_or("");
         let show_reasoning = show_reasoning();
         let user_message_tint = crate::settings::user_message_tint();
@@ -394,8 +712,8 @@ impl TranscriptCache {
                 || key.user_label != user_label
                 || key.theme != *theme
         });
-        let transcript_len = projection.transcript.len();
-        let (transcript_head, transcript_tail) = transcript_fingerprints(projection);
+        let transcript_len = source_projection.transcript.len();
+        let (transcript_head, transcript_tail) = transcript_fingerprints(source_projection);
         let base_changed = self.base_key.as_ref().is_none_or(|key| {
             key.session_id != session_id
                 || key.transcript_len != transcript_len
@@ -437,8 +755,13 @@ impl TranscriptCache {
         if hit {
             return;
         }
+        let effective = group_chat_display_projection(projection, &self.group_timeline);
+        let (render_projection, orig_index_map): (&SessionProjection, &[usize]) = match &effective {
+            Some(g) => (&g.projection, &g.original_index),
+            None => (projection, &[]),
+        };
         let rendered = transcript_lines_cached(
-            projection,
+            render_projection,
             search,
             hide_tools,
             message_roles,
@@ -448,6 +771,7 @@ impl TranscriptCache {
             workspace,
             protocol,
             Some(&mut self.unit_cache),
+            orig_index_map,
         );
         let live_visible = rendered.live_visible;
         let mut lines = rendered.lines;
@@ -3036,6 +3360,7 @@ fn transcript_lines_with_options(
         workspace,
         protocol,
         None,
+        &[],
     )
 }
 
@@ -3051,6 +3376,7 @@ fn transcript_lines_cached(
     workspace: &Path,
     protocol: crate::terminal_image::ImageProtocol,
     mut cache: Option<&mut UnitRenderCache>,
+    original_index_map: &[usize],
 ) -> RenderedTranscript {
     let mut image_lines = Vec::new();
     if projection
@@ -3133,6 +3459,7 @@ fn transcript_lines_cached(
         } else {
             render_unit()
         };
+        let marks_start = marks.len();
         if !out.is_empty() {
             out.push(Line::default());
         }
@@ -3144,6 +3471,19 @@ fn transcript_lines_cached(
             &mut ui_spinner_lines,
             unit,
         );
+        if !original_index_map.is_empty() {
+            for mark in &mut marks[marks_start..] {
+                let mut mapped: Vec<usize> = Vec::new();
+                for &idx in &mark.indices {
+                    let orig = original_index_map.get(idx).copied().unwrap_or(usize::MAX);
+                    if orig != usize::MAX && !mapped.contains(&orig) {
+                        mapped.push(orig);
+                    }
+                }
+                mark.indices = mapped;
+            }
+        }
+        marks.retain(|m| !m.indices.is_empty());
     }
     let mut live_visible = false;
     let session_key = projection
@@ -5633,5 +5973,142 @@ mod tests {
         let text = plain_transcript_lines(&rendered.lines).join("\n");
         assert!(text.contains("[视频: 片段]"), "{text}");
         crate::video::clear_test_tools();
+    }
+
+    #[test]
+    fn group_session_renders_full_persisted_messages_and_hides_wake_noise() {
+        let sid = blora_types::SessionId::generate();
+        let mut projection = blora_session::SessionProjection::default();
+        projection.session = Some(blora_session::SessionRecord {
+            id: sid.clone(),
+            title: Some("QQ群 · 测试群".to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            mode: blora_types::Mode::Group,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        });
+
+        // User prompt from a proactive wake: must NOT show as a wake prompt bubble.
+        let wake_meta = blora_types::im_sender::ImSenderMeta {
+            name: "群聊主动唤醒".to_owned(),
+            id: "system".to_owned(),
+            platform: "qq".to_owned(),
+            chat_type: "group".to_owned(),
+            guide: None,
+            dm_authorized: false,
+            is_owner: false,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
+        };
+        let timeline_block = "<group-timeline>\n[2027-01-01 14:49:03] 小明 (openid: u1, role: member): 第一句话 [message_id: m1]\n</group-timeline>\n\n";
+        projection.transcript.push(TranscriptItem::User {
+            text: format!(
+                "{timeline_block}{}",
+                blora_types::im_sender::encode_prompt(
+                    &wake_meta,
+                    "请根据 <group-timeline> 判断是否需要在群里发言或回应；不需要时只输出 [SILENT]。",
+                )
+            ),
+            attachments: Vec::new(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+        });
+        // Silent model turn + a tool call + a real bot reply.
+        projection.transcript.push(TranscriptItem::Reasoning {
+            text: "nobody asked me".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "[SILENT]".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "im_send".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{}".to_owned()),
+            output: None,
+            call_id: Some("call-1".to_owned()),
+            attachments: Vec::new(),
+        });
+        projection.transcript.push(TranscriptItem::Assistant {
+            text: "主动回了一句话".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        let tool_idx_in_raw = projection
+            .transcript
+            .iter()
+            .position(|i| matches!(i, TranscriptItem::Tool { .. }))
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let record =
+            |id: &str, sender_id: &str, name: &str, content: &str, offset: i64, bot: bool| {
+                let ts = now + chrono::Duration::seconds(offset);
+                blora_storage::GroupMessageRecord {
+                    seq: offset,
+                    id: id.to_owned(),
+                    channel_id: "qq-main".to_owned(),
+                    group_id: "G1".to_owned(),
+                    message_id: id.to_owned(),
+                    timestamp: ts,
+                    sender_id: sender_id.to_owned(),
+                    sender_name: Some(name.to_owned()),
+                    sender_role: if bot { Some("bot".to_owned()) } else { None },
+                    content: content.to_owned(),
+                    mentions: Vec::new(),
+                    reply_to_message_id: None,
+                    attachments: "[]".to_owned(),
+                    mentioned_bot: false,
+                    consumed_at: Some(ts),
+                    created_at: ts,
+                }
+            };
+        let records = vec![
+            record("gm-1", "u1", "小明", "第一句话", -10, false),
+            record("gm-2", "bot", "Blora", "主动回了一句话", -5, true),
+            // Message that arrived while model did NOT reply (silent) must still be visible.
+            record("gm-3", "u2", "小红", "沉默期间的新消息", 0, false),
+        ];
+
+        let mut cache = TranscriptCache::default();
+        cache.set_group_timeline(records);
+        cache.ensure_with_workspace(
+            &projection,
+            std::path::Path::new("."),
+            &sid.to_string(),
+            None,
+            false,
+            true,
+            100,
+            "you",
+            &Theme::plain(),
+        );
+        let text = plain_transcript_lines(&cache.lines).join("\n");
+        assert!(text.contains("小明"), "{text}");
+        assert!(text.contains("第一句话"), "{text}");
+        assert!(text.contains("小红"), "{text}");
+        assert!(text.contains("沉默期间的新消息"), "{text}");
+        // Bot reply rendered once (from persisted record, not duplicated by assistant turn).
+        assert_eq!(text.matches("主动回了一句话").count(), 1, "{text}");
+        // Noise hidden.
+        assert!(!text.contains("群聊主动唤醒"), "{text}");
+        assert!(!text.contains("请根据 <group-timeline>"), "{text}");
+        assert!(!text.contains("[SILENT]"), "{text}");
+        assert!(!text.contains("<group-timeline>"), "{text}");
+
+        // Tool summary mark points back to the ORIGINAL projection transcript index.
+        assert!(!cache.marks.is_empty());
+        assert!(
+            cache
+                .marks
+                .iter()
+                .any(|m| m.indices.contains(&tool_idx_in_raw)),
+            "expected mark to reference original tool index {tool_idx_in_raw}: {:?}",
+            cache.marks
+        );
     }
 }

@@ -277,6 +277,39 @@ impl DaemonClient {
             .collect())
     }
 
+    /// Fetch the persisted group timeline bound to `session_id` (`None` when the
+    /// session is not a bound IM group session). Supports incremental polling
+    /// with `after_seq`.
+    pub fn channels_group_timeline_for_session(
+        &self,
+        session_id: &blora_types::SessionId,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<(bool, Vec<GroupMessageRecord>), DaemonClientError> {
+        let mut path = format!(
+            "/api/channels/groups/timeline?sessionId={}&limit={}",
+            encode_query_component(&session_id.to_string()),
+            limit
+        );
+        if let Some(after) = after_seq {
+            path.push_str(&format!("&afterSeq={after}"));
+        }
+        let value: Value = self.get_json(&path)?;
+        let bound = value.get("bound").and_then(Value::as_bool).unwrap_or(true);
+        let items = value
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok((
+            bound,
+            items
+                .into_iter()
+                .filter_map(|item| serde_json::from_value(item).ok())
+                .collect(),
+        ))
+    }
+
     pub fn channels_group_clear_timeline(
         &self,
         channel_id: &str,

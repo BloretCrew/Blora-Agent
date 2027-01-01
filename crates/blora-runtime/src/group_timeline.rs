@@ -16,6 +16,49 @@ impl Runtime {
         self.store.insert_group_message(record)
     }
 
+    /// Resolve the `(channel_id, group_id)` persisted timeline that belongs to
+    /// an IM group session. Scope format written by the dispatcher is
+    /// `im:<channel_id>:group:<group_id>`; `im_context` is a fallback for older sessions.
+    pub fn group_timeline_scope_for_session(
+        &self,
+        session_id: &blora_types::SessionId,
+    ) -> Result<Option<(String, String)>> {
+        if let Some(scope) = self.session_memory_scope(session_id)? {
+            let parts: Vec<&str> = scope.splitn(4, ':').collect();
+            if parts.len() == 4 && parts[0] == "im" && parts[2] == "group" {
+                let channel_id = parts[1].trim();
+                let group_id = parts[3].trim();
+                if !channel_id.is_empty() && !group_id.is_empty() {
+                    return Ok(Some((channel_id.to_owned(), group_id.to_owned())));
+                }
+            }
+        }
+        let raw = self.store.get_session_setting(session_id, "im_context")?;
+        if let Some(value) = raw
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|value| {
+                value.get("chat_type").and_then(serde_json::Value::as_str) == Some("group")
+            })
+        {
+            let channel_id = value
+                .get("channel_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let group_id = value
+                .get("chat_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if !channel_id.is_empty() && !group_id.is_empty() {
+                return Ok(Some((channel_id, group_id)));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn list_group_messages(
         &self,
         channel_id: &str,
@@ -165,5 +208,54 @@ impl Runtime {
         }
         Err(last_error
             .unwrap_or_else(|| BloraError::provider("no wake classifier provider available")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blora_storage::CreateSession;
+    use blora_types::Mode;
+
+    #[test]
+    fn group_timeline_scope_resolves_from_memory_scope_and_im_context() {
+        let runtime = crate::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let sid = runtime
+            .create_session(CreateSession {
+                title: Some("QQ群 · 测试".to_owned()),
+                workspace_path: dir.path().to_string_lossy().to_string(),
+                mode: Mode::Group,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let channel = "snowluma-main";
+        let group = "605838959";
+        runtime
+            .set_session_im_context(
+                &sid,
+                &format!("im:{channel}:group:{group}"),
+                r#"{"platform":"snowluma","chat_type":"group","user_id":"u1"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.group_timeline_scope_for_session(&sid).unwrap(),
+            Some((channel.to_owned(), group.to_owned()))
+        );
+
+        // OpenID with ':' still round-trips because channel_id is the first segment after im:.
+        runtime
+            .set_session_im_context(
+                &sid,
+                "im:qq-main:group:7DF872500867626F4A734A150DD6E202",
+                r#"{"platform":"qq","chat_type":"group","user_id":"u1"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.group_timeline_scope_for_session(&sid).unwrap(),
+            Some((
+                "qq-main".to_owned(),
+                "7DF872500867626F4A734A150DD6E202".to_owned()
+            ))
+        );
     }
 }
