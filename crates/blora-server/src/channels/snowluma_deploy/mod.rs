@@ -937,11 +937,33 @@ impl SnowLumaDeployManager {
         })
         .await
         .unwrap_or(false);
-        let onebot = tokio::task::spawn_blocking(move || transport_http_test(&base, &token)).await;
+        let ws_mode = cfg.connection_mode == "websocket";
+        let onebot = if ws_mode {
+            None
+        } else {
+            Some(tokio::task::spawn_blocking(move || transport_http_test(&base, &token)).await)
+        };
+        let info = self.mgr.status_info(channel_id).await;
+        let channel_online = info.as_ref().is_some_and(|i| i.state == "online");
         let (onebot_ok, onebot_detail) = match onebot {
-            Ok(Ok(info)) => (true, info),
-            Ok(Err(err)) => (false, json!({"error": err})),
-            Err(err) => (false, json!({"error": err.to_string()})),
+            Some(Ok(Ok(data))) => (true, data),
+            Some(Ok(Err(err))) => (channel_online, json!({"error": err})),
+            Some(Err(err)) => (channel_online, json!({"error": err.to_string()})),
+            None => (
+                channel_online,
+                json!({
+                    "transport": "websocket",
+                    "channelState": info.as_ref().map(|i| i.state.clone()),
+                    "lastError": info.as_ref().and_then(|i| i.last_error.clone()),
+                }),
+            ),
+        };
+        let hint = if onebot_ok {
+            "SnowLuma 与 QQ 会话已在线，可以直接在私聊或群聊中使用"
+        } else if ws_mode {
+            "SnowLuma 正在运行，但 Blora 的 WebSocket 渠道尚未连上 OneBot（请确认手机 QQ 已扫码登录，并在 SnowLuma 网络配置中开启 WebSocket 服务）"
+        } else {
+            "SnowLuma 运行中但 QQ 尚未登录/加载。请启动 QQ 客户端并打开 SnowLuma WebUI 加载对应 QQ 进程。"
         };
         json!({
             "ok": onebot_ok,
@@ -949,11 +971,7 @@ impl SnowLumaDeployManager {
             "oneBotOnline": onebot_ok,
             "loginInfo": onebot_detail,
             "channelId": channel_id,
-            "hint": if onebot_ok {
-                "SnowLuma 与 QQ 会话已在线，可以直接在私聊或群聊中使用"
-            } else {
-                "SnowLuma 运行中但 QQ 尚未登录/加载。请启动 QQ 客户端并打开 SnowLuma WebUI 加载对应 QQ 进程。"
-            }
+            "hint": hint
         })
     }
 }

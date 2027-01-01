@@ -28,6 +28,35 @@ if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && 
   globalThis.__bloraQqSpawned = true;
   const { spawn } = await import('node:child_process');
   const fs = await import('node:fs');
+  // Node worker threads share process.env but have separate `globalThis` isolates,
+  // so the in-memory flag above alone can spawn a second QQ from a worker thread.
+  // Use an atomic exclusive lock file keyed by the running QQ pid instead.
+  const lockFile = process.env.BLORA_QQ_SPAWN_LOCK || '';
+  let ownsLock = false;
+  if (lockFile) {
+    for (let attempt = 0; attempt < 3 && !ownsLock; attempt++) {
+      try {
+        fs.writeFileSync(lockFile, String(process.pid), { flag: 'wx' });
+        ownsLock = true;
+      } catch (e) {
+        if (e && e.code !== 'EEXIST') break;
+        try {
+          const existing = Number(fs.readFileSync(lockFile, 'utf8').trim());
+          // Reuse lock if previous holder is still alive (same SnowLuma process or a live QQ).
+          process.kill(existing, 0);
+          break;
+        } catch (_) {
+          try { fs.unlinkSync(lockFile); } catch {}
+        }
+      }
+    }
+    if (!ownsLock) {
+      // Another thread/process already owns QQ spawning for this deployment.
+    }
+  } else {
+    ownsLock = true;
+  }
+  if (ownsLock) {
   const bin = process.env.BLORA_QQ_BIN;
   const args = JSON.parse(process.env.BLORA_QQ_ARGS || '[]');
   const logFd = fs.openSync(process.env.BLORA_QQ_LOG, 'a');
@@ -46,6 +75,7 @@ if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && 
     qqEnv.XDG_CACHE_HOME = process.env.BLORA_QQ_HOME + '/.cache';
   }
   delete qqEnv.BLORA_QQ_HOME;
+  delete qqEnv.BLORA_QQ_SPAWN_LOCK;
   // Keep QQ in the same process group (detached: false) so stopping SnowLuma's
   // process group also terminates QQ and its helpers.
   const child = spawn(bin, args, { env: qqEnv, stdio: ['ignore', logFd, logFd], detached: false });
@@ -110,7 +140,14 @@ if (process.env.BLORA_QQ_MANAGED === '1' && process.env.SNOWLUMA_UPDATE_ROOT && 
     } catch {}
   }, 15000).unref();
 
-  process.on('exit', () => { try { process.kill(pid, 'SIGKILL'); } catch {} });
+  process.on('exit', () => {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+    if (lockFile) { try { fs.unlinkSync(lockFile); } catch {} }
+  });
+  child.on('exit', () => {
+    if (lockFile) { try { fs.unlinkSync(lockFile); } catch {} }
+  });
+  }
 }
 "#;
 
@@ -234,6 +271,15 @@ impl QqRuntime {
         envs.push((
             "BLORA_QQ_HOME".to_owned(),
             qq_home.to_string_lossy().to_string(),
+        ));
+        envs.push((
+            "BLORA_QQ_SPAWN_LOCK".to_owned(),
+            qq_home
+                .parent()
+                .unwrap_or(&self.root)
+                .join("qq-spawn.lock")
+                .to_string_lossy()
+                .to_string(),
         ));
         envs.push((
             "NODE_OPTIONS".to_owned(),
@@ -1050,6 +1096,8 @@ mod tests {
     #[test]
     fn preload_strips_node_options_and_targets_only_managed_pid() {
         assert!(QQ_PRELOAD_MJS.contains("delete qqEnv.NODE_OPTIONS"));
+        assert!(QQ_PRELOAD_MJS.contains("flag: 'wx'"));
+        assert!(QQ_PRELOAD_MJS.contains("BLORA_QQ_SPAWN_LOCK"));
         assert!(QQ_PRELOAD_MJS.contains("delete qqEnv.SNOWLUMA_UPDATE_ROOT"));
         assert!(QQ_PRELOAD_MJS.contains("p.pid === pid"));
         assert!(!QQ_PRELOAD_MJS.contains("SNOWLUMA_HOOK_AUTOLOAD_ALL"));
