@@ -247,7 +247,59 @@ fn session_key_parts_with_shared(
 }
 
 fn debounce_key_for(mgr: &ChannelManager, msg: &InboundMessage) -> String {
-    session_key_for(mgr, msg)
+    let base = session_key_for(mgr, msg);
+    if msg.chat_type == ChatType::Group && !msg.user_id.trim().is_empty() {
+        // Debounce per speaker so simultaneous @ from different members stay
+        // independent (parallel runs) while one member's burst still merges.
+        format!("{base}|u:{}", msg.user_id)
+    } else {
+        base
+    }
+}
+
+/// Interactive group messages run in a per-member lane session so multiple
+/// members can @ the bot in parallel and a pending approval in one member's run
+/// never blocks the rest of the group. The base group session stays the
+/// canonical visible session (proactive wakes and the group timeline view).
+fn group_lane_session_key(base_key: &str, user_id: &str) -> String {
+    let member = if user_id.trim().is_empty() {
+        "unknown"
+    } else {
+        user_id.trim()
+    };
+    format!("{base_key}:lane:{member}")
+}
+
+fn lane_base_key(session_key: &str) -> Option<&str> {
+    session_key
+        .rsplit_once(":lane:")
+        .map(|(base, _)| base)
+        .filter(|base| !base.is_empty())
+}
+
+fn group_active_keys(pipeline: &Pipeline, channel_id: &str, group_id: &str) -> Vec<String> {
+    let mut keys: Vec<String> = pipeline
+        .active
+        .iter()
+        .filter(|(_, active)| {
+            active.is_group
+                && active.channel_id == channel_id
+                && active.group_id.as_deref() == Some(group_id)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn group_queue_keys(pipeline: &Pipeline, base_key: &str) -> Vec<String> {
+    let lane_prefix = format!("{base_key}:lane:");
+    pipeline
+        .chat_queues
+        .keys()
+        .filter(|key| key.as_str() == base_key || key.starts_with(&lane_prefix))
+        .cloned()
+        .collect()
 }
 
 async fn handle_event(
@@ -427,18 +479,50 @@ async fn handle_message(
     }
 
     // 4. Pending input request (ask_user): plain user reply answers it.
-    let pending_input = pipeline.active.get(&session_key).and_then(|active| {
-        active.input_request_id.clone().map(|req_id| {
-            (
-                req_id,
-                active.session_id.clone(),
-                active.input_options.clone(),
-                active.initiator_user_id.clone(),
-            )
+    let privileged_sender = is_privileged(&cfg, mgr, &msg);
+    let pending_input: Option<(String, String, SessionId, Vec<String>, String)> = if msg.chat_type
+        == ChatType::Group
+    {
+        // Lanes run concurrently: find the pending question in any active run
+        // of this group that the sender is allowed to answer; do not hijack
+        // unrelated messages from other members while one member is answering.
+        let mut candidates: Vec<(Instant, String, String, SessionId, Vec<String>, String)> =
+            Vec::new();
+        for key in group_active_keys(pipeline, &msg.channel_id, &msg.chat_id) {
+            if let Some(active) = pipeline.active.get(&key)
+                && let Some(req_id) = active.input_request_id.clone()
+                && (active.initiator_user_id == msg.user_id || privileged_sender)
+            {
+                candidates.push((
+                    active.started_at,
+                    key.clone(),
+                    req_id,
+                    active.session_id.clone(),
+                    active.input_options.clone(),
+                    active.initiator_user_id.clone(),
+                ));
+            }
+        }
+        candidates.sort_by_key(|(started, ..)| *started);
+        candidates
+            .into_iter()
+            .next()
+            .map(|(_, key, req_id, sid, options, initiator)| (key, req_id, sid, options, initiator))
+    } else {
+        pipeline.active.get(&session_key).and_then(|active| {
+            active.input_request_id.clone().map(|req_id| {
+                (
+                    session_key.to_owned(),
+                    req_id,
+                    active.session_id.clone(),
+                    active.input_options.clone(),
+                    active.initiator_user_id.clone(),
+                )
+            })
         })
-    });
-    if let Some((req_id, sid, options, initiator)) = pending_input {
-        if initiator != msg.user_id && !is_privileged(&cfg, mgr, &msg) {
+    };
+    if let Some((active_key, req_id, sid, options, initiator)) = pending_input {
+        if msg.chat_type != ChatType::Group && initiator != msg.user_id && !privileged_sender {
             send_plain(
                 mgr,
                 &msg.channel_id,
@@ -448,7 +532,7 @@ async fn handle_message(
             .await;
             return;
         }
-        if let Some(active) = pipeline.active.get_mut(&session_key) {
+        if let Some(active) = pipeline.active.get_mut(&active_key) {
             active.input_request_id = None;
         }
         let answer = resolve_option_answer(&trimmed, &options);
@@ -459,7 +543,7 @@ async fn handle_message(
         })
         .await;
         if matches!(res, Ok(Ok(()))) {
-            if let Some(active) = pipeline.active.get_mut(&session_key) {
+            if let Some(active) = pipeline.active.get_mut(&active_key) {
                 active.seen_inputs.insert(req_id);
             }
             send_plain(
@@ -1502,13 +1586,33 @@ async fn flush_debounces(
 async fn handle_tool_approval(
     app_state: &crate::AppState,
     mgr: &Arc<ChannelManager>,
+    pipeline: &Pipeline,
     session_key: &str,
     msg: &InboundMessage,
     cmd: &str,
     args: &str,
 ) {
     let allow = cmd == "approve";
-    let Some(session_id) = session_id_for(mgr, session_key) else {
+    // Group conversations can have several concurrent lane runs; approvals are
+    // collected across every active run in this group (plus the base session).
+    let mut session_ids: Vec<SessionId> = Vec::new();
+    if msg.chat_type == ChatType::Group {
+        for key in group_active_keys(pipeline, &msg.channel_id, &msg.chat_id) {
+            if let Some(active) = pipeline.active.get(&key)
+                && !session_ids.contains(&active.session_id)
+            {
+                session_ids.push(active.session_id.clone());
+            }
+        }
+        if let Some(sid) = session_id_for(mgr, session_key)
+            && !session_ids.contains(&sid)
+        {
+            session_ids.push(sid);
+        }
+    } else if let Some(sid) = session_id_for(mgr, session_key) {
+        session_ids.push(sid);
+    }
+    if session_ids.is_empty() {
         send_plain(
             mgr,
             &msg.channel_id,
@@ -1517,19 +1621,28 @@ async fn handle_tool_approval(
         )
         .await;
         return;
-    };
+    }
     let pending = tokio::task::spawn_blocking({
         let runtime = app_state.runtime.clone();
-        let sid = session_id.clone();
-        move || runtime.pending_approvals(&sid)
+        move || {
+            let mut all = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for sid in session_ids {
+                if let Ok(records) = runtime.pending_approvals(&sid) {
+                    for rec in records {
+                        if rec.status == "pending" && seen.insert(rec.id.to_string()) {
+                            all.push(rec);
+                        }
+                    }
+                }
+            }
+            all.sort_by_key(|rec| rec.created_at);
+            all
+        }
     })
     .await
     .ok()
-    .and_then(|r| r.ok())
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|rec| rec.status == "pending")
-    .collect::<Vec<_>>();
+    .unwrap_or_default();
 
     if pending.is_empty() {
         send_plain(
@@ -1683,7 +1796,7 @@ async fn handle_command(
                 .await;
                 return;
             }
-            handle_tool_approval(app_state, mgr, session_key, msg, cmd, args).await;
+            handle_tool_approval(app_state, mgr, pipeline, session_key, msg, cmd, args).await;
         }
         "new" | "reset" => {
             if !is_privileged(cfg, mgr, msg) {
@@ -1696,18 +1809,41 @@ async fn handle_command(
                 .await;
                 return;
             }
-            let old_sid = session_id_for(mgr, session_key);
-            if let Some(sid) = &old_sid {
-                cancel_session_token(app_state, sid);
+            if msg.chat_type == ChatType::Group {
+                // Reset the group's canonical session and every per-member lane.
+                if let Some(sid) = session_id_for(mgr, session_key) {
+                    cancel_session_token(app_state, &sid);
+                }
+                let active_keys = group_active_keys(pipeline, &msg.channel_id, &msg.chat_id);
+                for key in &active_keys {
+                    if let Some(active) = pipeline.active.remove(key) {
+                        cancel_session_token(app_state, &active.session_id);
+                        if let Some(adapter) = mgr.get_adapter(&active.channel_id).await {
+                            adapter.send_typing(&active.target, false).await;
+                        }
+                    }
+                }
+                let queue_keys = group_queue_keys(pipeline, session_key);
+                for qk in queue_keys {
+                    pipeline.chat_queues.remove(&qk);
+                }
+                let lane_prefix = format!("{session_key}:lane:");
+                let _ = mgr.sessions.remove_with_prefix(&lane_prefix);
+                let _ = mgr.sessions.remove(session_key);
+            } else {
+                let old_sid = session_id_for(mgr, session_key);
+                if let Some(sid) = &old_sid {
+                    cancel_session_token(app_state, sid);
+                }
+                // Stop typing & drop active entry immediately (session monitor for aborted run is discarded).
+                if let Some(active) = pipeline.active.remove(session_key)
+                    && let Some(adapter) = mgr.get_adapter(&active.channel_id).await
+                {
+                    adapter.send_typing(&active.target, false).await;
+                }
+                pipeline.chat_queues.remove(session_key);
+                let _ = mgr.sessions.remove(session_key);
             }
-            // Stop typing & drop active entry immediately (session monitor for aborted run is discarded).
-            if let Some(active) = pipeline.active.remove(session_key)
-                && let Some(adapter) = mgr.get_adapter(&active.channel_id).await
-            {
-                adapter.send_typing(&active.target, false).await;
-            }
-            pipeline.chat_queues.remove(session_key);
-            let _ = mgr.sessions.remove(session_key);
             send_plain(
                 mgr,
                 &msg.channel_id,
@@ -1718,6 +1854,73 @@ async fn handle_command(
         }
         "stop" => {
             let privileged = is_privileged(cfg, mgr, msg);
+            if msg.chat_type == ChatType::Group {
+                let active_keys = group_active_keys(pipeline, &msg.channel_id, &msg.chat_id);
+                let mine: Vec<String> = active_keys
+                    .iter()
+                    .filter(|key| {
+                        pipeline
+                            .active
+                            .get(*key)
+                            .is_some_and(|active| active.initiator_user_id == msg.user_id)
+                    })
+                    .cloned()
+                    .collect();
+                let targets = if privileged {
+                    active_keys.clone()
+                } else {
+                    mine
+                };
+                let mut stopped = false;
+                if !targets.is_empty() {
+                    for key in &targets {
+                        if let Some(active) = pipeline.active.get(key) {
+                            stopped |= cancel_session_token(app_state, &active.session_id);
+                        }
+                    }
+                } else if !active_keys.is_empty() && !privileged {
+                    send_plain(
+                        mgr,
+                        &msg.channel_id,
+                        &msg.target(),
+                        "🔒 当前任务由其他成员发起，仅发起人或私聊已授权成员可以停止。",
+                    )
+                    .await;
+                    return;
+                } else if let Some(sid) = session_id_for(mgr, session_key) {
+                    stopped = cancel_session_token(app_state, &sid);
+                }
+                let queue_keys = group_queue_keys(pipeline, session_key);
+                let (mut dropped, mut remaining) = (0usize, 0usize);
+                for qk in &queue_keys {
+                    if let Some(q) = pipeline.chat_queues.get_mut(qk) {
+                        if privileged {
+                            dropped += q.len();
+                            q.clear();
+                        } else {
+                            let before = q.len();
+                            q.retain(|p| p.msg.user_id != msg.user_id);
+                            dropped += before - q.len();
+                            remaining += q.len();
+                        }
+                    }
+                }
+                let text = if stopped || dropped > 0 {
+                    let mut t = format!("🛑 已发送停止指令，并清空了 {dropped} 条排队消息。");
+                    if remaining > 0 {
+                        t.push_str(&format!(
+                            "（另有 {remaining} 条其他成员的排队消息未受影响）"
+                        ));
+                    }
+                    t
+                } else if remaining > 0 {
+                    "当前没有你正在运行的任务（其他成员的排队消息未受影响）。".to_owned()
+                } else {
+                    "当前没有正在运行的任务。".to_owned()
+                };
+                send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
+                return;
+            }
             let mut stopped = false;
             if let Some(active) = pipeline.active.get(session_key) {
                 if active.initiator_user_id == msg.user_id || privileged {
@@ -1801,12 +2004,24 @@ async fn handle_command(
                     0,
                 ),
             };
-            let running_now = pipeline.active.contains_key(session_key);
-            let queued = pipeline
-                .chat_queues
-                .get(session_key)
-                .map(|q| q.len())
-                .unwrap_or(0);
+            let running_now = if msg.chat_type == ChatType::Group {
+                !group_active_keys(pipeline, &msg.channel_id, &msg.chat_id).is_empty()
+            } else {
+                pipeline.active.contains_key(session_key)
+            };
+            let queued: usize = if msg.chat_type == ChatType::Group {
+                group_queue_keys(pipeline, session_key)
+                    .iter()
+                    .filter_map(|key| pipeline.chat_queues.get(key))
+                    .map(|q| q.len())
+                    .sum()
+            } else {
+                pipeline
+                    .chat_queues
+                    .get(session_key)
+                    .map(|q| q.len())
+                    .unwrap_or(0)
+            };
             let text = format!(
                 "渠道：{}（{}）\n会话 ID：{session_desc}\n权限模式：{perm}\n正在执行任务：{}（跟踪中={active_desc}）\n排队消息：{queued}\n待审批工具：{pending_n}",
                 cfg_label(mgr, &msg.channel_id).await,
@@ -1975,6 +2190,28 @@ async fn ensure_session(
     session_key: &str,
     msg: &InboundMessage,
 ) -> Result<SessionId, String> {
+    // A lane session is a hidden child of the canonical group session; make sure
+    // the visible group anchor exists so the timeline/UI always has one session.
+    let lane_parent = if let Some(base_key) = lane_base_key(session_key).map(str::to_owned) {
+        let parent = match session_id_for(mgr, &base_key) {
+            Some(sid) => sid,
+            None => ensure_session_inner(app_state, mgr, cfg, &base_key, msg, None).await?,
+        };
+        Some(parent)
+    } else {
+        None
+    };
+    ensure_session_inner(app_state, mgr, cfg, session_key, msg, lane_parent).await
+}
+
+async fn ensure_session_inner(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    cfg: &ChannelConfig,
+    session_key: &str,
+    msg: &InboundMessage,
+    parent_session_id: Option<SessionId>,
+) -> Result<SessionId, String> {
     let shared_group = msg.chat_type == ChatType::Group;
     let group = if msg.chat_type == ChatType::Group {
         mgr.groups.get(&cfg.id, &msg.chat_id)
@@ -1982,10 +2219,15 @@ async fn ensure_session(
         None
     };
     let allow_at_all = group.as_ref().is_some_and(|g| g.allow_at_all);
-    let title = if shared_group {
+    let base_title = if shared_group {
         shared_group_session_title(cfg, msg)
     } else {
         channel_session_title(cfg, msg)
+    };
+    let title = if lane_base_key(session_key).is_some() {
+        truncate(&format!("[group-lane] {base_title}"), 80)
+    } else {
+        base_title
     };
     let memory_scope = if shared_group {
         format!("im:{}:group:{}", msg.channel_id, msg.chat_id)
@@ -2081,7 +2323,7 @@ async fn ensure_session(
                 title: Some(title),
                 workspace_path: workspace_path.clone(),
                 mode,
-                parent_session_id: None,
+                parent_session_id,
             })?;
             runtime.set_session_im_context(&id, &memory_scope, &im_ctx_json)?;
             runtime.apply_new_session_defaults(&id, &workspace_path)?;
@@ -2109,7 +2351,12 @@ async fn dispatch_prompt(
     if prompt.is_empty() {
         return;
     }
-    let session_key = session_key_for(mgr, &msg);
+    let base_key = session_key_for(mgr, &msg);
+    let session_key = if msg.chat_type == ChatType::Group {
+        group_lane_session_key(&base_key, &msg.user_id)
+    } else {
+        base_key
+    };
 
     if pipeline.active.contains_key(&session_key) {
         let q = pipeline.chat_queues.entry(session_key.clone()).or_default();
@@ -3164,5 +3411,28 @@ mod tests {
                 .any(|r| reply_matches_bot(r, "BOT_PLATFORM_1"))
         );
         assert!(!reply_matches_bot(&stored[0], "not-bot-id"));
+    }
+
+    #[test]
+    fn group_lane_keys_split_by_member() {
+        let base = session_key_parts("c1", ChatType::Group, "g", None, "u1");
+        assert_eq!(base, "im:c1:group:g");
+        assert_eq!(
+            session_key_parts("c1", ChatType::Group, "g", None, "u2"),
+            base
+        );
+        let alpha = group_lane_session_key(&base, "u1");
+        let beta = group_lane_session_key(&base, "u2");
+        assert_eq!(alpha, "im:c1:group:g:lane:u1");
+        assert_eq!(beta, "im:c1:group:g:lane:u2");
+        assert_ne!(alpha, beta);
+        assert_eq!(lane_base_key(&alpha), Some(base.as_str()));
+        assert_eq!(lane_base_key(&base), None);
+        // Threads keep separate lane keys under the shared thread key.
+        let thread = session_key_parts("c1", ChatType::Group, "g", Some("th"), "u1");
+        assert_eq!(
+            group_lane_session_key(&thread, "u1"),
+            "im:c1:group:g:thread:th:lane:u1"
+        );
     }
 }

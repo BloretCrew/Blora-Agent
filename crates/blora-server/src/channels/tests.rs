@@ -3694,3 +3694,313 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
     assert_eq!(stored.ark_template_id.as_deref(), Some("23"));
     assert_eq!(stored.app_secret.as_deref(), Some("qq-secret"));
 }
+
+#[derive(Default)]
+struct GroupConcurrencyProvider {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+}
+
+impl GroupConcurrencyProvider {
+    fn request_body(request: &blora_model::CompletionRequest) -> String {
+        let last_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("");
+        last_user
+            .rsplit("</im-meta>\n")
+            .next()
+            .unwrap_or(last_user)
+            .to_owned()
+    }
+}
+
+impl blora_model::Provider for GroupConcurrencyProvider {
+    fn name(&self) -> &str {
+        "group-concurrency-test"
+    }
+
+    fn complete(
+        &self,
+        request: &blora_model::CompletionRequest,
+        cancel: &blora_types::CancelToken,
+        _on_event: &mut dyn FnMut(blora_model::StreamEvent) -> blora_types::Result<()>,
+    ) -> blora_types::Result<Completion> {
+        if cancel.is_cancelled() {
+            return Err(blora_types::BloraError::Cancelled);
+        }
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        let body = Self::request_body(request);
+        let has_tool_result = request.messages.iter().any(|m| m.role == "tool");
+        let completion = if body.contains("NEEDS_APPROVAL") {
+            if has_tool_result {
+                Completion {
+                    text: "APPROVAL_DONE_OK".to_owned(),
+                    finish_reason: "stop".to_owned(),
+                    ..Completion::default()
+                }
+            } else {
+                Completion {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_group_approval_1".to_owned(),
+                        name: "write_file".to_owned(),
+                        arguments: json!({
+                            "path": "group_approved.txt",
+                            "contents": "approved-by-group"
+                        })
+                        .to_string(),
+                    }],
+                    finish_reason: "tool_calls".to_owned(),
+                    ..Completion::default()
+                }
+            }
+        } else {
+            let (needle, reply) = if body.contains("PARALLEL_ALPHA") {
+                ("PARALLEL_ALPHA", "ALPHA_REPLY_OK")
+            } else if body.contains("PARALLEL_BETA") {
+                ("PARALLEL_BETA", "BETA_REPLY_OK")
+            } else if body.contains("AFTER_APPROVAL") {
+                ("AFTER_APPROVAL", "AFTER_APPROVAL_OK")
+            } else {
+                ("", "FALLBACK_REPLY_OK")
+            };
+            if !needle.is_empty() {
+                // Hold the call briefly so concurrent runs demonstrably overlap.
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            Completion {
+                text: reply.to_owned(),
+                finish_reason: "stop".to_owned(),
+                ..Completion::default()
+            }
+        };
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(completion)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qq_group_parallel_mentions_and_approval_do_not_block_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_path).unwrap();
+
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
+        group_uploads: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
+    let mut ws_mock = start_qq_ws_mock(ws_listener);
+
+    let provider = Arc::new(GroupConcurrencyProvider::default());
+    let mut config = RuntimeConfig::legacy();
+    config.provider = ProviderSource::Explicit(provider.clone());
+    let runtime = Arc::new(Runtime::with_config(
+        blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        config,
+    ));
+    let mut state = test_app_state(ws_path.clone(), runtime.clone());
+    state.daemon_mode = true;
+
+    let mut cfg = ChannelConfig::new("qq", "qq-main");
+    cfg.enabled = true;
+    cfg.app_id = Some("102011223".to_owned());
+    cfg.app_secret = Some("qq-e2e-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    cfg.permission_mode = "default".to_owned();
+    cfg.group_policy = "mention".to_owned();
+    cfg.workspace = Some(ws_path.to_string_lossy().to_string());
+    cfg.allowed_users = vec!["U_APPROVER".to_owned()];
+    cfg.validate(true).unwrap();
+
+    let mgr = ChannelManager::new(
+        dir.path().join("channels"),
+        ws_path.clone(),
+        http_base.clone(),
+    );
+    mgr.store.save(&cfg).unwrap();
+    let now = now_ms();
+    mgr.groups
+        .approve_group("qq-main", "qq", "G_LANE", Some("all"), None, now)
+        .unwrap();
+    mgr.groups
+        .update_group_settings(
+            "qq-main",
+            "G_LANE",
+            GroupSettingsPatch {
+                group_mode: Some("mention".to_owned()),
+                ..GroupSettingsPatch::default()
+            },
+        )
+        .unwrap();
+    mgr.start_all(state.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            mgr.status_info("qq-main")
+                .await
+                .map(|s| s.state == "online")
+                .unwrap_or(false)
+        })
+        .await,
+        "QQ channel did not become online"
+    );
+
+    // 1. Two members @ the bot simultaneously -> both runs execute in parallel.
+    ws_mock.push_dispatch(
+        20,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "LANE_A_1", "group_openid": "G_LANE", "content": " PARALLEL_ALPHA ",
+            "message_type": 0, "author": {"member_openid": "M_ALPHA", "member_nickname": "甲"}
+        }),
+    );
+    ws_mock.push_dispatch(
+        21,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "LANE_B_1", "group_openid": "G_LANE", "content": " PARALLEL_BETA ",
+            "message_type": 0, "author": {"member_openid": "M_BETA", "member_nickname": "乙"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            let sends = http_state.group_sends.lock().unwrap();
+            sends
+                .iter()
+                .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("ALPHA_REPLY_OK"))
+                && sends
+                    .iter()
+                    .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("BETA_REPLY_OK"))
+        })
+        .await,
+        "parallel group replies not both delivered: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    assert!(
+        provider.max_active.load(Ordering::SeqCst) >= 2,
+        "two group @ runs should overlap, max_active={}",
+        provider.max_active.load(Ordering::SeqCst)
+    );
+    let base_sid = mgr
+        .sessions
+        .get("im:qq-main:group:G_LANE")
+        .expect("visible group anchor session should exist");
+    let alpha_sid = mgr
+        .sessions
+        .get("im:qq-main:group:G_LANE:lane:M_ALPHA")
+        .expect("alpha lane session");
+    let beta_sid = mgr
+        .sessions
+        .get("im:qq-main:group:G_LANE:lane:M_BETA")
+        .expect("beta lane session");
+    assert_ne!(alpha_sid, beta_sid);
+    for sid_str in [base_sid, alpha_sid, beta_sid] {
+        let sid = SessionId::parse(&sid_str).unwrap();
+        let projection = runtime.show_session(&sid).unwrap();
+        assert!(
+            projection
+                .session
+                .as_ref()
+                .is_some_and(|s| s.mode == Mode::Group),
+            "group lane session must use Mode::Group"
+        );
+    }
+
+    // 2. A tool approval pending in one member's run must not block other members.
+    ws_mock.push_dispatch(
+        22,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "LANE_C_1", "group_openid": "G_LANE", "content": " NEEDS_APPROVAL ",
+            "message_type": 0, "author": {"member_openid": "M_GAMMA", "member_nickname": "丙"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("工具调用审批"))
+        })
+        .await,
+        "group approval prompt not sent: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    assert!(!ws_path.join("group_approved.txt").exists());
+
+    ws_mock.push_dispatch(
+        23,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "LANE_D_1", "group_openid": "G_LANE", "content": " AFTER_APPROVAL ",
+            "message_type": 0, "author": {"member_openid": "M_DELTA", "member_nickname": "丁"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("AFTER_APPROVAL_OK"))
+        })
+        .await,
+        "another member's @ was blocked by pending approval: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    assert!(
+        !ws_path.join("group_approved.txt").exists(),
+        "approval must still be pending while other member got a reply"
+    );
+
+    // 3. A privileged member approves the pending tool call -> that run resumes.
+    ws_mock.push_dispatch(
+    24,
+    "GROUP_AT_MESSAGE_CREATE",
+    json!({
+        "id": "LANE_APPROVE_1", "group_openid": "G_LANE", "content": " /approve ",
+        "message_type": 0, "author": {"member_openid": "U_APPROVER", "member_nickname": "管理员"}
+    }),
+);
+    assert!(
+        wait_until(Duration::from_secs(20), || async {
+            ws_path.join("group_approved.txt").exists()
+                && http_state
+                    .group_sends
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(g, _, b)| g == "G_LANE" && body_text(b).contains("APPROVAL_DONE_OK"))
+        })
+        .await,
+        "approval from group did not resume the lane run: sends={:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws_path.join("group_approved.txt")).unwrap(),
+        "approved-by-group"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
+        .await
+        .expect("mgr.stop_all timed out");
+    ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}

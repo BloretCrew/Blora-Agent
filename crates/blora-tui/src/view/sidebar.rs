@@ -366,7 +366,13 @@ pub(crate) fn is_hidden_child_session(session: &SessionSummary) -> bool {
         return false;
     }
     match session.title.as_deref().map(str::trim) {
-        Some(title) if title.starts_with("[recap") || title.starts_with("subagent:") => true,
+        Some(title)
+            if title.starts_with("[recap")
+                || title.starts_with("subagent:")
+                || title.starts_with("[group-lane]") =>
+        {
+            true
+        }
         Some(_) => false,
         None => true,
     }

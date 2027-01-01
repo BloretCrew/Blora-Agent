@@ -636,7 +636,7 @@
   function isInternalChildSession(row) {
     if (!row || !row.parent_session_id) return false;
     const title = String(row.title ?? '').trim();
-    return !title || title.startsWith('[recap') || title.startsWith('subagent:');
+    return !title || title.startsWith('[recap') || title.startsWith('subagent:') || title.startsWith('[group-lane]');
   }
 
   async function handleThreads(pathname, url, method, body, signal) {

@@ -3923,7 +3923,7 @@
         if (item.status === 'archived') return false;
         const title = String(item.title || '').trim();
         const parentId = item.parent_session_id || item.parentThreadId || '';
-        if (parentId && (isUntitled(title) || title.startsWith('[recap') || title.startsWith('subagent:'))) return false;
+        if (parentId && (isUntitled(title) || title.startsWith('[recap') || title.startsWith('subagent:') || title.startsWith('[group-lane]'))) return false;
         if (item.has_user_input === false && !item.runStatus && isUntitled(title)) return false;
         if (this.mode !== 'imagine' && this.agentMode && item.mode && item.mode !== this.agentMode) return false;
         if (selectedWorkspacePath && item.workspacePath && normPath(item.workspacePath) !== normPath(selectedWorkspacePath)) return false;

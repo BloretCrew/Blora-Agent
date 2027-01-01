@@ -977,6 +977,19 @@ impl SessionMapStore {
         map.remove(key);
         self.save_locked(&map)
     }
+
+    /// Remove every mapping whose key starts with `prefix`, returning how many
+    /// entries were removed.
+    pub fn remove_with_prefix(&self, prefix: &str) -> io::Result<usize> {
+        let mut map = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let before = map.len();
+        map.retain(|key, _| !key.starts_with(prefix));
+        let removed = before - map.len();
+        if removed > 0 {
+            self.save_locked(&map)?;
+        }
+        Ok(removed)
+    }
 }
 
 // ---------------------------------------------------------------------------
