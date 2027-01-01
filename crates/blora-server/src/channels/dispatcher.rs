@@ -65,6 +65,8 @@ struct GroupRunCtx {
     shared: bool,
     allow_at_all: bool,
     proactive: bool,
+    /// message_id of the inbound message that triggered this run (marked [trigger] in timeline).
+    trigger_message_id: Option<String>,
     exclude_message_id: Option<String>,
     workspace: PathBuf,
 }
@@ -614,7 +616,10 @@ pub(crate) async fn record_bot_reply_timeline(
         .map(|_| record)
 }
 
-fn format_group_timeline(records: &[GroupMessageRecord]) -> String {
+fn format_group_timeline_with_trigger(
+    records: &[GroupMessageRecord],
+    trigger_message_id: Option<&str>,
+) -> String {
     if records.is_empty() {
         return String::new();
     }
@@ -644,6 +649,9 @@ fn format_group_timeline(records: &[GroupMessageRecord]) -> String {
         );
         if record.mentioned_bot {
             line.push_str(" [mentioned_bot]");
+        }
+        if trigger_message_id.is_some() && Some(record.message_id.as_str()) == trigger_message_id {
+            line.push_str(" [trigger]");
         }
         if let Some(reply) = record
             .reply_to_message_id
@@ -1075,7 +1083,7 @@ async fn run_patrol(
             continue;
         }
         let msg = synthetic_group_message(&cfg, &group);
-        dispatch_proactive_wake(
+        dispatch_proactive_wake_inner(
             app_state,
             mgr,
             pipeline,
@@ -1084,20 +1092,24 @@ async fn run_patrol(
             msg,
             "patrol",
             "patrol_interval",
+            true,
         )
         .await;
     }
 }
 
 fn synthetic_group_message(cfg: &ChannelConfig, group: &GroupAuthView) -> InboundMessage {
+    // Periodic patrol has no human sender: use an explicit system identity so
+    // neither the model nor shared session context mistakes the group applicant
+    // for the person speaking.
     InboundMessage {
         channel_id: cfg.id.clone(),
         platform: cfg.platform.clone(),
         chat_id: group.group_id.clone(),
         chat_type: ChatType::Group,
         thread_id: None,
-        user_id: group.requester_id.clone(),
-        user_name: group.requester_name.clone(),
+        user_id: "system:patrol".to_owned(),
+        user_name: Some("定时巡场".to_owned()),
         message_id: String::new(),
         text: String::new(),
         reply_to_message_id: None,
@@ -1147,6 +1159,24 @@ async fn dispatch_proactive_wake(
     trigger: &str,
     reason: &str,
 ) {
+    dispatch_proactive_wake_inner(
+        app_state, mgr, pipeline, cfg, group, msg, trigger, reason, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_proactive_wake_inner(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    pipeline: &mut Pipeline,
+    cfg: &ChannelConfig,
+    group: &GroupAuthView,
+    msg: InboundMessage,
+    trigger: &str,
+    reason: &str,
+    is_patrol: bool,
+) {
     let session_key = session_key_for(mgr, &msg);
     if pipeline.active.contains_key(&session_key) {
         write_wake_log(
@@ -1170,13 +1200,18 @@ async fn dispatch_proactive_wake(
         .unwrap_or_else(|| mgr.default_workspace.clone());
     match ensure_session(app_state, mgr, cfg, &session_key, &msg).await {
         Ok(sid) => {
-            let prompt = proactive_prompt(&msg, cfg, group);
+            let prompt = proactive_prompt(app_state, mgr, &msg, cfg, group, trigger, is_patrol);
             let ctx = GroupRunCtx {
                 channel_id: cfg.id.clone(),
                 group_id: msg.chat_id.clone(),
                 shared: true,
                 allow_at_all: group.allow_at_all,
                 proactive: true,
+                trigger_message_id: if is_patrol || msg.message_id.is_empty() {
+                    None
+                } else {
+                    Some(msg.message_id.clone())
+                },
                 exclude_message_id: None,
                 workspace,
             };
@@ -1241,30 +1276,69 @@ async fn dispatch_proactive_wake(
     }
 }
 
-fn proactive_prompt(msg: &InboundMessage, cfg: &ChannelConfig, group: &GroupAuthView) -> String {
+fn proactive_prompt(
+    _app_state: &crate::AppState,
+    mgr: &ChannelManager,
+    msg: &InboundMessage,
+    cfg: &ChannelConfig,
+    group: &GroupAuthView,
+    trigger: &str,
+    is_patrol: bool,
+) -> String {
+    if is_patrol {
+        let meta = blora_types::im_sender::ImSenderMeta {
+            name: "定时巡场".to_owned(),
+            id: "system:patrol".to_owned(),
+            platform: cfg.platform.clone(),
+            chat_type: "group".to_owned(),
+            guide: Some(format!(
+                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。请阅读上方 <group-timeline> 中各条消息的昵称与 openid 判断是否有值得参与的话题：需要发言时调用 im_send 工具或直接输出回复（@某人写 <@其openid>），没有合适话题时只输出 [SILENT]。群名：{}。",
+                group.patrol_interval_secs,
+                msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
+            )),
+            dm_authorized: false,
+            is_owner: false,
+            sender_role: None,
+            chat_name: msg.chat_name.clone(),
+            chat_member_count: msg.chat_member_count,
+        };
+        return blora_types::im_sender::encode_prompt(
+            &meta,
+            "【定时巡场】请查看 <group-timeline> 中各位群成员的发言，决定是否需要主动参与讨论；不需要时只输出 [SILENT]。",
+        );
+    }
+
+    let sender_name = msg
+        .user_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&msg.user_id)
+        .to_owned();
+    let dm_authorized = is_explicitly_authorized(cfg, &mgr.pairing, &msg.user_id);
     let meta = blora_types::im_sender::ImSenderMeta {
-        name: "群聊主动唤醒".to_owned(),
-        id: "system".to_owned(),
+        name: sender_name.clone(),
+        id: msg.user_id.clone(),
         platform: cfg.platform.clone(),
         chat_type: "group".to_owned(),
         guide: Some(format!(
-            "这是一次群聊主动唤醒（群模式：{}）。请阅读 <group-timeline> 中的未读群消息，判断是否需要发言：需要时调用 im_send 工具或直接输出回复，不需要时只输出 [SILENT]。群名：{}，成员数：{}。",
-            group.group_mode_label(),
-            msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
-            msg.chat_member_count
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "未知".to_owned())
+            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 中带有 [trigger] 标记的那一行就是该成员本轮的发言，其他行是群内上下文。请根据他/她的发言判断是否需要回应：需要时调用 im_send 工具（用 <@{id}> 可 @ 该成员）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
+            id = msg.user_id,
+            mode = group.group_mode_label(),
+            chat = msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
         )),
-        dm_authorized: false,
+        dm_authorized,
         is_owner: false,
-        sender_role: None,
+        sender_role: msg.sender_role.clone(),
         chat_name: msg.chat_name.clone(),
         chat_member_count: msg.chat_member_count,
     };
-    blora_types::im_sender::encode_prompt(
-        &meta,
-        "请根据 <group-timeline> 判断是否需要在群里发言或回应；不需要时只输出 [SILENT]。",
-    )
+    let body = format!(
+        "【主动唤醒】{sender_name}（openid: {id}）：{}",
+        msg.text.replace('\n', " "),
+        id = msg.user_id
+    );
+    blora_types::im_sender::encode_prompt(&meta, &body)
 }
 
 async fn flush_specific_debounce(
@@ -1718,11 +1792,14 @@ fn group_run_ctx(
         shared: true,
         allow_at_all,
         proactive,
-        exclude_message_id: if msg.message_id.is_empty() {
+        trigger_message_id: if msg.message_id.is_empty() {
             None
         } else {
             Some(msg.message_id.clone())
         },
+        // Keep the triggering message in <group-timeline> too so it is marked [trigger]
+        // alongside surrounding context; inline <im-meta> still carries its body.
+        exclude_message_id: None,
         workspace,
     })
 }
@@ -1800,14 +1877,23 @@ async fn ensure_session(
     } else {
         ""
     };
+    // A shared group session represents the whole group, never a single member:
+    // leave user_id/user_name/dm_authorized neutral so system rules do not pin the
+    // group to whoever triggered the most recent run (or the group applicant).
+    let session_user_id = if shared_group {
+        "group".to_owned()
+    } else {
+        msg.user_id.clone()
+    };
+    let session_dm_auth = if shared_group { false } else { dm_authorized };
     let im_ctx_json = serde_json::json!({
         "channel_id": msg.channel_id,
         "chat_id": msg.chat_id,
         "platform": msg.platform,
         "chat_type": if msg.chat_type == ChatType::Group { "group" } else { "dm" },
-        "user_id": msg.user_id,
-        "user_name": if has_known_name(msg) { sender_label(msg) } else { String::new() },
-        "dm_authorized": dm_authorized,
+        "user_id": session_user_id,
+        "user_name": if shared_group { String::new() } else if has_known_name(msg) { sender_label(msg) } else { String::new() },
+        "dm_authorized": session_dm_auth,
         "is_owner": false,
         "sender_role": msg.sender_role,
         "chat_name": msg.chat_name,
@@ -2020,11 +2106,17 @@ async fn start_run_for_session(
     let exclude_id = group_ctx
         .as_ref()
         .and_then(|g| g.exclude_message_id.as_deref());
+    let trigger_message_id = group_ctx
+        .as_ref()
+        .and_then(|g| g.trigger_message_id.as_deref());
     let filtered: Vec<GroupMessageRecord> = timeline_records
         .into_iter()
-        .filter(|r| Some(r.message_id.as_str()) != exclude_id)
+        .filter(|r| {
+            Some(r.message_id.as_str()) != exclude_id
+                || trigger_message_id.is_some_and(|tid| r.message_id == tid)
+        })
         .collect();
-    let timeline_block = format_group_timeline(&filtered);
+    let timeline_block = format_group_timeline_with_trigger(&filtered, trigger_message_id);
     let prompt = if timeline_block.is_empty() {
         prompt
     } else {
@@ -2759,5 +2851,61 @@ mod tests {
             runtime.session_permission_setting(&sid).unwrap(),
             Some(PermissionMode::AutoEdit)
         );
+    }
+
+    #[test]
+    fn group_timeline_marks_trigger_message_for_proactive_wake() {
+        let now = chrono::Utc::now();
+        let make = |id: &str, content: &str| GroupMessageRecord {
+            seq: 0,
+            id: format!("gm-{id}"),
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: id.to_owned(),
+            timestamp: now,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: content.to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: "[]".to_owned(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: now,
+        };
+        let records = vec![make("m1", "先说一句"), make("m2", "在吗 Blora")];
+        let timeline = format_group_timeline_with_trigger(&records, Some("m2"));
+        let lines: Vec<&str> = timeline.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("先说一句") && !l.contains("[trigger]"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("在吗 Blora") && l.contains("[trigger]"))
+        );
+
+        let no_trigger = format_group_timeline_with_trigger(&records, None);
+        assert!(!no_trigger.contains("[trigger]"));
+    }
+
+    #[test]
+    fn synthetic_patrol_message_uses_system_identity_not_group_applicant() {
+        let mut cfg = ChannelConfig::new("qq", "qq-main");
+        cfg.platform = "qq".to_owned();
+        let group = GroupAuthView {
+            channel_id: "qq-main".to_owned(),
+            group_id: "G1".to_owned(),
+            requester_id: "APPLICANT_1".to_owned(),
+            requester_name: Some("申请人".to_owned()),
+            ..GroupAuthView::default()
+        };
+        let msg = synthetic_group_message(&cfg, &group);
+        assert_eq!(msg.user_id, "system:patrol");
+        assert_eq!(msg.user_name.as_deref(), Some("定时巡场"));
+        assert_ne!(msg.user_id, "APPLICANT_1");
     }
 }

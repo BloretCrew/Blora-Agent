@@ -3216,14 +3216,40 @@ async fn qq_group_observe_proactive_im_send_and_silent_e2e() {
         proj.session.as_ref().is_some_and(|s| s.mode == Mode::Group),
         "proactive shared group session must use Mode::Group"
     );
-    assert!(
-        proj.transcript.iter().any(|item| matches!(
-            item,
+    let wake_prompt = proj
+        .transcript
+        .iter()
+        .find_map(|item| match item {
             blora_session::TranscriptItem::User { text, .. }
-                if text.contains("<group-timeline>") && text.contains("请总结今天讨论")
-        )),
-        "proactive prompt should include the unread group timeline: {:?}",
-        proj.transcript
+                if text.contains("<group-timeline>") && text.contains("请总结今天讨论") =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "proactive prompt should include the unread group timeline: {:?}",
+                proj.transcript
+            )
+        });
+    // The proactive wake must expose the real triggering sender (not a fake
+    // "群聊主动唤醒/system" identity) and mark the triggering line in the timeline.
+    assert!(
+        wake_prompt.contains("\"name\":\"小明\"") && wake_prompt.contains("\"id\":\"M1\""),
+        "proactive <im-meta> must carry the real sender: {wake_prompt}"
+    );
+    assert!(
+        wake_prompt.contains("【主动唤醒】小明（openid: M1）：请总结今天讨论"),
+        "proactive prompt body must name the sender: {wake_prompt}"
+    );
+    assert!(
+        wake_prompt.contains("[trigger]"),
+        "triggering message must be marked [trigger] in the timeline: {wake_prompt}"
+    );
+    assert!(
+        !wake_prompt.contains("群聊主动唤醒"),
+        "proactive prompt must not use the fake system sender name: {wake_prompt}"
     );
     let msgs = runtime
         .list_group_messages("qq-main", "G_PROACTIVE", 10)
