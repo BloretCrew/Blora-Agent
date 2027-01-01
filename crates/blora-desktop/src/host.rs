@@ -77,6 +77,18 @@ pub fn run() {
     let home = std::env::var_os("BLORA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| user_home.join(".blora"));
+    #[cfg(target_os = "linux")]
+    if let Ok(executable) = std::env::current_exe() {
+        // Without a user desktop entry GNOME/Wayland has no icon to associate
+        // with the running window. Best-effort registration for app menus.
+        let icons: [(u32, &[u8]); 4] = [
+            (32, include_bytes!("../icons/32x32.png")),
+            (128, include_bytes!("../icons/128x128.png")),
+            (256, include_bytes!("../icons/128x128@2x.png")),
+            (512, include_bytes!("../icons/icon.png")),
+        ];
+        let _ = service::ensure_desktop_launcher(&executable, &user_home, &icons);
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(
             |app, _arguments, _cwd| {
@@ -164,7 +176,7 @@ pub fn run() {
                 })
                 .build(app)?;
             tray.set_visible(true)?;
-            tauri::webview::WebviewWindowBuilder::new(
+            let window_builder = tauri::webview::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
@@ -176,8 +188,12 @@ pub fn run() {
                 if payload.event() == PageLoadEvent::Finished {
                     on_page_finished(&window, payload.url());
                 }
-            })
-            .build()?;
+            });
+            let window_builder = match app.default_window_icon().cloned() {
+                Some(icon) => window_builder.icon(icon)?,
+                None => window_builder,
+            };
+            window_builder.build()?;
             spawn_background_watcher(app.handle().clone());
             // Keep the window hidden until the automatically started service
             // has issued a session, so the bundled bootstrap document is never

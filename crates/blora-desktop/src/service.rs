@@ -12,6 +12,56 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MACOS_LABEL: &str = "com.bloret.blora.daemon";
 pub const SYSTEMD_UNIT: &str = "blora-daemon.service";
 pub const WINDOWS_TASK: &str = "Blora Agent daemon";
+pub const DESKTOP_LAUNCHER_ID: &str = "com.bloret.blora";
+
+pub fn desktop_launcher_path(user_home: &Path) -> PathBuf {
+    user_home
+        .join(".local/share/applications")
+        .join(format!("{DESKTOP_LAUNCHER_ID}.desktop"))
+}
+
+pub fn hicolor_icon_path(user_home: &Path, size: u32) -> PathBuf {
+    user_home
+        .join(".local/share/icons/hicolor")
+        .join(format!("{size}x{size}/apps/{DESKTOP_LAUNCHER_ID}.png"))
+}
+
+/// XDG launcher for the desktop GUI. `Icon` uses an absolute PNG path so the
+/// icon resolves even before GTK refreshes its icon-theme cache.
+pub fn gui_desktop_entry(executable: &Path, icon_file: &Path) -> String {
+    let escaped = executable.to_string_lossy().replace('%', "%%");
+    let icon = icon_file.to_string_lossy();
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Blora Agent\nComment=Blora Agent Desktop\nExec=\"{escaped}\"\nIcon={icon}\nTerminal=false\nCategories=Development;Network;\nStartupNotify=true\nStartupWMClass={DESKTOP_LAUNCHER_ID}\nX-Blora-Desktop=1\n"
+    )
+}
+
+/// Register the Linux user-level `.desktop` entry and hicolor icons pointing
+/// at the running desktop executable. Existing launchers from other packages
+/// (without the `X-Blora-Desktop=1` marker) are left untouched.
+pub fn ensure_desktop_launcher(
+    executable: &Path,
+    user_home: &Path,
+    icons: &[(u32, &[u8])],
+) -> Result<(), String> {
+    let desktop_path = desktop_launcher_path(user_home);
+    if let Ok(existing) = std::fs::read_to_string(&desktop_path) {
+        if !existing.contains("X-Blora-Desktop=1") {
+            return Ok(());
+        }
+    }
+    let mut icon_target = None;
+    for (size, bytes) in icons {
+        let path = hicolor_icon_path(user_home, *size);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        icon_target = Some(path);
+    }
+    let icon_file = icon_target.unwrap_or_else(|| hicolor_icon_path(user_home, 512));
+    write_service_file(&desktop_path, &gui_desktop_entry(executable, &icon_file))
+}
 
 /// Quote arguments into an XDG Desktop Entry Exec line. `%` expands fields in
 /// desktop entries, so executable paths must escape it even without spaces.
@@ -390,6 +440,15 @@ mod tests {
         let path = Path::new("/opt/Blora Agent/bin/blora");
         let home = Path::new("/home/alice/.blora");
         assert!(desktop_entry(path, "blora").contains("Exec=\"/opt/Blora Agent/bin/blora\""));
+        let icon_file =
+            Path::new("/home/alice/.local/share/icons/hicolor/512x512/apps/com.bloret.blora.png");
+        let gui_entry = gui_desktop_entry(path, icon_file);
+        assert!(gui_entry.contains("Exec=\"/opt/Blora Agent/bin/blora\""));
+        let pct_entry = gui_desktop_entry(Path::new("/opt/100%/blora"), icon_file);
+        assert!(pct_entry.contains("Exec=\"/opt/100%%/blora\""));
+        assert!(gui_entry.contains(&format!("Icon={}", icon_file.display())));
+        assert!(gui_entry.contains("Terminal=false"));
+        assert!(gui_entry.contains("StartupWMClass=com.bloret.blora"));
         let unit = systemd_user_unit(path, home);
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("127.0.0.1:0"));
@@ -406,6 +465,32 @@ mod tests {
         assert!(task.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(task.contains("--home &quot;/home/alice/.blora&quot;"));
         assert!(task.contains("<Command>&quot;/opt/Blora Agent/bin/blora&quot;</Command>"));
+    }
+
+    #[test]
+    fn desktop_launcher_writes_hicolor_icons_and_preserves_foreign_files() {
+        let root = tempfile::tempdir().unwrap();
+        let user_home = root.path().join("user");
+        let exe = Path::new("/opt/Blora Agent/bin/blora-desktop");
+        let icons: [(u32, &[u8]); 2] = [(128, b"png-128"), (512, b"png-512")];
+        ensure_desktop_launcher(exe, &user_home, &icons).unwrap();
+        assert_eq!(
+            std::fs::read(hicolor_icon_path(&user_home, 128)).unwrap(),
+            b"png-128"
+        );
+        let entry = std::fs::read_to_string(desktop_launcher_path(&user_home)).unwrap();
+        assert!(entry.contains("Exec=\"/opt/Blora Agent/bin/blora-desktop\""));
+        assert!(entry.contains(&format!(
+            "Icon={}",
+            hicolor_icon_path(&user_home, 512).display()
+        )));
+
+        std::fs::write(desktop_launcher_path(&user_home), "foreign").unwrap();
+        ensure_desktop_launcher(exe, &user_home, &icons).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(desktop_launcher_path(&user_home)).unwrap(),
+            "foreign"
+        );
     }
 
     #[test]
