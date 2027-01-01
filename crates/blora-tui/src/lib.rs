@@ -346,6 +346,8 @@ fn run_main(
         let mut next_update_check = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let mut last_announced_update: Option<String> = None;
         let mut needs_redraw = true;
+        let frame_interval = Duration::from_millis(16);
+        let mut last_draw_at = Instant::now() - frame_interval;
         if let Some(daemon) = &daemon {
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
@@ -1200,7 +1202,8 @@ fn run_main(
             if animating || active_work {
                 needs_redraw = true;
             }
-            if needs_redraw {
+            let draw_due = last_draw_at.elapsed() >= frame_interval;
+            if needs_redraw && draw_due {
                 media_sequences.extend(
                     transcript_cache.prepare_visible_transmits(media_inner_height, media_scroll),
                 );
@@ -1208,7 +1211,7 @@ fn run_main(
             if !media_sequences.is_empty() {
                 write_terminal_sequences(&media_sequences);
             }
-            if needs_redraw {
+            if needs_redraw && draw_due {
                 terminal
                     .draw(|frame| {
                         if frame.area().width < 20 || frame.area().height < 10 {
@@ -1300,6 +1303,7 @@ fn run_main(
                     })
                     .map_err(blora_types::BloraError::exec)?;
                 needs_redraw = false;
+                last_draw_at = Instant::now();
             }
             let finished = frame_coordinator::finish_frame(
                 scope,
@@ -1326,7 +1330,7 @@ fn run_main(
                 // frame so running indicators and status text stop immediately.
                 needs_redraw = true;
             }
-            let wait = frame_coordinator::poll_interval(frame_coordinator::PollStateInput {
+            let mut wait = frame_coordinator::poll_interval(frame_coordinator::PollStateInput {
                 dialog_animation: dialog_visuals.active(animation_now),
                 scroll_animation: scroll_animation.active(animation_now),
                 drawer_animation: drawer_animation.active(animation_now),
@@ -1342,11 +1346,12 @@ fn run_main(
                     .as_ref()
                     .is_some_and(|picker| picker.searching),
             });
-            let wait = if media_playing {
-                wait.min(Duration::from_millis(50))
-            } else {
-                wait
-            };
+            if media_playing {
+                wait = wait.min(Duration::from_millis(50));
+            }
+            if needs_redraw {
+                wait = wait.min(frame_interval.saturating_sub(last_draw_at.elapsed()));
+            }
             let wake = match event_pump.recv_timeout(wait) {
                 Ok(wake) => wake,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,

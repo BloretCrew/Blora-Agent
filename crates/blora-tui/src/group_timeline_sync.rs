@@ -43,6 +43,8 @@ impl GroupTimelineSync {
             let mut cached_session: Option<SessionId> = None;
             let mut cached_records: Vec<GroupMessageRecord> = Vec::new();
             let mut bound = false;
+            let mut sent_records = false;
+            let mut reported_unbound = false;
             let mut last_poll = Instant::now() - POLL_INTERVAL;
 
             while !thread_stop.load(Ordering::Relaxed) {
@@ -59,6 +61,8 @@ impl GroupTimelineSync {
                     cached_session = Some(session_id.clone());
                     cached_records.clear();
                     bound = false;
+                    sent_records = false;
+                    reported_unbound = false;
                     last_poll = Instant::now() - POLL_INTERVAL;
                 }
                 if last_poll.elapsed() < POLL_INTERVAL {
@@ -74,10 +78,15 @@ impl GroupTimelineSync {
                     let Some((channel_id, group_id)) = scope else {
                         bound = false;
                         cached_records.clear();
-                        let _ = tx.send((session_id, None));
-                        wake.notify();
+                        sent_records = false;
+                        if !reported_unbound {
+                            reported_unbound = true;
+                            let _ = tx.send((session_id, None));
+                            wake.notify();
+                        }
                         continue;
                     };
+                    reported_unbound = false;
                     bound = true;
                     let after = if cached_records.is_empty() {
                         None
@@ -90,9 +99,12 @@ impl GroupTimelineSync {
                         rt.list_group_messages(&channel_id, &group_id, PAGE_LIMIT)
                     };
                     if let Ok(rows) = fetched {
-                        merge_records(&mut cached_records, rows);
-                        let _ = tx.send((session_id, Some(cached_records.clone())));
-                        wake.notify();
+                        let changed = merge_records(&mut cached_records, rows);
+                        if changed || !sent_records {
+                            sent_records = true;
+                            let _ = tx.send((session_id, Some(cached_records.clone())));
+                            wake.notify();
+                        }
                     }
                     continue;
                 }
@@ -108,19 +120,29 @@ impl GroupTimelineSync {
                         Ok((is_bound, rows)) => {
                             if !is_bound {
                                 bound = false;
-                                let _ = tx.send((session_id, None));
-                                wake.notify();
+                                cached_records.clear();
+                                sent_records = false;
+                                if !reported_unbound {
+                                    reported_unbound = true;
+                                    let _ = tx.send((session_id, None));
+                                    wake.notify();
+                                }
                                 continue;
                             }
+                            reported_unbound = false;
                             bound = true;
-                            merge_records(&mut cached_records, rows);
-                            let _ = tx.send((session_id, Some(cached_records.clone())));
-                            wake.notify();
+                            let changed = merge_records(&mut cached_records, rows);
+                            if changed || !sent_records {
+                                sent_records = true;
+                                let _ = tx.send((session_id, Some(cached_records.clone())));
+                                wake.notify();
+                            }
                         }
                         Err(_) => {
                             // Unsupported capability (older daemon) or transient error:
-                            // report unbound so local prompt fallback stays active.
-                            if cached_records.is_empty() {
+                            // report unbound once so local prompt fallback stays active.
+                            if cached_records.is_empty() && !reported_unbound {
+                                reported_unbound = true;
                                 let _ = tx.send((session_id, None));
                             }
                         }
@@ -161,24 +183,35 @@ impl Drop for GroupTimelineSync {
     }
 }
 
-fn merge_records(existing: &mut Vec<GroupMessageRecord>, incoming: Vec<GroupMessageRecord>) {
+fn merge_records(
+    existing: &mut Vec<GroupMessageRecord>,
+    incoming: Vec<GroupMessageRecord>,
+) -> bool {
     if incoming.is_empty() {
-        return;
+        return false;
     }
+    let mut changed = false;
     // If server capped initial page, keep latest PAGE_LIMIT records.
     for record in incoming {
         if let Some(pos) = existing
             .iter()
             .position(|r| r.seq == record.seq && r.seq != 0)
         {
-            existing[pos] = record;
+            if existing[pos] != record {
+                existing[pos] = record;
+                changed = true;
+            }
         } else if record.seq != 0 || !existing.iter().any(|r| r.message_id == record.message_id) {
             existing.push(record);
+            changed = true;
         }
     }
-    existing.sort_by_key(|r| r.seq);
-    if existing.len() > PAGE_LIMIT {
-        let excess = existing.len() - PAGE_LIMIT;
-        existing.drain(0..excess);
+    if changed {
+        existing.sort_by_key(|r| r.seq);
+        if existing.len() > PAGE_LIMIT {
+            let excess = existing.len() - PAGE_LIMIT;
+            existing.drain(0..excess);
+        }
     }
+    changed
 }

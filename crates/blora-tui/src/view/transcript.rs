@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -334,8 +334,18 @@ fn group_chat_display_projection(
     for (idx, item) in projection.transcript.iter().enumerate() {
         match item {
             TranscriptItem::User { text, origin, .. } if origin.is_user() => {
-                let entries = parse_group_timelines(text);
-                let stripped = strip_group_timeline(text);
+                let is_wake_prompt =
+                    text.contains("群聊主动唤醒") || text.contains("请根据 <group-timeline>");
+                let entries = if records.is_empty() {
+                    parse_group_timelines(text)
+                } else {
+                    Vec::new()
+                };
+                let stripped = if is_wake_prompt && !records.is_empty() {
+                    String::new()
+                } else {
+                    strip_group_timeline(text)
+                };
                 if records.is_empty() {
                     for entry in &entries {
                         fallback_counter += 1;
@@ -383,15 +393,15 @@ fn group_chat_display_projection(
                         });
                     }
                 }
+                if is_wake_prompt {
+                    continue;
+                }
                 // Preserve non-wake envelope messages (e.g. user typed directly in this session).
                 if let Some(segments) = blora_types::im_sender::split_envelope_segments(&stripped)
                     .filter(|s| !s.is_empty())
                 {
                     for (meta, body) in segments {
-                        let is_wake_prompt = meta.name.trim() == "群聊主动唤醒"
-                            || meta.id == "system"
-                            || body.contains("请根据 <group-timeline>");
-                        if !is_wake_prompt && !body.trim().is_empty() {
+                        if !body.trim().is_empty() {
                             seq_order += 1;
                             rows.push(Row {
                                 original_index: idx,
@@ -407,7 +417,7 @@ fn group_chat_display_projection(
                             });
                         }
                     }
-                } else if entries.is_empty() && !stripped.trim().is_empty() {
+                } else if records.is_empty() && entries.is_empty() && !stripped.trim().is_empty() {
                     seq_order += 1;
                     rows.push(Row {
                         original_index: idx,
@@ -600,6 +610,11 @@ pub(crate) struct TranscriptCache {
     rebuilds: u64,
     group_timeline: Vec<blora_storage::GroupMessageRecord>,
     group_timeline_key: u64,
+    group_mode_active: bool,
+    /// Snapshot of the trailing reasoning item captured by the last base render,
+    /// used to throttle full transcript rebuilds while reasoning streams.
+    last_reasoning_tail: Option<(usize, String)>,
+    last_reasoning_render_at: Option<Instant>,
 }
 
 impl TranscriptCache {
@@ -697,47 +712,88 @@ impl TranscriptCache {
             self.key = None;
             self.base_key = None;
         }
-        let effective_for_key = group_chat_display_projection(projection, &self.group_timeline);
-        let source_projection = effective_for_key.as_deref().unwrap_or(projection);
-        let sequence = source_projection
+        let sequence = projection
             .last_sequence
             .wrapping_add((self.group_timeline.len() as u64) << 32)
-            .wrapping_add(source_projection.transcript.len() as u64);
-        let live = source_projection.live_assistant().unwrap_or("");
+            .wrapping_add(projection.transcript.len() as u64);
+        let live = projection.live_assistant().unwrap_or("");
+        let group_mode_active = projection
+            .session
+            .as_ref()
+            .is_some_and(|session| session.mode == Mode::Group);
+        let group_mode_changed = group_mode_active != self.group_mode_active;
         let search_text = search.unwrap_or("");
         let show_reasoning = show_reasoning();
         let user_message_tint = crate::settings::user_message_tint();
         let markdown_block_spacing = crate::settings::markdown_block_spacing();
-        let key_changed = self.key.as_deref().is_some_and(|key| {
-            key.session_id != session_id
-                || key.width != width
-                || key.search != search_text
-                || key.hide_tools != hide_tools
-                || key.message_roles != message_roles
-                || key.show_reasoning != show_reasoning
-                || key.user_message_tint != user_message_tint
-                || key.markdown_block_spacing != markdown_block_spacing
-                || key.user_label != user_label
-                || key.theme != *theme
-        });
-        let transcript_len = source_projection.transcript.len();
-        let (transcript_head, transcript_tail) = transcript_fingerprints(source_projection);
-        let base_changed = self.base_key.as_ref().is_none_or(|key| {
-            key.session_id != session_id
-                || key.transcript_len != transcript_len
-                || key.transcript_head != transcript_head
-                || key.transcript_tail != transcript_tail
-                || key.last_sequence > sequence
-                || key.width != width
-                || key.search != search_text
-                || key.hide_tools != hide_tools
-                || key.message_roles != message_roles
-                || key.show_reasoning != show_reasoning
-                || key.user_message_tint != user_message_tint
-                || key.markdown_block_spacing != markdown_block_spacing
-                || key.user_label != user_label
-                || key.theme != *theme
-        });
+        let key_changed = group_mode_changed
+            || self.key.as_deref().is_some_and(|key| {
+                key.session_id != session_id
+                    || key.width != width
+                    || key.search != search_text
+                    || key.hide_tools != hide_tools
+                    || key.message_roles != message_roles
+                    || key.show_reasoning != show_reasoning
+                    || key.user_message_tint != user_message_tint
+                    || key.markdown_block_spacing != markdown_block_spacing
+                    || key.user_label != user_label
+                    || key.theme != *theme
+            });
+        let transcript_len = projection.transcript.len();
+        let (transcript_head, transcript_tail) = transcript_fingerprints(projection);
+        let base_changed = group_mode_changed
+            || self.base_key.as_ref().is_none_or(|key| {
+                key.session_id != session_id
+                    || key.transcript_len != transcript_len
+                    || key.transcript_head != transcript_head
+                    || key.transcript_tail != transcript_tail
+                    || key.last_sequence > sequence
+                    || key.width != width
+                    || key.search != search_text
+                    || key.hide_tools != hide_tools
+                    || key.message_roles != message_roles
+                    || key.show_reasoning != show_reasoning
+                    || key.user_message_tint != user_message_tint
+                    || key.markdown_block_spacing != markdown_block_spacing
+                    || key.user_label != user_label
+                    || key.theme != *theme
+            });
+        let reasoning_tail_extended = !key_changed
+            && self.base_key.as_ref().is_some_and(|key| {
+                key.session_id == session_id
+                    && key.transcript_len == transcript_len
+                    && key.transcript_head == transcript_head
+                    && key.last_sequence <= sequence
+                    && key.width == width
+                    && key.search == search_text
+                    && key.hide_tools == hide_tools
+                    && key.message_roles == message_roles
+                    && key.show_reasoning == show_reasoning
+                    && key.user_message_tint == user_message_tint
+                    && key.markdown_block_spacing == markdown_block_spacing
+                    && key.user_label == user_label
+                    && key.theme == *theme
+            })
+            && self
+                .last_reasoning_tail
+                .as_ref()
+                .is_some_and(|(len, previous)| {
+                    *len == transcript_len
+                        && projection.transcript.last().is_some_and(|item| match item {
+                            TranscriptItem::Reasoning { text, .. } => {
+                                text.len() > previous.len() && text.starts_with(previous)
+                            }
+                            _ => false,
+                        })
+                });
+        if reasoning_tail_extended
+            && self.live_text == live
+            && self
+                .last_reasoning_render_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(120))
+        {
+            return;
+        }
         let live_key = format!("live:{session_id}");
         let only_streaming_delta = !key_changed
             && !base_changed
@@ -840,6 +896,12 @@ impl TranscriptCache {
             theme: *theme,
         });
         self.last_sequence = sequence;
+        self.group_mode_active = group_mode_active;
+        self.last_reasoning_tail = match projection.transcript.last() {
+            Some(TranscriptItem::Reasoning { text, .. }) => Some((transcript_len, text.clone())),
+            _ => None,
+        };
+        self.last_reasoning_render_at = Some(Instant::now());
         self.key = Some(Box::new(TranscriptCacheKey {
             session_id: session_id.to_owned(),
             sequence,
