@@ -976,7 +976,11 @@ fn print_pending_row(item: &PendingPairingView, now: i64) {
 
 fn print_approved_row(user: &ApprovedUser) {
     let time = chrono::DateTime::from_timestamp_millis(user.approved_at_ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| user.approved_at_ms.to_string());
     println!(
         "  {:<18} {:<13} {:<24} {:<16} {}",
@@ -1560,7 +1564,9 @@ fn groups_dispatch(
                     println!(
                         "  #{} [{}] {} ({}): {} [{}]",
                         m.seq,
-                        m.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        m.timestamp
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S"),
                         name,
                         m.sender_id,
                         m.content.replace('\n', " "),
@@ -1591,7 +1597,9 @@ fn groups_dispatch(
                 for log in &logs {
                     println!(
                         "  [{}] 群 {}（渠道 {}） trigger={} decision={} reason={}{}",
-                        log.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        log.timestamp
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S"),
                         log.group_id,
                         log.channel_id,
                         log.trigger,

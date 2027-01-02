@@ -325,6 +325,7 @@ mod tests {
         EnvSnapshot {
             workspace: "/tmp".to_owned(),
             date: "2026-09-14".to_owned(),
+            local_time: "2026-09-14 08:30:00 CST UTC+8".to_owned(),
             os: "linux".to_owned(),
             git: Some("## main".to_owned()),
             permission_mode: "plan".to_owned(),
@@ -399,6 +400,11 @@ mod tests {
         assert!(!stable.contains("Date:"));
         assert!(!context_prompt("/tmp", "code").contains("Date:"));
         assert!(env().render().contains("Date: 2026-09-14"));
+        assert!(
+            env()
+                .render()
+                .contains("Local time: 2026-09-14 08:30:00 CST UTC+8")
+        );
         assert!(env().render().contains("Plan mode is read-only"));
     }
 

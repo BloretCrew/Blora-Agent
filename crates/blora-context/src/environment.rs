@@ -6,6 +6,8 @@
 pub struct EnvSnapshot {
     pub workspace: String,
     pub date: String,
+    /// Current local time captured at run start (e.g. `2027-01-02 08:15:00 CST UTC+8`).
+    pub local_time: String,
     pub os: String,
     pub git: Option<String>,
     /// Permission mode for this run (`plan`, `ask`, `auto-edit`, `yolo`).
@@ -36,9 +38,11 @@ impl EnvSnapshot {
         permission_mode: &str,
         include_git_snapshot: bool,
     ) -> Self {
+        let now = chrono::Local::now();
         Self {
             workspace: workspace.to_owned(),
-            date: chrono::Utc::now().date_naive().to_string(),
+            date: now.format("%Y-%m-%d").to_string(),
+            local_time: format_local_time(&now),
             os: std::env::consts::OS.to_owned(),
             git: include_git_snapshot
                 .then(|| git_snapshot(workspace))
@@ -56,6 +60,9 @@ impl EnvSnapshot {
         out.push_str(&format!("Workspace: {}\n", self.workspace));
         out.push_str(&format!("OS: {}\n", self.os));
         out.push_str(&format!("Date: {}\n", self.date));
+        if !self.local_time.is_empty() {
+            out.push_str(&format!("Local time: {}\n", self.local_time));
+        }
         if !self.permission_mode.is_empty() {
             out.push_str(&format!("Permission mode: {}\n", self.permission_mode));
             out.push_str(match self.permission_mode.as_str() {
@@ -98,6 +105,55 @@ impl EnvSnapshot {
         }
         out.push_str("</environment_context>");
         out
+    }
+}
+
+fn format_local_time(now: &chrono::DateTime<chrono::Local>) -> String {
+    let offset = now.format("%z").to_string();
+    let label = match offset.as_str() {
+        "+0000" => "UTC".to_owned(),
+        "+0800" => "CST UTC+8".to_owned(),
+        other if other.len() == 5 => {
+            let sign = &other[..1];
+            let hours: &str = &other[1..3];
+            let minutes: &str = &other[3..];
+            if minutes == "00" {
+                format!("UTC{sign}{}", hours.trim_start_matches('0'))
+            } else {
+                format!("UTC{sign}{hours}:{minutes}")
+            }
+        }
+        _ => offset,
+    };
+    format!("{} {}", now.format("%Y-%m-%d %H:%M:%S"), label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatted_local_time_has_date_clock_and_zone_suffix() {
+        let now = chrono::Local::now();
+        let text = format_local_time(&now);
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        assert!(parts.len() >= 3, "{text}");
+        assert_eq!(parts[0], now.format("%Y-%m-%d").to_string());
+        assert_eq!(parts[1], now.format("%H:%M:%S").to_string());
+    }
+
+    #[test]
+    fn rendered_snapshot_includes_local_time() {
+        let snapshot = EnvSnapshot {
+            date: "2027-01-02".to_owned(),
+            local_time: "2027-01-02 08:15:00 CST UTC+8".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            snapshot
+                .render()
+                .contains("Local time: 2027-01-02 08:15:00 CST UTC+8")
+        );
     }
 }
 

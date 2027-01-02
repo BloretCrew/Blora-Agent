@@ -3191,7 +3191,9 @@ fn render_group_activity_panel(
             let content = msg.content.replace('\n', " ");
             let line = format!(
                 "  {} {}: {}{}",
-                msg.timestamp.format("%H:%M:%S"),
+                msg.timestamp
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S"),
                 name,
                 unread,
                 content
@@ -3232,7 +3234,9 @@ fn render_group_activity_panel(
             }
             let line = format!(
                 "  {} {} {} {} {}",
-                log.timestamp.format("%H:%M:%S"),
+                log.timestamp
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S"),
                 log.trigger,
                 log.decision,
                 log.reason,

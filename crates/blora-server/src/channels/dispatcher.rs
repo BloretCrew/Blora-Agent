@@ -584,7 +584,7 @@ async fn handle_message(
             platform: msg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(
-                "这是IM群聊消息。name是发言者昵称，id是其openid；sender_role 是发言者群内角色（member/admin/owner），chat_name/chat_member_count 是群名与群成员数（如已知）。<group-timeline> 提供近期群聊完整上下文（含发送者与 [reply_to: 昵称「原文」] 引用关系，[trigger] 标记本轮消息），可据此回应任何群成员。回复中如需主动@某人，在文本里写<@其openid>即可；如需引用某条消息，可在 im_send 的 reply_to_message_id 填该消息的 message_id。"
+                "这是IM群聊消息。name是发言者昵称，id是其openid；sender_role 是发言者群内角色（member/admin/owner），chat_name/chat_member_count 是群名与群成员数（如已知）。<group-timeline> 中的时间均已转换为运行环境本地时区，发言时直接沿用本地时间，不要换算成 UTC。<group-timeline> 提供近期群聊完整上下文（含发送者与 [reply_to: 昵称「原文」] 引用关系，[trigger] 标记本轮消息），可据此回应任何群成员。回复中如需主动@某人，在文本里写<@其openid>即可；如需引用某条消息，可在 im_send 的 reply_to_message_id 填该消息的 message_id。"
                     .to_owned(),
             ),
             dm_authorized: is_explicitly_authorized(&cfg, &mgr.pairing, &msg.user_id),
@@ -790,6 +790,13 @@ pub(crate) async fn record_bot_reply_timeline(
     .flatten()
 }
 
+fn format_local_timestamp(timestamp: chrono::DateTime<chrono::Utc>) -> String {
+    timestamp
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
 fn format_group_timeline_with_lookup(
     records: &[GroupMessageRecord],
     lookup: &[GroupMessageRecord],
@@ -816,7 +823,7 @@ fn format_group_timeline_with_lookup(
             .unwrap_or_default();
         let mut line = format!(
             "[{}] {} (openid: {}{}): {}",
-            record.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            format_local_timestamp(record.timestamp),
             name,
             record.sender_id,
             role,
@@ -1278,7 +1285,15 @@ async fn flush_pending_wakes(
             continue;
         }
         let mut reason = trigger.clone();
-        if let Some((provider, model)) = classifier_config(&cfg, &group) {
+        let classifier = classifier_config(&cfg, &group).or_else(|| {
+            app_state
+                .runtime
+                .model_route(blora_runtime::ModelPurpose::WakeClassifier)
+                .ok()
+                .flatten()
+                .map(|route| (route.provider, route.model))
+        });
+        if let Some((provider, model)) = classifier {
             let group_name = wake.msg.chat_name.as_deref().unwrap_or(&wake.msg.chat_id);
             match classify_wake(app_state, &provider, &model, group_name, &wake.msg).await {
                 Ok(true) => reason = format!("{trigger}+classifier_wake"),
@@ -1600,7 +1615,7 @@ fn proactive_prompt(
             platform: cfg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(format!(
-                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。上方 <group-timeline> 包含群内近期完整上下文（含各位成员的昵称、openid、消息与引用关系；[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息）。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有出现明确的文字问题、有人点名参与或真正值得加入的讨论时才发言。需要发言时调用 im_send 工具（@某人写 <@其openid>，引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，没有合适话题时只输出 [SILENT]。群名：{}。",
+                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。<group-timeline> 中的时间均已转换为运行环境本地时区，发言时直接沿用本地时间，不要换算成 UTC。上方 <group-timeline> 包含群内近期完整上下文（含各位成员的昵称、openid、消息与引用关系；[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息）。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有出现明确的文字问题、有人点名参与或真正值得加入的讨论时才发言。需要发言时调用 im_send 工具（@某人写 <@其openid>，引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，没有合适话题时只输出 [SILENT]。群名：{}。",
                 group.patrol_interval_secs,
                 msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
             )),
@@ -1630,7 +1645,7 @@ fn proactive_prompt(
         platform: cfg.platform.clone(),
         chat_type: "group".to_owned(),
         guide: Some(format!(
-            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 包含群内近期完整上下文：带 [trigger] 标记的行是本轮触发消息，其他行是各位群成员之前的聊天记录，[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有明确的文字问题或真正值得加入的讨论才发言。你可以回应时间线中任何成员的消息（不限于触发者）：需要发言时调用 im_send 工具（用 <@{id}> 可 @ 该成员；引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
+            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 中的时间均已转换为运行环境本地时区，发言时直接沿用本地时间，不要换算成 UTC。<group-timeline> 包含群内近期完整上下文：带 [trigger] 标记的行是本轮触发消息，其他行是各位群成员之前的聊天记录，[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有明确的文字问题或真正值得加入的讨论才发言。你可以回应时间线中任何成员的消息（不限于触发者）：需要发言时调用 im_send 工具（用 <@{id}> 可 @ 该成员；引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
             id = msg.user_id,
             mode = group.group_mode_label(),
             chat = msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
@@ -2413,7 +2428,7 @@ fn format_run_attachment_map(selected: &[SelectedRunAttachment]) -> String {
         return String::new();
     }
     let mut out = String::from(
-        "<attachment-map>\n本轮随附的附件按顺序对应以下消息；请只把这些附件当作对应消息的内容，不要把历史消息的图片当成本轮新消息的图片。时间线中其他消息的附件可用 view_image 打开其标注的本地路径：\n",
+        "<attachment-map>\n本轮随附的附件按顺序对应以下消息（时间均为运行环境本地时间）；请只把这些附件当作对应消息的内容，不要把历史消息的图片当成本轮新消息的图片。时间线中其他消息的附件可用 view_image 打开其标注的本地路径：\n",
     );
     for (index, item) in selected.iter().enumerate() {
         let name = item
@@ -2441,7 +2456,7 @@ fn format_run_attachment_map(selected: &[SelectedRunAttachment]) -> String {
                 let snippet: String = record.content.replace('\n', " ").chars().take(60).collect();
                 out.push_str(&format!(
                     "{label}：来自 {} {} 的消息 [message_id: {}]（{}）\n",
-                    record.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                    format_local_timestamp(record.timestamp),
                     sender,
                     record.message_id,
                     snippet
@@ -3534,6 +3549,40 @@ mod tests {
         assert_eq!(
             runtime.session_permission_setting(&sid).unwrap(),
             Some(PermissionMode::AutoEdit)
+        );
+    }
+
+    #[test]
+    fn group_timeline_uses_local_timezone() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2027-01-01T23:45:44Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let record = GroupMessageRecord {
+            seq: 1,
+            id: "gm-1".to_owned(),
+            channel_id: "snowluma-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "m1".to_owned(),
+            timestamp,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "这是什么".to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: "[]".to_owned(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: timestamp,
+        };
+        let timeline = format_group_timeline_with_lookup(&[record], &[], None);
+        let expected = timestamp
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(
+            timeline.contains(&format!("[{expected}] 小明")),
+            "{timeline}"
         );
     }
 
