@@ -2230,4 +2230,35 @@ mod tests {
         assert!(!compact.contains("尚未登录/加载"), "{compact}");
         assert!(!compact.contains("二维码尚未生成或正在刷新"), "{compact}");
     }
+
+    #[test]
+    fn panel_shows_clear_diagnosis_and_filters_hook_noise() {
+        let mut settings = SettingsDialog::default();
+        open_panel(&mut settings, None);
+        settings.channels.loading = false;
+        settings.channels.deploy_status = json!({
+            "running": true, "installed": true, "version": "2.4.2",
+            "method": "native", "mode": "websocket",
+            "webuiUrl": "http://127.0.0.1:5099",
+            "diagnosis": "SnowLuma 运行中，QQ 客户端正在启动并等待登录界面就绪（通常数秒）：稍候会自动显示二维码，也可按 r 刷新或按 o 打开 WebUI 扫码。",
+            "qqRuntime": { "managed": true, "qqInstalled": true, "display": ":91", "qrLoginUrl": Value::Null }
+        });
+        settings.channels.sl_wizard.logs = vec![
+            "02:50:37 INFO [App] SnowLuma starting".to_owned(),
+            "02:50:46 WARN [Hook] account watch root failed: PID=999999 err=ESRCH".to_owned(),
+            "02:50:46 WARN [QQHook.Runtime] Client private-message reporting is unavailable: PID=1 status=-1 reason=2".to_owned(),
+        ];
+        let rendered = render_sl_text(&settings, 0);
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("QQ客户端正在启动并等待登录界面就绪"),
+            "{compact}"
+        );
+        assert!(compact.contains("SnowLumastarting"), "{compact}");
+        assert!(!compact.contains("accountwatchrootfailed"), "{compact}");
+        assert!(
+            !compact.contains("private-messagereportingisunavailable"),
+            "{compact}"
+        );
+    }
 }

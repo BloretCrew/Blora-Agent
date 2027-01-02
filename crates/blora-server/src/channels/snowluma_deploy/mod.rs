@@ -166,25 +166,25 @@ impl SnowLumaDeployManager {
                 && state.installed
                 && matches!(state.method.as_str(), "native" | "docker")
             {
-                let ok = tokio::task::spawn_blocking({
+                let outcome = tokio::task::spawn_blocking({
                     let sup = me.supervisor.clone();
-                    move || {
-                        // If an orphan SnowLuma from a previous daemon is still running,
-                        // restart it so this supervisor owns its child handle, Xvfb
-                        // display and managed QQ preload consistently.
-                        let res = if sup.is_running() {
-                            sup.restart()
-                        } else {
-                            sup.start()
-                        };
-                        res.is_ok()
-                    }
+                    move || sup.start_for_autostart()
                 })
-                .await
-                .unwrap_or(false);
-                if ok {
-                    me.supervisor
-                        .append_log("auto-started SnowLuma with daemon");
+                .await;
+                match outcome {
+                    Ok(Ok(true)) => {
+                        me.supervisor
+                            .append_log("auto-started SnowLuma with daemon");
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(err)) => {
+                        me.supervisor
+                            .append_log(&format!("auto-start SnowLuma failed: {err}"));
+                    }
+                    Err(err) => {
+                        me.supervisor
+                            .append_log(&format!("auto-start SnowLuma task failed: {err}"));
+                    }
                 }
             }
         });
@@ -271,6 +271,54 @@ impl SnowLumaDeployManager {
             })
             .collect();
         releases.sort();
+        let qq_runtime = self.supervisor.qq_runtime_snapshot();
+        let qq_qr_ready = qq_runtime
+            .pointer("/qrLoginUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let qq_managed = qq_runtime
+            .get("managed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let qq_installed = qq_runtime
+            .get("qqInstalled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let qq_bootstrapping = qq_runtime
+            .get("bootstrapping")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let qq_last_error = qq_runtime
+            .get("lastError")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let channel_online = state
+            .channel_id
+            .as_deref()
+            .and_then(|id| self.mgr.channel_state(id))
+            .is_some_and(|s| s.as_str() == "online");
+        let diagnosis = if !state.installed {
+            "尚未安装 SnowLuma：请先完成部署向导。".to_owned()
+        } else if !running {
+            "SnowLuma 当前未运行：展开「更多管理」点击启动，或重启 Blora daemon 自动拉起。"
+                .to_owned()
+        } else if channel_online {
+            "SnowLuma 与 QQ 已在线：可直接在 QQ 私聊或群内 @ 机器人对话。".to_owned()
+        } else if let Some(err) = qq_last_error {
+            format!("QQ 托管客户端启动失败：{err}")
+        } else if qq_bootstrapping {
+            "正在下载并安装官方 QQ 客户端，请稍候…".to_owned()
+        } else if !qq_installed {
+            "未检测到 QQ 客户端：Blora 启动 SnowLuma 时会自动下载安装官方 Linux QQ。".to_owned()
+        } else if qq_qr_ready {
+            "QQ 已启动并生成登录二维码：用手机 QQ 扫码登录（按 q 可全屏显示二维码）。".to_owned()
+        } else if qq_managed {
+            "SnowLuma 运行中，QQ 客户端正在启动并等待登录界面就绪（通常数秒）：稍候会自动显示二维码，也可按 r 刷新或按 o 打开 WebUI 扫码。".to_owned()
+        } else {
+            "SnowLuma 运行中，但 QQ 客户端尚未接入：请确认 QQ 已安装并登录，或重新启动服务。"
+                .to_owned()
+        };
         json!({
             "installed": state.installed,
             "running": running,
@@ -281,6 +329,8 @@ impl SnowLumaDeployManager {
             "flavor": state.flavor,
             "mode": state.mode,
             "channelId": state.channel_id,
+            "channelOnline": channel_online,
+            "diagnosis": diagnosis,
             "webuiUrl": self.supervisor.webui_url(),
             "webuiAutoLoginUrl": self.supervisor.auto_login_url(),
             "webuiHost": state.webui_host,
@@ -288,7 +338,7 @@ impl SnowLumaDeployManager {
             "httpPort": state.http_port,
             "wsPort": state.ws_port,
             "webuiPassword": state.webui_password,
-            "qqRuntime": self.supervisor.qq_runtime_snapshot(),
+            "qqRuntime": qq_runtime,
             "autoStart": state.auto_start,
             "statusCommandEnabled": state.status_command_enabled,
             "installDir": state.install_dir,

@@ -405,7 +405,10 @@ fn github_actions_setup_device_flow_uses_dedicated_client_and_scope() {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_request(&mut stream);
         assert!(request.starts_with("POST /oauth/device/code "), "{request}");
-        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(
+            request.contains("client_id=blora-github-actions"),
+            "{request}"
+        );
         assert!(
             request.contains("scope=gateway%3Ainvoke%20github_actions%3Amanage"),
             "{request}"
@@ -419,7 +422,10 @@ fn github_actions_setup_device_flow_uses_dedicated_client_and_scope() {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_request(&mut stream);
         assert!(request.starts_with("POST /oauth/token "), "{request}");
-        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(
+            request.contains("client_id=blora-github-actions"),
+            "{request}"
+        );
         assert!(request.contains("device_code=dev_gh"), "{request}");
         reply_json(
             &mut stream,
@@ -436,7 +442,10 @@ fn github_actions_setup_device_flow_uses_dedicated_client_and_scope() {
     assert_eq!(
         verification_url_with_params(
             &device,
-            &[("gh_repo", "acme/app"), ("gh_workflow", ".github/workflows/blora.yml")],
+            &[
+                ("gh_repo", "acme/app"),
+                ("gh_workflow", ".github/workflows/blora.yml")
+            ],
         ),
         "http://example/oauth/device?user_code=GH12-3456&gh_repo=acme%2Fapp&gh_workflow=.github%2Fworkflows%2Fblora.yml"
     );
@@ -460,7 +469,10 @@ fn refresh_uses_credential_client_id() {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_request(&mut stream);
         assert!(request.starts_with("POST /oauth/token "), "{request}");
-        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(
+            request.contains("client_id=blora-github-actions"),
+            "{request}"
+        );
         assert!(request.contains("grant_type=refresh_token"), "{request}");
         reply_json(
             &mut stream,

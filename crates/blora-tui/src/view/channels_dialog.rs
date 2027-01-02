@@ -516,18 +516,44 @@ fn render_sl_progress(
     }
 }
 
+fn is_sl_log_noise(line: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "[Hook] account watch root failed:",
+        "[Hook] account detection failed:",
+        "[Hook] auto-load skip:",
+        "[Hook] awaiting login:",
+        "[Hook] pipe connected:",
+        "[QQHook.Runtime] Client private-message reporting is available:",
+        "[QQHook.Runtime] Client private-message reporting is unavailable:",
+    ];
+    if NOISE.iter().any(|needle| line.contains(needle)) {
+        return true;
+    }
+    line.contains("[Hook] load failed:") && line.contains("COMPONENT_LOAD_FAILED")
+}
+
 fn render_sl_logs(
     lines: &mut Vec<Line<'static>>,
     channels: &ChannelsState,
     theme: &Theme,
     max_lines: usize,
 ) {
-    if channels.sl_wizard.logs.is_empty() {
+    let mut filtered: Vec<&String> = Vec::new();
+    for line in &channels.sl_wizard.logs {
+        if is_sl_log_noise(line) {
+            continue;
+        }
+        if filtered.last().is_some_and(|last| *last == line) {
+            continue;
+        }
+        filtered.push(line);
+    }
+    if filtered.is_empty() {
         return;
     }
     lines.push(Line::from(Span::styled("  ── 运行日志 ──", theme.mute())));
-    let start = channels.sl_wizard.logs.len().saturating_sub(max_lines);
-    for line in &channels.sl_wizard.logs[start..] {
+    let start = filtered.len().saturating_sub(max_lines);
+    for line in &filtered[start..] {
         lines.push(Line::from(Span::styled(
             format!("  {}", ellipsize(line, 110)),
             theme.mute(),
@@ -684,10 +710,27 @@ fn render_snowluma_wizard(
                 theme.fg(theme.sage).add_modifier(Modifier::BOLD),
             )));
         } else if running {
+            let msg = st
+                .get("diagnosis")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(
+                    "SnowLuma 正在启动 QQ 客户端，请稍候：稍候会自动显示二维码，也可按 q 查看全屏二维码页或按 o 打开 WebUI 扫码。",
+                );
             info_lines.push(Line::from(Span::styled(
-                "  二维码尚未生成或正在刷新：可按 q 打开全屏二维码页（自动刷新），也可按 o 打开 WebUI 扫码。",
+                format!("  {msg}"),
                 theme.fg(theme.text),
             )));
+            if let Some(err) = st
+                .pointer("/qqRuntime/lastError")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                info_lines.push(Line::from(Span::styled(
+                    format!("  ! QQ 托管提示：{err}"),
+                    theme.fg(theme.rose),
+                )));
+            }
         }
         if w.manage_open {
             if let Some(pwd) = st.get("webuiPassword").and_then(serde_json::Value::as_str) {
@@ -1045,7 +1088,13 @@ fn render_sl_full_qq_qr(
             .pointer("/qqRuntime/managed")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let msg = if managed {
+        let msg = if let Some(diagnosis) = st
+            .get("diagnosis")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            format!("{spin} {diagnosis}")
+        } else if managed {
             format!("{spin} 二维码暂未显示（QQ 启动中，或已记住账号可一键登录）")
         } else {
             format!("{spin} 正在等待 QQ 生成登录二维码…")

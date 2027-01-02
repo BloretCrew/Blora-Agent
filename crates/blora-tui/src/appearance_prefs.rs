@@ -33,7 +33,10 @@ pub(crate) fn load_and_apply(preferences: &dyn DisplayPreferencesBackend) -> Loa
     if let Some(value) = stored.get("focus_mode").and_then(|v| parse_bool(v)) {
         settings::set_focus_mode(value);
     }
-    if let Some(value) = stored.get("hide_empty_sessions").and_then(|v| parse_bool(v)) {
+    if let Some(value) = stored
+        .get("hide_empty_sessions")
+        .and_then(|v| parse_bool(v))
+    {
         settings::set_hide_empty_sessions(value);
     }
     if let Some(mode) = stored
@@ -42,7 +45,10 @@ pub(crate) fn load_and_apply(preferences: &dyn DisplayPreferencesBackend) -> Loa
     {
         settings::set_image_protocol_index(mode);
     }
-    if let Some(mode) = stored.get("inline_video").and_then(|v| inline_video_index(v)) {
+    if let Some(mode) = stored
+        .get("inline_video")
+        .and_then(|v| inline_video_index(v))
+    {
         settings::set_inline_video_index(mode);
     }
     let hide_tools = stored

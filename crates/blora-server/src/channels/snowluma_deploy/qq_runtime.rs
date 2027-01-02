@@ -326,7 +326,10 @@ impl QqRuntime {
                 .strip_prefix(':')
                 .and_then(|d| d.split('.').next())
                 .map(|n| format!("/tmp/.X11-unix/X{n}"));
-            if socket.as_deref().is_none_or(|p| Path::new(p).exists()) {
+            if socket
+                .as_deref()
+                .is_none_or(|p| x_display_socket_live(Path::new(p)))
+            {
                 return Ok(existing);
             }
         }
@@ -338,10 +341,20 @@ impl QqRuntime {
                 }
             }
         }
-        for num in 91..110 {
+        for num in 91..=130 {
             let sock = format!("/tmp/.X11-unix/X{num}");
+            let lock = format!("/tmp/.X{num}-lock");
             if Path::new(&sock).exists() {
-                continue;
+                if x_display_socket_live(Path::new(&sock)) {
+                    continue;
+                }
+                // Previous Xvfb instances can leave sockets/locks behind when
+                // killed (e.g. containers whose init does not reap children);
+                // reclaim stale display numbers instead of exhausting :91-:109.
+                let _ = std::fs::remove_file(&sock);
+                let _ = std::fs::remove_file(&lock);
+            } else {
+                let _ = std::fs::remove_file(&lock);
             }
             let spawn = Command::new("Xvfb")
                 .arg(format!(":{num}"))
@@ -472,6 +485,14 @@ impl QqRuntime {
 
 fn xvfb_args() -> &'static [&'static str] {
     &["-screen", "0", "1280x800x24", "-nolisten", "tcp"]
+}
+
+#[cfg(target_os = "linux")]
+fn x_display_socket_live(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 #[cfg(target_os = "linux")]

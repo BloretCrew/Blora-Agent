@@ -298,31 +298,65 @@ impl ProcessSupervisor {
     }
 
     pub(crate) fn read_logs(&self, tail: usize) -> Vec<String> {
-        let Ok(content) = fs::read_to_string(&self.log_path) else {
+        let limit = tail.min(5000);
+        let Ok(mut file) = fs::File::open(&self.log_path) else {
             return Vec::new();
         };
-        let lines: Vec<String> = content.lines().map(str::to_owned).collect();
-        let start = lines.len().saturating_sub(tail.min(5000));
-        lines[start..].to_vec()
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let read_from = len.saturating_sub(512 * 1024);
+        if read_from > 0 {
+            let _ = file.seek(SeekFrom::Start(read_from));
+        }
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.lines();
+        if read_from > 0 {
+            // The first line may start mid-record after seeking.
+            lines.next();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut last: Option<&str> = None;
+        for line in lines {
+            if last == Some(line) {
+                continue;
+            }
+            last = Some(line);
+            if is_noise_log_line(line) {
+                continue;
+            }
+            out.push(line.to_owned());
+        }
+        let start = out.len().saturating_sub(limit);
+        out[start..].to_vec()
     }
 
     pub(crate) fn is_running(&self) -> bool {
         let tracked = {
-            let slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            slot.as_ref().map(|handle| match &handle.kind {
+            let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            let alive = slot.as_ref().map(|handle| match &handle.kind {
                 RunningKind::Child(cell) => matches!(
                     cell.lock().unwrap_or_else(|e| e.into_inner()).try_wait(),
                     Ok(None)
                 ),
                 RunningKind::Docker { container } => docker_container_running(container),
-            })
+            });
+            match alive {
+                Some(true) => Some(true),
+                Some(false) => {
+                    // Reap the exited child and release the process lock so a
+                    // replacement instance can take over without waiting.
+                    if let Some(handle) = slot.take() {
+                        handle.stop_flag.store(true, Ordering::Relaxed);
+                    }
+                    let _ = fs::remove_file(&self.pid_path);
+                    Some(false)
+                }
+                None => None,
+            }
         };
         match tracked {
-            Some(true) => true,
-            Some(false) => {
-                let _ = fs::remove_file(&self.pid_path);
-                false
-            }
+            Some(running) => running,
             None => read_live_pid(&self.pid_path).is_some(),
         }
     }
@@ -396,9 +430,11 @@ impl ProcessSupervisor {
         Ok((node, vec![entry.to_string_lossy().to_string()], envs))
     }
 
-    fn start_native_locked(&self, release_dir: &Path) -> Result<(), String> {
+    /// Returns `true` when this supervisor spawned a new process, `false` when
+    /// SnowLuma was already running or managed by another live Blora instance.
+    fn start_native_locked(&self, release_dir: &Path) -> Result<bool, String> {
         if self.is_running() {
-            return Ok(());
+            return Ok(false);
         }
         self.running
             .lock()
@@ -414,9 +450,9 @@ impl ProcessSupervisor {
             .map_err(|e| format!("打开 SnowLuma 进程锁失败: {e}"))?;
         if fs4::FileExt::try_lock(&lock_file).is_err() {
             self.append_log(
-                "another daemon holds the SnowLuma process lock; skipping duplicate start",
+                "another Blora instance already manages SnowLuma for this home; skipping duplicate start",
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let mut state = self.state_snapshot();
@@ -426,7 +462,8 @@ impl ProcessSupervisor {
         if let Some(parent) = self.log_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let log_out = OpenOptions::new()
+        compact_log_if_large(&self.log_path, 8 * 1024 * 1024);
+        let mut log_out = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log_path)
@@ -447,8 +484,8 @@ impl ProcessSupervisor {
             .current_dir(&data_dir)
             .envs(envs.iter().cloned())
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err));
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -459,9 +496,15 @@ impl ProcessSupervisor {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 SnowLuma 进程失败: {e}"))?;
+        if let Some(stdout) = child.stdout.take() {
+            spawn_filtered_log_reader(stdout, log_out);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_filtered_log_reader(stderr, log_err);
+        }
         let pid = child.id();
         let _ = fs::write(&self.pid_path, pid.to_string());
         let _ = blora_types::restrict_private_path(&self.pid_path, false);
@@ -493,12 +536,12 @@ impl ProcessSupervisor {
             started_at: Instant::now(),
         });
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        Ok(())
+        Ok(true)
     }
 
-    fn start_docker_locked(&self) -> Result<(), String> {
+    fn start_docker_locked(&self) -> Result<bool, String> {
         if self.is_running() {
-            return Ok(());
+            return Ok(false);
         }
         if docker_name_exists("blora-snowluma") {
             let _ = Command::new("docker")
@@ -572,15 +615,27 @@ impl ProcessSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.append_log("started Docker container blora-snowluma");
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn start(&self) -> Result<(), String> {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_locked().map(|_| ())
+    }
+
+    /// Auto-start on daemon boot: take ownership of an orphaned SnowLuma if
+    /// possible, otherwise leave another live instance alone. Returns whether
+    /// this supervisor actually spawned the process.
+    pub(crate) fn start_for_autostart(&self) -> Result<bool, String> {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_running() {
+            self.stop_locked()?;
+            std::thread::sleep(Duration::from_millis(300));
+        }
         self.start_locked()
     }
 
-    fn start_locked(&self) -> Result<(), String> {
+    fn start_locked(&self) -> Result<bool, String> {
         let state = self.state_snapshot();
         if state.method == "docker" {
             self.start_docker_locked()
@@ -600,7 +655,6 @@ impl ProcessSupervisor {
     }
 
     fn stop_locked(&self) -> Result<(), String> {
-        self.qq_runtime.stop();
         *self
             .bound_webui_url
             .lock()
@@ -611,6 +665,28 @@ impl ProcessSupervisor {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let Some(handle) = handle else {
+            // Only clean up an orphaned process when no other live Blora
+            // instance owns the process lock; otherwise a second daemon
+            // shutting down would kill the running instance's SnowLuma.
+            let _process_lock = match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&self.process_lock_path)
+            {
+                Ok(file) => match fs4::FileExt::try_lock(&file) {
+                    Ok(()) => Some(file),
+                    Err(_) => {
+                        self.append_log(
+                            "SnowLuma is owned by another Blora instance; leaving it running",
+                        );
+                        return Ok(());
+                    }
+                },
+                Err(_) => None,
+            };
+            self.qq_runtime.stop();
             if let Some(pid) = read_live_pid(&self.pid_path) {
                 terminate_pid(pid);
                 self.append_log(&format!("stopped orphaned SnowLuma process pid={pid}"));
@@ -623,6 +699,7 @@ impl ProcessSupervisor {
                 .status();
             return Ok(());
         };
+        self.qq_runtime.stop();
         handle.stop_flag.store(true, Ordering::Relaxed);
         match &handle.kind {
             RunningKind::Child(cell) => {
@@ -649,7 +726,7 @@ impl ProcessSupervisor {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_locked()?;
         std::thread::sleep(Duration::from_millis(300));
-        self.start_locked()
+        self.start_locked().map(|_| ())
     }
 
     pub(crate) fn webui_url(&self) -> String {
@@ -980,6 +1057,129 @@ pub(crate) fn remove_dir_checked(root: &Path, target: &Path) -> Result<(), Strin
     fs::remove_dir_all(&canonical_target).map_err(|e| format!("删除目录失败: {e}"))
 }
 
+fn spawn_filtered_log_reader<R: Read + Send + 'static>(reader: R, mut file: fs::File) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(reader);
+        let mut buf = Vec::new();
+        let mut last: Option<String> = None;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            if is_noise_log_line(&line) {
+                continue;
+            }
+            if last.as_deref() == Some(line.as_str()) {
+                continue;
+            }
+            last = Some(line.clone());
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.write_all(b"\n");
+        }
+    });
+}
+
+fn compact_log_if_large(path: &Path, max_bytes: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut last: Option<&str> = None;
+    for line in content.lines() {
+        if last == Some(line) {
+            continue;
+        }
+        last = Some(line);
+        if is_noise_log_line(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    let start = kept.len().saturating_sub(500);
+    let mut out = kept[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let tmp = path.with_extension("log.tmp");
+    if fs::write(&tmp, out).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn log_line_pid(line: &str) -> Option<u32> {
+    let idx = line.find("PID=")?;
+    let digits: String = line[idx + 4..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_live(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+    !matches!(state, Some('Z' | 'X' | 'x'))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_live(pid: u32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    kill(Pid::from_raw(pid as i32), None).is_ok()
+}
+
+#[cfg(not(unix))]
+fn process_is_live(_pid: u32) -> bool {
+    true
+}
+
+/// SnowLuma's Hook scans every `/proc` entry whose process name is `qq`,
+/// including exited/zombie children and Electron helpers. In long-lived
+/// containers that floods the log with warnings unrelated to the actual login
+/// state; hide that noise while keeping actionable lines.
+fn is_noise_log_line(line: &str) -> bool {
+    const ALWAYS_NOISE: &[&str] = &[
+        "[Hook] auto-load skip:",
+        "[Hook] awaiting login:",
+        "[Hook] pipe connected:",
+        "[QQHook.Runtime] Client private-message reporting is available:",
+        "[QQHook.Runtime] Client private-message reporting is unavailable:",
+    ];
+    if ALWAYS_NOISE.iter().any(|needle| line.contains(needle)) {
+        return true;
+    }
+    const PID_SCOPED: &[&str] = &[
+        "[Hook] account watch root failed:",
+        "[Hook] account detection failed:",
+        "[Hook] load failed:",
+    ];
+    if PID_SCOPED.iter().any(|needle| line.contains(needle)) {
+        return log_line_pid(line).is_none_or(|pid| !process_is_live(pid));
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,5 +1206,66 @@ mod tests {
         assert!(html.contains("snowluma_token"));
         assert!(html.contains("/api/login"));
         assert!(html.contains("location.hash"));
+    }
+
+    #[test]
+    fn read_logs_hides_hook_noise_and_consecutive_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sup = ProcessSupervisor::new(tmp.path().join("snowluma"));
+        fs::create_dir_all(sup.log_path.parent().unwrap()).unwrap();
+        fs::write(
+            &sup.log_path,
+            concat!(
+                "02:50:37 INFO [App] SnowLuma starting\n",
+                "02:50:46 WARN [Hook] account watch root failed: PID=999999 err=ESRCH\n",
+                "02:50:46 WARN [Hook] account watch root failed: PID=999999 err=ESRCH\n",
+                "02:50:46 ERROR [Hook] load failed: PID=999999 err=component loading failed [COMPONENT_LOAD_FAILED]\n",
+                "02:50:46 WARN [QQHook.Runtime] Client private-message reporting is unavailable: PID=1 status=-1 reason=2\n",
+                "02:50:47 INFO [WebUI] listening http://127.0.0.1:5099\n",
+                "02:50:47 INFO [WebUI] listening http://127.0.0.1:5099\n",
+            ),
+        )
+        .unwrap();
+        let lines = sup.read_logs(20);
+        assert_eq!(
+            lines,
+            vec![
+                "02:50:37 INFO [App] SnowLuma starting".to_owned(),
+                "02:50:47 INFO [WebUI] listening http://127.0.0.1:5099".to_owned(),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_leaves_snowluma_owned_by_another_instance_running() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("snowluma");
+        let sup = ProcessSupervisor::new(root.clone());
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::write(root.join("snowluma.pid"), child.id().to_string()).unwrap();
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(root.join("snowluma-process.lock"))
+            .unwrap();
+        fs4::FileExt::try_lock(&lock).unwrap();
+
+        sup.stop().unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "non-owning supervisor must not kill another instance's SnowLuma"
+        );
+
+        drop(lock);
+        sup.stop().unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.signal().is_some() || !status.success(),
+            "orphan cleanup should terminate the process after the owner releases the lock"
+        );
     }
 }

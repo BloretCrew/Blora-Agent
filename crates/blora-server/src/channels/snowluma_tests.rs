@@ -661,6 +661,22 @@ async fn fetch_release_custom_repo_uses_release_base_and_avoids_api_rate_limit()
     );
 }
 
+#[test]
+fn deploy_root_is_scoped_to_channel_manager_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let channels_root = tmp.path().join("channels");
+    let mgr = ChannelManager::new(
+        channels_root,
+        tmp.path().to_path_buf(),
+        "http://127.0.0.1:8788".to_owned(),
+    );
+    assert_eq!(
+        super::snowluma_deploy_root(&mgr),
+        tmp.path().join("snowluma"),
+        "SnowLuma deployment must follow the manager's home instead of $HOME/.blora"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deploy_manager_offline_local_package_end_to_end() {
     if std::process::Command::new("node")

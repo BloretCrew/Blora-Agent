@@ -447,6 +447,14 @@ impl ChannelManager {
         Some(self.build_view(cfg).await)
     }
 
+    pub(crate) fn channel_state(&self, id: &str) -> Option<super::adapter::ChannelState> {
+        self.statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|status| status.state)
+    }
+
     async fn build_view(&self, mut cfg: ChannelConfig) -> ChannelStatusInfo {
         cfg.apply_env_overrides();
         let (redacted, previews) = cfg.redacted();

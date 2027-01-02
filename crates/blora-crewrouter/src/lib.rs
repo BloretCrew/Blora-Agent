@@ -21,19 +21,17 @@ pub mod connector_config;
 mod device_oauth;
 pub use device_oauth::{
     ConnectorEnrollment, DEFAULT_SCOPE, DeviceCode, GITHUB_ACTIONS_CLIENT_ID,
-    GITHUB_ACTIONS_SETUP_SCOPE, PollResult as DevicePoll, enroll_connector,
-    poll_device_code, poll_device_code_with_client, poll_until_authorized,
-    poll_until_authorized_with_client, refresh_oauth, request_device_code,
-    request_device_code_with_client, request_device_code_with_scope, scope_for,
-    verification_url_with_params,
+    GITHUB_ACTIONS_SETUP_SCOPE, PollResult as DevicePoll, enroll_connector, poll_device_code,
+    poll_device_code_with_client, poll_until_authorized, poll_until_authorized_with_client,
+    refresh_oauth, request_device_code, request_device_code_with_client,
+    request_device_code_with_scope, scope_for, verification_url_with_params,
 };
 mod github_actions_oidc;
 pub use github_actions_oidc::{
     GITHUB_ACTIONS_OIDC_CLIENT_ID, GithubActionsBinding, GithubActionsBindingsStatus,
     connect_github_actions_oidc, create_github_actions_binding, exchange_github_actions_oidc,
-    exchange_github_actions_oidc_with, fetch_github_actions_bindings,
-    is_github_actions_oidc, request_github_oidc_assertion,
-    save_oidc_connection_at,
+    exchange_github_actions_oidc_with, fetch_github_actions_bindings, is_github_actions_oidc,
+    request_github_oidc_assertion, save_oidc_connection_at,
 };
 mod oauth_refresh;
 use oauth_refresh::DEFAULT_REFRESH_SKEW_SECS;

@@ -260,8 +260,32 @@
       + '</div></section>';
   }
 
+  function isNoiseLogLine(line) {
+    const noise = [
+      '[Hook] account watch root failed:',
+      '[Hook] account detection failed:',
+      '[Hook] auto-load skip:',
+      '[Hook] awaiting login:',
+      '[Hook] pipe connected:',
+      '[QQHook.Runtime] Client private-message reporting is available:',
+      '[QQHook.Runtime] Client private-message reporting is unavailable:',
+    ];
+    if (noise.some((needle) => line.includes(needle))) return true;
+    return line.includes('[Hook] load failed:') && line.includes('COMPONENT_LOAD_FAILED');
+  }
+
+  function visibleLogs(logs) {
+    const out = [];
+    for (const line of Array.isArray(logs) ? logs : []) {
+      if (typeof line !== 'string' || isNoiseLogLine(line)) continue;
+      if (out.length && out[out.length - 1] === line) continue;
+      out.push(line);
+    }
+    return out;
+  }
+
   function renderLogs(logs) {
-    const lines = Array.isArray(logs) ? logs : [];
+    const lines = visibleLogs(logs);
     return '<section class="ba-settings-card ba-settings-form-section" data-sl-logs-card>'
       + '<div class="ba-connect-card__head"><strong>运行日志（最近 ' + lines.length + ' 行）</strong>'
       + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-sl-action="refresh-logs">刷新日志</button></div>'
@@ -575,6 +599,9 @@
     const testHtml = state.testResult && state.testResult.hint
       ? '<div class="ba-settings-notice" data-tone="' + (state.testResult.ok ? 'success' : 'info') + '">' + escapeHtml(state.testResult.hint) + '</div>'
       : '';
+    const diagnosisHtml = s.diagnosis
+      ? '<div class="ba-settings-notice" data-tone="' + (s.channelOnline ? 'success' : 'info') + '" data-sl-diagnosis>' + escapeHtml(s.diagnosis) + '</div>'
+      : '';
 
     return '<div class="ba-sl-panel" data-sl-panel>'
       + '<div class="ba-settings-toolbar"><div><h3 class="ba-settings-heading">SnowLuma（QQ OneBot v11）部署与管理</h3>'
@@ -584,6 +611,7 @@
       + '</div></div>'
       + renderNotice(state)
       + testHtml
+      + diagnosisHtml
       + renderStatusSummary(state)
       + renderStatusCommandCard(state)
       + renderQqQrBox(state)

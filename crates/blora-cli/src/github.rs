@@ -242,7 +242,11 @@ pub fn setup(
     let workflow_path = normalize_workflow_path(&workflow_path)?;
     let target = workspace.join(&workflow_path);
     if target.exists() && !force {
-        return Err(format!("工作流已存在：{}。加上 --force 才会覆盖。", target.display()).into());
+        return Err(format!(
+            "工作流已存在：{}。加上 --force 才会覆盖。",
+            target.display()
+        )
+        .into());
     }
 
     let device = blora_crewrouter::request_device_code_with_client(
@@ -346,7 +350,9 @@ pub fn setup(
     println!(
         "   git add {workflow_path} && git commit -m \"Add Blora GitHub workflow\" && git push"
     );
-    println!("2. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区评论，例如：/blora 总结这个问题");
+    println!(
+        "2. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区评论，例如：/blora 总结这个问题"
+    );
     println!("只有 {actor} 在该仓库的评论会使用你的 Key 计费；其他人的评论不会消耗你的额度。");
     if server_enabled == Some(false) {
         println!(
@@ -366,7 +372,9 @@ fn resolve_crewrouter_base(server: Option<String>) -> Result<String, Box<dyn std
                 .flatten()
                 .map(|connection| connection.base_url)
         })
-        .ok_or("未找到 CrewRouter 地址：请先运行 `blora connect login`，或用 --server 指定地址。")?;
+        .ok_or(
+            "未找到 CrewRouter 地址：请先运行 `blora connect login`，或用 --server 指定地址。",
+        )?;
     blora_crewrouter::normalize_base_url(&raw)
         .map_err(|error| format!("CrewRouter 地址无效：{error}").into())
 }
@@ -891,21 +899,33 @@ mod setup_flow_tests {
         .unwrap();
         server.join().unwrap();
 
-        let workflow = std::fs::read_to_string(dir.path().join(".github/workflows/blora.yml"))
-            .unwrap();
+        let workflow =
+            std::fs::read_to_string(dir.path().join(".github/workflows/blora.yml")).unwrap();
         assert!(workflow.contains(&format!("BLORA_CREWROUTER_OIDC_BASE: \"{base}\"")));
         assert!(workflow.contains("BLORA_PROVIDER: \"crewrouter\""));
         assert!(workflow.contains("id-token: write"));
         assert!(!workflow.contains("secrets.BLORA_API_KEY"));
 
         let requests = seen.lock().unwrap().clone();
-        assert!(requests[0].starts_with("POST /oauth/device/code "), "{}", requests[0]);
+        assert!(
+            requests[0].starts_with("POST /oauth/device/code "),
+            "{}",
+            requests[0]
+        );
         assert!(requests[0].contains("client_id=blora-github-actions"));
         assert!(requests[0].contains("scope=gateway%3Ainvoke%20github_actions%3Amanage"));
-        assert!(requests[1].starts_with("POST /oauth/token "), "{}", requests[1]);
+        assert!(
+            requests[1].starts_with("POST /oauth/token "),
+            "{}",
+            requests[1]
+        );
         assert!(requests[1].contains("client_id=blora-github-actions"));
         assert!(requests[2].starts_with("GET /api/user/github-actions-bindings "));
-        assert!(requests[2].to_ascii_lowercase().contains("authorization: bearer crh_gh"));
+        assert!(
+            requests[2]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer crh_gh")
+        );
         assert!(requests[3].starts_with("POST /api/user/github-actions-bindings "));
         assert!(requests[3].contains("\"repository\":\"acme/app\""));
         assert!(requests[3].contains("\"apiKeyId\":42"));

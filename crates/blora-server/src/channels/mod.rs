@@ -58,12 +58,21 @@ pub(crate) fn routes(manager: Arc<ChannelManager>) -> Router<AppState> {
         .merge(webhook_routes)
 }
 
-fn deploy_router(manager: Arc<ChannelManager>) -> Router<AppState> {
-    let root = blora_types::channels::ChannelStore::default_root(None)
+fn snowluma_deploy_root(manager: &ChannelManager) -> std::path::PathBuf {
+    // ChannelStore root is `<blora_home>/channels`; the deployment must live
+    // beside it under the same home so isolated daemons/tests never share or
+    // stop the user's real SnowLuma instance.
+    manager
+        .store
+        .root()
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from(".blora"))
-        .join("snowluma");
+        .join("snowluma")
+}
+
+fn deploy_router(manager: Arc<ChannelManager>) -> Router<AppState> {
+    let root = snowluma_deploy_root(&manager);
     let deploy = if let Some(existing) = manager.snowluma_deploy.get() {
         existing.clone()
     } else {

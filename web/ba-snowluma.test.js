@@ -108,3 +108,27 @@ test('snowluma panel and completion steps expose one-click auto-login URL', () =
   const done = sl.renderBody({ mode: 'wizard', step: 7, form: sl.initialForm(), status });
   assert.ok(done.includes('data-auto-url="http://127.0.0.1:5107/blora-login.html#dGVzdA"'));
 });
+
+test('snowluma panel renders diagnosis and filters hook noise from logs', () => {
+  const status = {
+    installed: true,
+    running: true,
+    diagnosis: 'SnowLuma 运行中，QQ 客户端正在启动并等待登录界面就绪（通常数秒）',
+    qqRuntime: { managed: true, qqInstalled: true, qrLoginUrl: null },
+  };
+  const panel = sl.renderPanel({
+    status,
+    logs: [
+      '02:50:37 INFO [App] SnowLuma starting',
+      '02:50:46 WARN [Hook] account watch root failed: PID=999999 err=ESRCH',
+      '02:50:46 WARN [QQHook.Runtime] Client private-message reporting is unavailable: PID=1 status=-1 reason=2',
+      '02:50:47 INFO [WebUI] listening http://127.0.0.1:5099',
+    ],
+  });
+  assert.ok(panel.includes('data-sl-diagnosis'));
+  assert.ok(panel.includes('QQ 客户端正在启动并等待登录界面就绪'));
+  assert.ok(panel.includes('SnowLuma starting'));
+  assert.ok(panel.includes('WebUI] listening'));
+  assert.ok(!panel.includes('account watch root failed'));
+  assert.ok(!panel.includes('private-message reporting is unavailable'));
+});

@@ -377,7 +377,9 @@ pub fn poll_device_code_with_client(
         form(DEVICE_GRANT)
     );
     match post_form(&base, "/oauth/token", &body) {
-        Ok(v) => Ok(PollResult::Authorized(parse_credential(&v, None, client_id)?)),
+        Ok(v) => Ok(PollResult::Authorized(parse_credential(
+            &v, None, client_id,
+        )?)),
         Err(e) => match e.code.as_deref() {
             Some("authorization_pending") => Ok(PollResult::Pending),
             Some("slow_down") => Ok(PollResult::SlowDown),

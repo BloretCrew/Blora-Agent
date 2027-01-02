@@ -170,7 +170,9 @@ pub fn exchange_github_actions_oidc_with(
                 .map(|code| format!("：{code}"))
                 .unwrap_or_default();
             let hint = match status {
-                404 => "（CrewRouter 未开启 GitHub Actions OIDC 开关，或 audience/publicOrigin 不匹配）",
+                404 => {
+                    "（CrewRouter 未开启 GitHub Actions OIDC 开关，或 audience/publicOrigin 不匹配）"
+                }
                 401 => {
                     "（OIDC assertion 被信任策略拒绝：请检查评论事件/仓库/分支/工作流是否被允许）"
                 }
@@ -287,9 +289,7 @@ struct CreateBindingResponse {
     bindings: Vec<GithubActionsBinding>,
 }
 
-fn bearer_json_response(
-    result: std::result::Result<ureq::Response, ureq::Error>,
-) -> Result<Value> {
+fn bearer_json_response(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
     match result {
         Ok(response) => response
             .into_json::<Value>()
@@ -360,7 +360,10 @@ pub fn create_github_actions_binding(
             body["apiKeyId"] = Value::from(key);
         }
     }
-    if let Some(login) = github_username.map(str::trim).filter(|login| !login.is_empty()) {
+    if let Some(login) = github_username
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+    {
         body["githubUsername"] = Value::from(login);
     }
     let endpoint = format!("{base}/api/user/github-actions-bindings");

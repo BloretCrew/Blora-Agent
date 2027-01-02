@@ -205,7 +205,9 @@ pub fn install_workflow_at(
     let relative = relative_path.trim().trim_start_matches('/');
     if relative.is_empty()
         || relative.contains("..")
-        || relative.split('/').any(|part| part.is_empty() || part == ".")
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == ".")
     {
         return Err(GithubError::new(format!("工作流路径无效：{relative_path}")));
     }
@@ -320,13 +322,12 @@ mod tests {
         };
         let path =
             install_workflow_at(dir.path(), &opts, ".github/workflows/custom.yml", false).unwrap();
-        assert_eq!(
-            path,
-            dir.path().join(".github/workflows/custom.yml")
-        );
+        assert_eq!(path, dir.path().join(".github/workflows/custom.yml"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("BLORA_CREWROUTER_OIDC_BASE"));
-        assert!(install_workflow_at(dir.path(), &opts, ".github/workflows/custom.yml", false).is_err());
+        assert!(
+            install_workflow_at(dir.path(), &opts, ".github/workflows/custom.yml", false).is_err()
+        );
         assert!(install_workflow_at(dir.path(), &opts, "../escape.yml", true).is_err());
     }
 

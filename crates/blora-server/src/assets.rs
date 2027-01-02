@@ -433,7 +433,10 @@ mod tests {
         let cases = [
             (super::favicon(HeaderMap::new()).await, "image/x-icon"),
             (super::brand_avatar(HeaderMap::new()).await, "image/png"),
-            (super::brand_avatar_jpg(HeaderMap::new()).await, "image/jpeg"),
+            (
+                super::brand_avatar_jpg(HeaderMap::new()).await,
+                "image/jpeg",
+            ),
         ];
         let mut bodies = Vec::new();
         for (response, expected_type) in cases {
