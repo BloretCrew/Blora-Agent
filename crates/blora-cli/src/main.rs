@@ -787,6 +787,37 @@ mod tests {
             }) => assert_eq!(repository.as_deref(), Some("acme/app")),
             other => panic!("unexpected {other:?}"),
         }
+        let setup = Cli::try_parse_from([
+            "blora",
+            "github",
+            "setup",
+            "--server",
+            "https://router.example.com",
+            "--repository",
+            "acme/app",
+            "--workflow-path",
+            ".github/workflows/custom.yml",
+            "--force",
+        ])
+        .unwrap();
+        match setup.command {
+            Some(Commands::Github {
+                command:
+                    GithubCommands::Setup {
+                        server,
+                        repository,
+                        workflow_path,
+                        force,
+                        ..
+                    },
+            }) => {
+                assert_eq!(server.as_deref(), Some("https://router.example.com"));
+                assert_eq!(repository.as_deref(), Some("acme/app"));
+                assert_eq!(workflow_path, ".github/workflows/custom.yml");
+                assert!(force);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

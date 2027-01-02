@@ -15,6 +15,12 @@ blora github install
 仓库 Actions secrets 至少要有 `BLORA_API_KEY`。默认工作流沿用 `GITHUB_TOKEN`，需要访问 fork 或更高权限时另加 secret `BLORA_GITHUB_TOKEN`。也可以生成 App 或 OIDC 模式工作流：
 
 ```bash
+# CrewRouter：一次浏览器授权绑定仓库到本人 API Key 并生成 OIDC 工作流（推荐）
+blora github setup
+
+# 仅生成 CrewRouter OIDC 工作流，稍后到 CrewRouter 控制台绑定仓库
+blora github install --crewrouter-oidc https://你的CrewRouter地址
+
 # 显式使用调用方的 GITHUB_TOKEN
 blora github install --use-github-token
 

@@ -11,6 +11,8 @@ use crate::{CrewError, OAuthCredential, normalize_base_url};
 pub const CLIENT_ID: &str = "blora-agent";
 pub const DEFAULT_SCOPE: &str = "gateway:invoke console:read keys:manage connector:manage";
 pub const MODEL_ONLY_SCOPE: &str = "gateway:invoke console:read keys:manage";
+pub const GITHUB_ACTIONS_CLIENT_ID: &str = "blora-github-actions";
+pub const GITHUB_ACTIONS_SETUP_SCOPE: &str = "gateway:invoke github_actions:manage";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const DEVICE_CODE_PATH: &str = "/oauth/device/code";
 pub const LEGACY_DEVICE_CODE_PATH: &str = "/oauth/device/authorize";
@@ -23,6 +25,27 @@ pub fn scope_for(remote: bool) -> &'static str {
     } else {
         MODEL_ONLY_SCOPE
     }
+}
+
+/// Build the browser verification URL for a device code, appending extra
+/// query parameters (for example `gh_repo` / `gh_workflow`) to the complete URL.
+#[must_use]
+pub fn verification_url_with_params(device: &DeviceCode, params: &[(&str, &str)]) -> String {
+    let base = if device.verification_uri_complete.trim().is_empty() {
+        device.verification_uri.as_str()
+    } else {
+        device.verification_uri_complete.as_str()
+    };
+    let Ok(mut url) = url::Url::parse(base) else {
+        return base.to_owned();
+    };
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in params {
+            pairs.append_pair(key, value);
+        }
+    }
+    url.to_string()
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceCode {
@@ -157,12 +180,19 @@ pub fn request_device_code_with_scope(
     base_url: &str,
     scope: &str,
 ) -> std::result::Result<DeviceCode, CrewError> {
+    request_device_code_with_client(base_url, CLIENT_ID, scope)
+}
+pub fn request_device_code_with_client(
+    base_url: &str,
+    client_id: &str,
+    scope: &str,
+) -> std::result::Result<DeviceCode, CrewError> {
     let base = normalize_base_url(base_url).map_err(|e| CrewError {
         status: 0,
         code: None,
         message: e.to_string(),
     })?;
-    let body = format!("client_id={}&scope={}", form(CLIENT_ID), form(scope));
+    let body = format!("client_id={}&scope={}", form(client_id), form(scope));
     let value = match post_form(&base, DEVICE_CODE_PATH, &body) {
         // Servers older than the consolidated OAuth contract only expose the
         // authorize path. Keep the fallback so mixed deployments still work.
@@ -179,6 +209,7 @@ pub fn request_device_code_with_scope(
 fn parse_credential(
     value: &Value,
     fallback_refresh: Option<String>,
+    client_id: &str,
 ) -> std::result::Result<OAuthCredential, CrewError> {
     let access = value
         .get("access_token")
@@ -215,7 +246,7 @@ fn parse_credential(
                 .map(str::to_owned)
         });
     Ok(OAuthCredential {
-        client_id: CLIENT_ID.into(),
+        client_id: client_id.to_owned(),
         access_token: access,
         refresh_token: refresh,
         expires_at: expires,
@@ -250,9 +281,14 @@ pub(crate) fn refresh_oauth_with_timeout(
             code: Some("invalid_grant".into()),
             message: "OAuth credential has no refresh token; sign in again".into(),
         })?;
+    let client_id = if credential.client_id.trim().is_empty() {
+        CLIENT_ID
+    } else {
+        credential.client_id.as_str()
+    };
     let body = format!(
         "client_id={}&grant_type=refresh_token&refresh_token={}",
-        form(CLIENT_ID),
+        form(client_id),
         form(refresh)
     );
     let value =
@@ -261,7 +297,7 @@ pub(crate) fn refresh_oauth_with_timeout(
             e.message = e.message.replace(refresh, "[REDACTED]");
             e
         })?;
-    parse_credential(&value, credential.refresh_token.clone())
+    parse_credential(&value, credential.refresh_token.clone(), client_id)
 }
 
 /// Register a connector for this machine with the signed-in OAuth account.
@@ -322,6 +358,13 @@ pub fn poll_device_code(
     base_url: &str,
     device: &DeviceCode,
 ) -> std::result::Result<PollResult, CrewError> {
+    poll_device_code_with_client(base_url, device, CLIENT_ID)
+}
+pub fn poll_device_code_with_client(
+    base_url: &str,
+    device: &DeviceCode,
+    client_id: &str,
+) -> std::result::Result<PollResult, CrewError> {
     let base = normalize_base_url(base_url).map_err(|e| CrewError {
         status: 0,
         code: None,
@@ -329,12 +372,12 @@ pub fn poll_device_code(
     })?;
     let body = format!(
         "client_id={}&device_code={}&grant_type={}",
-        form(CLIENT_ID),
+        form(client_id),
         form(&device.device_code),
         form(DEVICE_GRANT)
     );
     match post_form(&base, "/oauth/token", &body) {
-        Ok(v) => Ok(PollResult::Authorized(parse_credential(&v, None)?)),
+        Ok(v) => Ok(PollResult::Authorized(parse_credential(&v, None, client_id)?)),
         Err(e) => match e.code.as_deref() {
             Some("authorization_pending") => Ok(PollResult::Pending),
             Some("slow_down") => Ok(PollResult::SlowDown),
@@ -345,6 +388,14 @@ pub fn poll_device_code(
 pub fn poll_until_authorized(
     base: &str,
     device: &DeviceCode,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<OAuthCredential, CrewError> {
+    poll_until_authorized_with_client(base, device, CLIENT_ID, cancel)
+}
+pub fn poll_until_authorized_with_client(
+    base: &str,
+    device: &DeviceCode,
+    client_id: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<OAuthCredential, CrewError> {
     let deadline = Instant::now() + Duration::from_secs(device.expires_in);
@@ -361,7 +412,7 @@ pub fn poll_until_authorized(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        match poll_device_code(base, device)? {
+        match poll_device_code_with_client(base, device, client_id)? {
             PollResult::Pending => {}
             PollResult::SlowDown => interval = interval.saturating_add(5),
             PollResult::Authorized(token) => return Ok(token),

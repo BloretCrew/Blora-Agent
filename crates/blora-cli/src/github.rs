@@ -8,7 +8,7 @@ use clap::Subcommand;
 use blora_github::{
     AgentDriver, AgentRequest, AgentResponse, AuthConfig, CommandRepo, Config, DEFAULT_MENTIONS,
     GithubApi, Status, TokenCache, UreqHttp, WorkflowOptions, execute, install_instructions_for,
-    install_workflow,
+    install_workflow, install_workflow_at,
 };
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime, RuntimeConfig};
 use blora_session::TranscriptItem;
@@ -54,6 +54,36 @@ pub(crate) enum GithubCommands {
         /// instead of BLORA_API_KEY, using the given CrewRouter base URL.
         #[arg(long, value_name = "URL")]
         crewrouter_oidc: Option<String>,
+    },
+    /// 一次浏览器授权：绑定仓库到你的 CrewRouter API Key 并生成工作流。
+    Setup {
+        /// CrewRouter 地址。默认使用本地已登录的 CrewRouter 地址。
+        #[arg(long, value_name = "URL")]
+        server: Option<String>,
+        /// GitHub 仓库（owner/repo）。默认从当前工作区的 git origin 推断。
+        #[arg(long)]
+        repository: Option<String>,
+        /// 写入工作流文件的路径。
+        #[arg(long, default_value = ".github/workflows/blora.yml")]
+        workflow_path: String,
+        /// 覆盖已存在的工作流文件。
+        #[arg(long)]
+        force: bool,
+        /// 写入工作流的供应商（可选）。
+        #[arg(long)]
+        provider: Option<String>,
+        /// 写入工作流的模型（可选）。
+        #[arg(long)]
+        model: Option<String>,
+        /// 工作流权限：auto、acceptEdits、default、plan 或 bypassPermissions。
+        #[arg(long, default_value = "auto")]
+        permission: String,
+        /// 逗号分隔的触发词。
+        #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
+        mentions: String,
+        /// 账户未关联 GitHub 登录时，用于创建绑定的 GitHub 用户名。
+        #[arg(long)]
+        github_username: Option<String>,
     },
     /// Handle one GitHub event. Used by the GitHub Action.
     Run {
@@ -118,6 +148,31 @@ pub(super) fn dispatch(
             dry_run,
         } => run(event, token, dry_run, workspace, home),
         GithubCommands::Doctor { repository } => doctor(home, workspace, repository),
+        GithubCommands::Setup {
+            server,
+            repository,
+            workflow_path,
+            force,
+            provider,
+            model,
+            permission,
+            mentions,
+            github_username,
+        } => {
+            let workspace = workspace.unwrap_or(std::env::current_dir()?);
+            setup(
+                &workspace,
+                server,
+                repository,
+                workflow_path,
+                force,
+                provider,
+                model,
+                permission,
+                mentions,
+                github_username,
+            )
+        }
     }
 }
 use blora_storage::CreateSession;
@@ -162,6 +217,225 @@ pub fn install(
     let path = install_workflow(workspace, &opts, force)?;
     println!("{}", install_instructions_for(&opts, &path));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn setup(
+    workspace: &Path,
+    server: Option<String>,
+    repository: Option<String>,
+    workflow_path: String,
+    force: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    permission: String,
+    mentions: String,
+    github_username: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::startup::parse_permission(&permission)?;
+    let base = resolve_crewrouter_base(server)?;
+    let repository = match repository {
+        Some(raw) => normalize_repository(&raw)
+            .ok_or_else(|| format!("仓库格式无效：{raw}（需要 owner/repo）"))?,
+        None => detect_repository(workspace)?,
+    };
+    let workflow_path = normalize_workflow_path(&workflow_path)?;
+    let target = workspace.join(&workflow_path);
+    if target.exists() && !force {
+        return Err(format!("工作流已存在：{}。加上 --force 才会覆盖。", target.display()).into());
+    }
+
+    let device = blora_crewrouter::request_device_code_with_client(
+        &base,
+        blora_crewrouter::GITHUB_ACTIONS_CLIENT_ID,
+        blora_crewrouter::GITHUB_ACTIONS_SETUP_SCOPE,
+    )
+    .map_err(|error| format!("申请设备码失败：{error}"))?;
+    let verification = blora_crewrouter::verification_url_with_params(
+        &device,
+        &[
+            ("gh_repo", repository.as_str()),
+            ("gh_workflow", workflow_path.as_str()),
+        ],
+    );
+    println!("请在浏览器打开以下链接，登录 CrewRouter 并确认仓库与 API Key：");
+    println!("  {verification}");
+    println!(
+        "用户码：{}（也可以打开 {} 手动输入）",
+        device.user_code, device.verification_uri
+    );
+    println!("等待浏览器确认…（Ctrl+C 取消）");
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let credential = blora_crewrouter::poll_until_authorized_with_client(
+        &base,
+        &device,
+        blora_crewrouter::GITHUB_ACTIONS_CLIENT_ID,
+        &cancel,
+    )
+    .map_err(|error| format!("设备授权失败：{error}"))?;
+
+    // The token from this device flow only carries the binding scopes; never
+    // overwrite the user's full CrewRouter login configuration with it.
+    let mut server_enabled = None;
+    let mut binding = None;
+    match blora_crewrouter::fetch_github_actions_bindings(&base, &credential.access_token) {
+        Ok(status) => {
+            server_enabled = Some(status.server_enabled);
+            binding = status
+                .bindings
+                .into_iter()
+                .find(|item| item.repository.eq_ignore_ascii_case(&repository));
+            if !status.server_enabled {
+                eprintln!("提示：管理员尚未开启 GitHub Actions OIDC 开关，开启后评论才会生效。");
+            }
+        }
+        Err(error) => {
+            eprintln!("提示：未能读取仓库绑定状态（{error}），将尝试直接创建绑定。");
+        }
+    }
+    let binding = match binding {
+        Some(binding) => binding,
+        None => blora_crewrouter::create_github_actions_binding(
+            &base,
+            &credential.access_token,
+            &repository,
+            &workflow_path,
+            credential.api_key_id.as_deref(),
+            github_username.as_deref(),
+        )
+        .map_err(|error| format!("创建仓库绑定失败：{error}"))?,
+    };
+
+    let opts = WorkflowOptions {
+        provider: provider.unwrap_or_default(),
+        model: model.unwrap_or_default(),
+        permission,
+        mentions: blora_github_mentions(&mentions),
+        action_ref: "main".into(),
+        use_oidc: false,
+        oidc_exchange_url: String::new(),
+        oidc_audience: "blora-agent".into(),
+        use_github_token: false,
+        app_id: String::new(),
+        app_private_key_secret: String::new(),
+        crewrouter_oidc_base: base.clone(),
+    };
+    let path = install_workflow_at(workspace, &opts, &workflow_path, force)?;
+    let actor = if binding.github_login.trim().is_empty() {
+        "你本人".to_owned()
+    } else {
+        format!("@{}", binding.github_login.trim())
+    };
+    let key = if binding.key_name.trim().is_empty() {
+        binding
+            .api_key_id
+            .map(|id| format!("API Key #{id}"))
+            .unwrap_or_else(|| "已绑定的 API Key".to_owned())
+    } else {
+        match binding.api_key_id {
+            Some(id) => format!("{}（#{id}）", binding.key_name.trim()),
+            None => binding.key_name.trim().to_owned(),
+        }
+    };
+    println!("已绑定仓库  {repository} → {key}（GitHub {actor}）");
+    println!("已写入 {}", path.display());
+    println!();
+    println!("下一步：");
+    println!("1. 提交并推送 {workflow_path}：");
+    println!(
+        "   git add {workflow_path} && git commit -m \"Add Blora GitHub workflow\" && git push"
+    );
+    println!("2. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区评论，例如：/blora 总结这个问题");
+    println!("只有 {actor} 在该仓库的评论会使用你的 Key 计费；其他人的评论不会消耗你的额度。");
+    if server_enabled == Some(false) {
+        println!(
+            "提醒：请管理员在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启开关。"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_crewrouter_base(server: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let raw = server
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| env_nonempty("BLORA_CREWROUTER_OIDC_BASE"))
+        .or_else(|| {
+            blora_crewrouter::load_connection()
+                .ok()
+                .flatten()
+                .map(|connection| connection.base_url)
+        })
+        .ok_or("未找到 CrewRouter 地址：请先运行 `blora connect login`，或用 --server 指定地址。")?;
+    blora_crewrouter::normalize_base_url(&raw)
+        .map_err(|error| format!("CrewRouter 地址无效：{error}").into())
+}
+
+fn detect_repository(workspace: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|error| format!("无法运行 git 获取 origin：{error}"))?;
+    if !output.status.success() {
+        return Err("未找到 git origin，请用 --repository owner/repo 指定仓库。".into());
+    }
+    let url = String::from_utf8_lossy(&output.stdout);
+    let url = url.trim();
+    parse_github_repository(url).ok_or_else(|| {
+        format!("无法从 origin 推断 GitHub 仓库：{url}；请用 --repository owner/repo 指定。").into()
+    })
+}
+
+fn parse_github_repository(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let path = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("github.com/"))
+        .unwrap_or(trimmed);
+    normalize_repository(path.trim_end_matches(".git"))
+}
+
+fn normalize_repository(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = cleaned.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    (valid(owner) && valid(repo)).then(|| format!("{owner}/{repo}"))
+}
+
+fn normalize_workflow_path(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let cleaned = raw.trim().trim_start_matches('/');
+    let valid = cleaned
+        .strip_prefix(".github/workflows/")
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        });
+    if !valid {
+        return Err(
+            format!("工作流路径无效：{raw}（必须形如 .github/workflows/blora.yml）").into(),
+        );
+    }
+    Ok(cleaned.to_owned())
 }
 
 pub fn run(
@@ -470,5 +744,194 @@ impl AgentDriver for RuntimeAgent<'_> {
         std::fs::write(path, body)
             .map_err(|err| blora_github::GithubError::new(format!("导出会话失败：{err}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_origin_variants() {
+        assert_eq!(
+            parse_github_repository("git@github.com:acme/app.git").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(
+            parse_github_repository("https://github.com/acme/app.git").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(
+            parse_github_repository("ssh://git@github.com/acme/app").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(
+            parse_github_repository("acme/app").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(parse_github_repository("git@gitlab.com:acme/app.git"), None);
+        assert_eq!(parse_github_repository("https://github.com/acme"), None);
+    }
+
+    #[test]
+    fn validates_workflow_path() {
+        assert_eq!(
+            normalize_workflow_path(".github/workflows/blora.yml").unwrap(),
+            ".github/workflows/blora.yml"
+        );
+        assert_eq!(
+            normalize_workflow_path("/.github/workflows/blora.yaml").unwrap(),
+            ".github/workflows/blora.yaml"
+        );
+        assert!(normalize_workflow_path("blora.yml").is_err());
+        assert!(normalize_workflow_path(".github/workflows/../evil.yml").is_err());
+        assert!(normalize_workflow_path(".github/workflows/sub/blora.yml").is_err());
+    }
+}
+
+#[cfg(test)]
+mod setup_flow_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buffer.len() >= end + 4 + length {
+                            break;
+                        }
+                    } else if buffer.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    fn reply_json(stream: &mut std::net::TcpStream, body: &str) {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+    }
+
+    #[test]
+    fn setup_completes_device_flow_binding_and_workflow_generation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let first_line = request.lines().next().unwrap_or("").to_owned();
+                server_seen.lock().unwrap().push(request.clone());
+                if first_line.starts_with("POST /oauth/device/code ") {
+                    reply_json(
+                        &mut stream,
+                        r#"{"device_code":"dev_gh","user_code":"GH12-3456","verification_uri":"http://example/oauth/device","verification_uri_complete":"http://example/oauth/device?user_code=GH12-3456","expires_in":60,"interval":1}"#,
+                    );
+                } else if first_line.starts_with("POST /oauth/token ") {
+                    reply_json(
+                        &mut stream,
+                        r#"{"access_token":"crh_gh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke github_actions:manage","api_key_id":42}"#,
+                    );
+                } else if first_line.starts_with("GET /api/user/github-actions-bindings ") {
+                    reply_json(
+                        &mut stream,
+                        r#"{"serverEnabled":true,"bindings":[],"allowedRepositories":[],"crewrouterBaseUrl":"http://example","oidcAudience":"http://example/oauth/github-actions"}"#,
+                    );
+                } else if first_line.starts_with("POST /api/user/github-actions-bindings ") {
+                    reply_json(
+                        &mut stream,
+                        r#"{"binding":{"id":9,"repository":"acme/app","githubLogin":"octocat","apiKeyId":42,"keyName":"My Key","workflowPath":".github/workflows/blora.yml"},"bindings":[]}"#,
+                    );
+                } else {
+                    panic!("unexpected request: {request}");
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        setup(
+            dir.path(),
+            Some(base.clone()),
+            Some("acme/app".into()),
+            ".github/workflows/blora.yml".into(),
+            false,
+            None,
+            None,
+            "auto".into(),
+            blora_github::DEFAULT_MENTIONS.into(),
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let workflow = std::fs::read_to_string(dir.path().join(".github/workflows/blora.yml"))
+            .unwrap();
+        assert!(workflow.contains(&format!("BLORA_CREWROUTER_OIDC_BASE: \"{base}\"")));
+        assert!(workflow.contains("BLORA_PROVIDER: \"crewrouter\""));
+        assert!(workflow.contains("id-token: write"));
+        assert!(!workflow.contains("secrets.BLORA_API_KEY"));
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests[0].starts_with("POST /oauth/device/code "), "{}", requests[0]);
+        assert!(requests[0].contains("client_id=blora-github-actions"));
+        assert!(requests[0].contains("scope=gateway%3Ainvoke%20github_actions%3Amanage"));
+        assert!(requests[1].starts_with("POST /oauth/token "), "{}", requests[1]);
+        assert!(requests[1].contains("client_id=blora-github-actions"));
+        assert!(requests[2].starts_with("GET /api/user/github-actions-bindings "));
+        assert!(requests[2].to_ascii_lowercase().contains("authorization: bearer crh_gh"));
+        assert!(requests[3].starts_with("POST /api/user/github-actions-bindings "));
+        assert!(requests[3].contains("\"repository\":\"acme/app\""));
+        assert!(requests[3].contains("\"apiKeyId\":42"));
+    }
+
+    #[test]
+    fn setup_refuses_existing_workflow_before_requesting_device_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(".github/workflows/blora.yml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "existing").unwrap();
+        let error = setup(
+            dir.path(),
+            Some("http://127.0.0.1:1".into()),
+            Some("acme/app".into()),
+            ".github/workflows/blora.yml".into(),
+            false,
+            None,
+            None,
+            "auto".into(),
+            blora_github::DEFAULT_MENTIONS.into(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("工作流已存在"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
     }
 }

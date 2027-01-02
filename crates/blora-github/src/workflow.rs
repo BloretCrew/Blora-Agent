@@ -193,7 +193,23 @@ jobs:
 }
 
 pub fn install_workflow(workspace: &Path, opts: &WorkflowOptions, force: bool) -> Result<PathBuf> {
-    let path = workspace.join(".github/workflows/blora.yml");
+    install_workflow_at(workspace, opts, ".github/workflows/blora.yml", force)
+}
+
+pub fn install_workflow_at(
+    workspace: &Path,
+    opts: &WorkflowOptions,
+    relative_path: &str,
+    force: bool,
+) -> Result<PathBuf> {
+    let relative = relative_path.trim().trim_start_matches('/');
+    if relative.is_empty()
+        || relative.contains("..")
+        || relative.split('/').any(|part| part.is_empty() || part == ".")
+    {
+        return Err(GithubError::new(format!("工作流路径无效：{relative_path}")));
+    }
+    let path = workspace.join(relative);
     if path.exists() && !force {
         return Err(GithubError::new(format!(
             "工作流已存在：{}。加上 --force 才会覆盖。",
@@ -219,7 +235,7 @@ pub fn install_instructions_for(opts: &WorkflowOptions, path: &Path) -> String {
     if !opts.crewrouter_oidc_base.trim().is_empty() {
         let base = opts.crewrouter_oidc_base.trim();
         return format!(
-            "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml（无需添加 BLORA_API_KEY secret，使用 GitHub Actions OIDC 向 CrewRouter 换取短期 token）。\n2. 在 CrewRouter 服务端 config.json 开启 githubActionsOidc：\n   - enabled: true，userId 填持有模型 Key 的用户 ID，publicOrigin 配为 CrewRouter 公网地址\n   - audience 填 {base}/oauth/github-actions\n   - eventName 填 \"issue_comment\"（或用 eventNames 同时包含 push 等其他事件）\n   - repositories / refs / workflows / subjects 白名单精确填写本仓库、默认分支引用（如 refs/heads/main）、完整 workflow_ref（含 @refs/heads/main）和对应 sub\n3. 用有写权限的账号在 Issue 或 Pull Request 的评论区评论（注意：PR 的 Files 行内评论属于 pull_request_review_comment 事件，CrewRouter OIDC 不签发，请在 Conversation 页评论）。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。Blora 会先校验评论者写权限再换 token，并在运行中自动续期。",
+            "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml（无需添加 BLORA_API_KEY secret，使用 GitHub Actions OIDC 向 CrewRouter 换取短期 token）。\n2. 把本仓库绑定到你本人的 CrewRouter API Key：推荐运行 `blora github setup` 用一次浏览器授权完成；也可以登录 CrewRouter 控制台「安全设置 → GitHub Actions 仓库绑定」添加。\n3. 管理员需在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启按用户绑定开关（旧版 config.json 的 githubActionsOidc 全局配置模式仍兼容，audience 为 {base}/oauth/github-actions）。\n4. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区（issue_comment 事件）评论（注意：PR 的 Files 行内评论属于 pull_request_review_comment 事件，请在 Conversation 页评论）。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。只有你本人账号的评论会使用你绑定的 Key 计费；Blora 会先校验评论者写权限再换 token，并在运行中自动续期。",
             path.display()
         );
     }
@@ -293,6 +309,25 @@ mod tests {
         let instructions = install_instructions_for(&opts, Path::new("w.yml"));
         assert!(instructions.contains("issue_comment"));
         assert!(instructions.contains("无需添加 BLORA_API_KEY"));
+    }
+
+    #[test]
+    fn install_workflow_at_supports_custom_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = WorkflowOptions {
+            crewrouter_oidc_base: "https://router.example.com".into(),
+            ..WorkflowOptions::default()
+        };
+        let path =
+            install_workflow_at(dir.path(), &opts, ".github/workflows/custom.yml", false).unwrap();
+        assert_eq!(
+            path,
+            dir.path().join(".github/workflows/custom.yml")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("BLORA_CREWROUTER_OIDC_BASE"));
+        assert!(install_workflow_at(dir.path(), &opts, ".github/workflows/custom.yml", false).is_err());
+        assert!(install_workflow_at(dir.path(), &opts, "../escape.yml", true).is_err());
     }
 
     #[test]

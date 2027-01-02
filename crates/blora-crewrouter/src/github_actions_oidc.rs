@@ -170,11 +170,13 @@ pub fn exchange_github_actions_oidc_with(
                 .map(|code| format!("：{code}"))
                 .unwrap_or_default();
             let hint = match status {
-                404 => "（CrewRouter 未开启 githubActionsOidc，或 audience/publicOrigin 不匹配）",
+                404 => "（CrewRouter 未开启 GitHub Actions OIDC 开关，或 audience/publicOrigin 不匹配）",
                 401 => {
-                    "（OIDC assertion 被信任策略拒绝：请检查 eventName/eventNames 是否包含当前事件，以及 repositories/refs/workflows/subjects 是否精确匹配）"
+                    "（OIDC assertion 被信任策略拒绝：请检查评论事件/仓库/分支/工作流是否被允许）"
                 }
-                403 => "（CrewRouter 指定 userId 下没有可用且带 gateway.chat 权限的 API Key）",
+                403 => {
+                    "（当前 GitHub 评论者尚未在该仓库绑定模型额度：请在 CrewRouter 控制台或运行 `blora github setup` 完成绑定；旧版 config.json 模式下请检查指定 userId 是否有可用且带 gateway.chat 权限的 API Key）"
+                }
                 429 => "（兑换请求触发限流，请稍后重试）",
                 _ => "",
             };
@@ -243,6 +245,147 @@ pub fn save_oidc_connection_at(
     };
     save_connection_at(path, &connection)?;
     Ok(connection)
+}
+
+/// Summary of a user's GitHub Actions repository binding returned by
+/// `GET /api/user/github-actions-bindings`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct GithubActionsBinding {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default, rename = "githubLogin")]
+    pub github_login: String,
+    #[serde(default, rename = "apiKeyId")]
+    pub api_key_id: Option<i64>,
+    #[serde(default, rename = "keyName")]
+    pub key_name: String,
+    #[serde(default, rename = "workflowPath")]
+    pub workflow_path: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct GithubActionsBindingsStatus {
+    #[serde(default, rename = "serverEnabled")]
+    pub server_enabled: bool,
+    #[serde(default)]
+    pub bindings: Vec<GithubActionsBinding>,
+    #[serde(default, rename = "allowedRepositories")]
+    pub allowed_repositories: Vec<String>,
+    #[serde(default, rename = "crewrouterBaseUrl")]
+    pub crewrouter_base_url: String,
+    #[serde(default, rename = "oidcAudience")]
+    pub oidc_audience: String,
+}
+
+#[derive(Deserialize)]
+struct CreateBindingResponse {
+    #[serde(default)]
+    binding: Option<GithubActionsBinding>,
+    #[serde(default)]
+    bindings: Vec<GithubActionsBinding>,
+}
+
+fn bearer_json_response(
+    result: std::result::Result<ureq::Response, ureq::Error>,
+) -> Result<Value> {
+    match result {
+        Ok(response) => response
+            .into_json::<Value>()
+            .map_err(|error| BloraError::Other(format!("CrewRouter 响应无法解析：{error}"))),
+        Err(ureq::Error::Status(status, response)) => {
+            let raw = response.into_string().unwrap_or_default();
+            let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let code = value
+                .get("code")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("error").and_then(Value::as_str));
+            let message = value
+                .get("error_description")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("error").and_then(Value::as_str))
+                .unwrap_or("请求被拒绝");
+            let suffix = code
+                .filter(|code| !code.is_empty())
+                .map(|code| format!("（{code}）"))
+                .unwrap_or_default();
+            Err(BloraError::Other(format!(
+                "CrewRouter 请求失败（HTTP {status}）{suffix}：{message}"
+            )))
+        }
+        Err(ureq::Error::Transport(error)) => Err(BloraError::Other(format!(
+            "连接 CrewRouter 失败（network error）：{error}"
+        ))),
+    }
+}
+
+pub fn fetch_github_actions_bindings(
+    base_url: &str,
+    access_token: &str,
+) -> Result<GithubActionsBindingsStatus> {
+    let base = normalize_base_url(base_url)?;
+    let endpoint = format!("{base}/api/user/github-actions-bindings");
+    let result = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .get(&endpoint)
+        .set("Accept", "application/json")
+        .set("User-Agent", "blora-agent/0.1 CrewRouter-client")
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call();
+    let value = bearer_json_response(result)?;
+    serde_json::from_value(value)
+        .map_err(|error| BloraError::Other(format!("GitHub Actions 绑定状态无法解析：{error}")))
+}
+
+pub fn create_github_actions_binding(
+    base_url: &str,
+    access_token: &str,
+    repository: &str,
+    workflow_path: &str,
+    api_key_id: Option<&str>,
+    github_username: Option<&str>,
+) -> Result<GithubActionsBinding> {
+    let base = normalize_base_url(base_url)?;
+    let mut body = serde_json::json!({
+        "repository": repository,
+        "workflowPath": workflow_path,
+    });
+    if let Some(key) = api_key_id.map(str::trim).filter(|key| !key.is_empty()) {
+        if let Ok(numeric) = key.parse::<i64>() {
+            body["apiKeyId"] = Value::from(numeric);
+        } else {
+            body["apiKeyId"] = Value::from(key);
+        }
+    }
+    if let Some(login) = github_username.map(str::trim).filter(|login| !login.is_empty()) {
+        body["githubUsername"] = Value::from(login);
+    }
+    let endpoint = format!("{base}/api/user/github-actions-bindings");
+    let result = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .post(&endpoint)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("User-Agent", "blora-agent/0.1 CrewRouter-client")
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .send_json(body);
+    let value = bearer_json_response(result)?;
+    let parsed: CreateBindingResponse = serde_json::from_value(value)
+        .map_err(|error| BloraError::Other(format!("GitHub Actions 绑定响应无法解析：{error}")))?;
+    parsed
+        .binding
+        .or_else(|| {
+            parsed
+                .bindings
+                .into_iter()
+                .find(|item| item.repository.eq_ignore_ascii_case(repository))
+        })
+        .ok_or_else(|| BloraError::Other("CrewRouter 未返回仓库绑定结果".into()))
 }
 
 #[cfg(test)]

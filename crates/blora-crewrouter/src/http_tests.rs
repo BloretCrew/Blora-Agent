@@ -397,6 +397,150 @@ fn model_library_refreshes_expired_oauth_before_authenticated_request() {
 }
 
 #[test]
+fn github_actions_setup_device_flow_uses_dedicated_client_and_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/device/code "), "{request}");
+        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(
+            request.contains("scope=gateway%3Ainvoke%20github_actions%3Amanage"),
+            "{request}"
+        );
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"device_code":"dev_gh","user_code":"GH12-3456","verification_uri":"http://example/oauth/device","verification_uri_complete":"http://example/oauth/device?user_code=GH12-3456","expires_in":600,"interval":5}"#,
+        );
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/token "), "{request}");
+        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(request.contains("device_code=dev_gh"), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"crh_gh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke github_actions:manage","api_key_id":42}"#,
+        );
+    });
+    let device = request_device_code_with_client(
+        &base,
+        GITHUB_ACTIONS_CLIENT_ID,
+        GITHUB_ACTIONS_SETUP_SCOPE,
+    )
+    .unwrap();
+    assert_eq!(
+        verification_url_with_params(
+            &device,
+            &[("gh_repo", "acme/app"), ("gh_workflow", ".github/workflows/blora.yml")],
+        ),
+        "http://example/oauth/device?user_code=GH12-3456&gh_repo=acme%2Fapp&gh_workflow=.github%2Fworkflows%2Fblora.yml"
+    );
+    let DevicePoll::Authorized(credential) =
+        poll_device_code_with_client(&base, &device, GITHUB_ACTIONS_CLIENT_ID).unwrap()
+    else {
+        panic!("expected authorized");
+    };
+    server.join().unwrap();
+    assert_eq!(credential.client_id, "blora-github-actions");
+    assert_eq!(credential.scope, "gateway:invoke github_actions:manage");
+    assert_eq!(credential.api_key_id.as_deref(), Some("42"));
+}
+
+#[test]
+fn refresh_uses_credential_client_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/token "), "{request}");
+        assert!(request.contains("client_id=blora-github-actions"), "{request}");
+        assert!(request.contains("grant_type=refresh_token"), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke github_actions:manage"}"#,
+        );
+    });
+    let credential = OAuthCredential {
+        client_id: "blora-github-actions".into(),
+        access_token: "old-access".into(),
+        refresh_token: Some("old-refresh".into()),
+        expires_at: Some(0),
+        scope: "gateway:invoke github_actions:manage".into(),
+        api_key_id: None,
+    };
+    let refreshed = refresh_oauth(&base, &credential).unwrap();
+    server.join().unwrap();
+    assert_eq!(refreshed.client_id, "blora-github-actions");
+    assert_eq!(refreshed.access_token, "new-access");
+}
+
+#[test]
+fn github_actions_bindings_fetch_and_create_use_bearer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        let head = request.to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /api/user/github-actions-bindings "),
+            "{request}"
+        );
+        assert!(head.contains("authorization: bearer crh_gh"), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"serverEnabled":true,"bindings":[{"id":3,"repository":"acme/app","githubLogin":"octocat","apiKeyId":42,"keyName":"My Key","workflowPath":".github/workflows/blora.yml"}],"allowedRepositories":[],"crewrouterBaseUrl":"http://example","oidcAudience":"http://example/oauth/github-actions"}"#,
+        );
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        let head = request.to_ascii_lowercase();
+        assert!(
+            head.starts_with("post /api/user/github-actions-bindings "),
+            "{request}"
+        );
+        assert!(head.contains("authorization: bearer crh_gh"), "{request}");
+        assert!(request.contains("\"repository\":\"acme/app\""), "{request}");
+        assert!(request.contains("\"apiKeyId\":42"), "{request}");
+        assert!(
+            request.contains("\"workflowPath\":\".github/workflows/blora.yml\""),
+            "{request}"
+        );
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"binding":{"id":3,"repository":"acme/app","githubLogin":"octocat","apiKeyId":42,"keyName":"My Key","workflowPath":".github/workflows/blora.yml"},"bindings":[]}"#,
+        );
+    });
+    let status = fetch_github_actions_bindings(&base, "crh_gh").unwrap();
+    assert!(status.server_enabled);
+    assert_eq!(status.bindings[0].repository, "acme/app");
+    assert_eq!(status.bindings[0].key_name, "My Key");
+    let created = create_github_actions_binding(
+        &base,
+        "crh_gh",
+        "acme/app",
+        ".github/workflows/blora.yml",
+        Some("42"),
+        Some("octocat"),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(created.api_key_id, Some(42));
+    assert_eq!(created.github_login, "octocat");
+}
+
+#[test]
 fn enroll_connector_sends_bearer_and_previous_id() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

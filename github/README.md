@@ -18,7 +18,15 @@ blora github install
 2. 在仓库的 Actions secrets 里添加 `BLORA_API_KEY`
 3. 用有写权限的账号评论，例如 `/blora 总结这个问题` 或 `@blora 修好登录失败`
 
-使用 CrewRouter 时，可以让 GitHub Actions 通过 OIDC 直接换取短期模型 token，而不把 `BLORA_API_KEY` 放进仓库 Secrets：
+使用 CrewRouter 时，推荐一次 OAuth 授权完成仓库绑定并生成工作流（不需要把 `BLORA_API_KEY` 放进仓库 Secrets）：
+
+```bash
+blora github setup
+```
+
+命令会读取本地已登录的 CrewRouter 地址和当前仓库的 `git origin`（也可用 `--server`、`--repository` 指定），打开浏览器授权页：确认仓库、你的 GitHub 用户名并选择本人名下的一把 API Key 后，仓库就绑定到你本人。随后它会生成带 `BLORA_CREWROUTER_OIDC_BASE` 的 `.github/workflows/blora.yml`。只有你本人账号在该仓库发表的触发评论才会使用你的 Key 计费，其他协作者的评论不会消耗你的额度。管理员需要在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启按用户绑定开关（旧版 `config.json` 的 `githubActionsOidc` 全局模式仍兼容）。
+
+也可以只生成工作流，稍后在 CrewRouter 控制台「安全设置 → GitHub Actions 仓库绑定」或再次运行 `blora github setup` 完成绑定：
 
 ```bash
 blora github install --crewrouter-oidc https://你的CrewRouter地址
@@ -28,7 +36,7 @@ blora github install --crewrouter-oidc https://你的CrewRouter地址
 - 在 `jobs.blora.permissions` 加上 `id-token: write`（同时保留 `contents` / `issues` / `pull-requests` 的写权限），并写入 `BLORA_PROVIDER: "crewrouter"` 和 `BLORA_CREWROUTER_OIDC_BASE`。
 - 不写入 `BLORA_API_KEY`。Blora 先确认评论者有仓库写权限（`write` / `admin`），再向 `<CrewRouter地址>/oauth/github-actions` 换取 `crh_` token；运行中在 token 临近过期或收到 401 时会自动重新换取，因此 10 分钟有效期不影响长任务。模型留空时默认使用 CrewRouter 的 Key 模型队列（`auto`）。
 
-服务端 CrewRouter 必须开启 `githubActionsOidc`（`eventName` 设为 `issue_comment`，或用 `eventNames` 包含 `issue_comment`），并在 `repositories` / `refs` / `workflows` / `subjects` 精确配置本仓库和默认分支对应的 claim 值。`refs` 和 `sub` 对应的是默认分支（如 `refs/heads/main`、`repo:owner/repo:ref:refs/heads/main`），`workflows` 要包含 `@refs/heads/main` 后缀。具体配置格式见 CrewRouter 仓库 `docs/github-actions-oidc.md`。
+服务端 CrewRouter 的按用户绑定模式由管理后台开关控制（存于数据库，即时生效，无需重启）。换 token 时会用 GitHub OIDC 中的 `(repository, actor_id)` 匹配绑定，未绑定的评论者会收到 403 并提示先绑定。旧的 `config.json` 模式需要配置 `githubActionsOidc`（`eventName` 设为 `issue_comment`，或用 `eventNames` 包含 `issue_comment`），并在 `repositories` / `refs` / `workflows` / `subjects` 精确配置本仓库和默认分支对应的 claim 值。具体配置格式见 CrewRouter 仓库 `docs/github-actions-oidc.md`。
 
 注意：CrewRouter OIDC 不支持 `pull_request` / `pull_request_target` 和 `pull_request_review_comment` 事件。请从 Issue 或 Pull Request 的 **Conversation** 评论区触发（在那里评论 PR 也是 `issue_comment` 事件），不要在 Files 页对单行代码评论触发。
 

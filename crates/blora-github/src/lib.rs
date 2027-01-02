@@ -42,5 +42,5 @@ pub use mention::DEFAULT_MENTIONS;
 pub use run::{AgentDriver, AgentRequest, AgentResponse, Config, Report, Status, execute};
 pub use workflow::{
     WorkflowOptions, install_instructions, install_instructions_for, install_workflow,
-    render_workflow,
+    install_workflow_at, render_workflow,
 };
