@@ -297,7 +297,7 @@ fn render_settings_body(
         }
         2 => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);
-            "↑↓ 选择 · Enter/← 重置供应商/模型 · Tab 切页 · Esc 返回对话"
+            "↑↓ 选择 · Enter 打开模型选择 · ← 恢复跟随默认 · Tab 切页 · Esc 返回"
         }
         _ => {
             super::settings_page::render_settings_content(frame, body, model, dialog, theme, hits);

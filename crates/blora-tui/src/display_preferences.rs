@@ -77,6 +77,24 @@ pub trait DisplayPreferencesBackend {
         let _ = fields;
         Ok(())
     }
+
+    fn model_routes(&self) -> Result<blora_runtime::ModelRoutes, String> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    fn set_model_route(
+        &self,
+        purpose: blora_runtime::ModelPurpose,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let _ = (purpose, provider, model);
+        Ok(())
+    }
+
+    fn clear_model_routes(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -205,6 +223,24 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    fn model_routes(&self) -> Result<blora_runtime::ModelRoutes, String> {
+        blora_runtime::Runtime::model_routes(self).map_err(|error| error.to_string())
+    }
+
+    fn set_model_route(
+        &self,
+        purpose: blora_runtime::ModelPurpose,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        blora_runtime::Runtime::set_model_route(self, purpose, provider, model)
+            .map_err(|error| error.to_string())
+    }
+
+    fn clear_model_routes(&self) -> Result<(), String> {
+        blora_runtime::Runtime::clear_model_routes(self).map_err(|error| error.to_string())
     }
 }
 
@@ -362,6 +398,46 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+
+    fn model_routes(&self) -> Result<blora_runtime::ModelRoutes, String> {
+        let preferences = self.tui_preferences().map_err(|error| error.to_string())?;
+        let mut routes = blora_runtime::ModelRoutes::new();
+        for (key, route) in preferences.model_routes {
+            let Some(purpose) = blora_runtime::ModelPurpose::parse(&key) else {
+                continue;
+            };
+            if route.provider.trim().is_empty() || route.model.trim().is_empty() {
+                continue;
+            }
+            routes.insert(
+                purpose,
+                blora_runtime::ModelRoute {
+                    provider: route.provider,
+                    model: route.model,
+                },
+            );
+        }
+        Ok(routes)
+    }
+
+    fn set_model_route(
+        &self,
+        purpose: blora_runtime::ModelPurpose,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        self.update_tui_model_routes(serde_json::json!({
+            purpose.id(): { "provider": provider, "model": model }
+        }))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
+    fn clear_model_routes(&self) -> Result<(), String> {
+        self.update_tui_model_routes(serde_json::json!({}))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -373,10 +449,18 @@ pub(crate) mod tests {
     }
 
     impl DisplayPreferencesBackend for MemoryAppearancePrefs {
-        fn reduce_motion(&self) -> Result<bool, String> { Ok(false) }
-        fn set_reduce_motion(&self, _: bool) -> Result<(), String> { Ok(()) }
-        fn message_roles(&self) -> Result<bool, String> { Ok(true) }
-        fn set_message_roles(&self, _: bool) -> Result<(), String> { Ok(()) }
+        fn reduce_motion(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn set_reduce_motion(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn message_roles(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_message_roles(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
         fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
             Ok(self.values.lock().unwrap().clone())
         }

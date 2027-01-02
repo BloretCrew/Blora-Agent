@@ -133,4 +133,16 @@ impl DaemonClient {
             }),
         )
     }
+
+    /// Partially update per-purpose model routes. Entries whose `model` is empty clear that
+    /// purpose; an empty map clears every route.
+    pub fn update_tui_model_routes(
+        &self,
+        model_routes: serde_json::Value,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({ "model_routes": model_routes }),
+        )
+    }
 }

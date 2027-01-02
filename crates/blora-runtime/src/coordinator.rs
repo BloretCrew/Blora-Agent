@@ -156,6 +156,11 @@ pub struct Runtime {
     /// Scripted provider used by unit tests in place of the resolved chain.
     #[cfg(test)]
     pub(crate) test_provider: std::sync::Arc<Mutex<Option<std::sync::Arc<dyn Provider>>>>,
+    /// Test-only named providers: a purpose route whose provider name is registered here
+    /// resolves to this provider, while unregistered names fall through to the env factory.
+    #[cfg(test)]
+    pub(crate) test_purpose_providers:
+        std::sync::Arc<Mutex<std::collections::HashMap<String, std::sync::Arc<dyn Provider>>>>,
     /// Cancellation tokens for background subagents.
     pub(crate) subagent_cancels:
         std::sync::Arc<Mutex<std::collections::HashMap<AgentId, CancelToken>>>,
@@ -216,6 +221,10 @@ impl Runtime {
             input_answers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             #[cfg(test)]
             test_provider: std::sync::Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_purpose_providers: std::sync::Arc::new(Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             subagent_cancels: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_shutdown: CancelToken::new(),
             subagent_workers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -501,6 +510,7 @@ impl Runtime {
             title_prompt: &title_prompt,
             exec_root: &exec_root,
             resume,
+            options,
         })?;
         let turn_id = start.turn_id;
         let wall_started = start.wall_started;

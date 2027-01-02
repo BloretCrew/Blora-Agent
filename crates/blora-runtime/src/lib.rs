@@ -23,6 +23,7 @@ mod mcp;
 mod run_options;
 pub use mcp::{McpManager, McpMetricsSnapshot, McpServerStatus};
 mod memory;
+mod model_routes;
 mod onboarding;
 mod plugins;
 mod preferences;
@@ -57,6 +58,7 @@ pub use input::{NO_USER, format_question_answers};
 pub use market::{
     Marketplace, install as install_plugin, load_index, uninstall as uninstall_plugin,
 };
+pub use model_routes::{MODEL_ROUTES_KEY, ModelPurpose, ModelRoute, ModelRoutes};
 pub use plugins::PluginSpec;
 pub use run_options::{DEFAULT_MAX_TURNS, ModelTokenLimits, RunOptions, WorkspaceInfo};
 pub use skills::MAX_SKILL_BYTES;

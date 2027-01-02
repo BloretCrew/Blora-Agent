@@ -35,9 +35,14 @@ pub struct CompactionReport {
 }
 
 impl Runtime {
-    /// Manual compaction without a model (deterministic fallback summary).
+    /// Manual compaction: uses the configured Compact route when present, otherwise a
+    /// deterministic fallback summary.
     pub fn compact(&self, session_id: &SessionId) -> Result<String> {
-        self.compact_with(session_id, None, &CancelToken::new(), "manual")
+        let routed = self.purpose_provider(crate::ModelPurpose::Compact, None);
+        let provider = routed
+            .as_ref()
+            .map(|(provider, model)| (provider.as_ref(), model.as_str()));
+        self.compact_with(session_id, provider, &CancelToken::new(), "manual")
             .map(|report| report.summary)
     }
 

@@ -36,6 +36,16 @@ impl Runtime {
         requested: &str,
     ) -> Result<Vec<Box<dyn Provider>>> {
         #[cfg(test)]
+        if let Some(provider) = self
+            .test_purpose_providers
+            .lock()
+            .unwrap()
+            .get(requested)
+            .cloned()
+        {
+            return Ok(vec![Box::new(SharedProvider(provider))]);
+        }
+        #[cfg(test)]
         if let Some(provider) = self.test_provider.lock().unwrap().clone() {
             return Ok(vec![Box::new(SharedProvider(provider))]);
         }

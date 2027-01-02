@@ -25,6 +25,18 @@ pub(super) struct TuiPreferencesBody {
     new_session_model: Option<String>,
     #[serde(default)]
     appearance: Option<std::collections::BTreeMap<String, String>>,
+    /// Partial update of per-purpose model routes. An entry with an empty `model` clears that
+    /// purpose; an empty map clears every route.
+    #[serde(default)]
+    model_routes: Option<std::collections::BTreeMap<String, ModelRouteBody>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ModelRouteBody {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
 }
 
 const APPEARANCE_TEXT_PREFIX: &str = "appearance-";
@@ -74,6 +86,32 @@ pub(super) struct ShadowLabelBody {
     verdict: String,
 }
 
+fn validate_model_routes(
+    update: &std::collections::BTreeMap<String, ModelRouteBody>,
+) -> Result<Vec<(blora_runtime::ModelPurpose, blora_runtime::ModelRoute)>, ApiError> {
+    let mut validated = Vec::with_capacity(update.len());
+    for (key, route) in update {
+        let purpose = blora_runtime::ModelPurpose::parse(key)
+            .ok_or_else(|| ApiError(format!("unknown model purpose {key}")))?;
+        let check = |name: &str, value: &str| -> Result<String, ApiError> {
+            let value = value.trim();
+            if value.len() > ROUTE_FIELD_MAX || value.chars().any(char::is_control) {
+                return Err(ApiError(format!("invalid model route {name}")));
+            }
+            Ok(value.to_owned())
+        };
+        let model = check("model", &route.model)?;
+        let provider = check("provider", &route.provider)?;
+        if !model.is_empty() && provider.is_empty() {
+            return Err(ApiError(
+                "model route provider is required when model is set".to_owned(),
+            ));
+        }
+        validated.push((purpose, blora_runtime::ModelRoute { provider, model }));
+    }
+    Ok(validated)
+}
+
 pub(super) fn validate_workspace_key(value: &str) -> Result<String, ApiError> {
     let value = value.trim();
     if value.is_empty() || value.len() > WORKSPACE_KEY_MAX || value.chars().any(char::is_control) {
@@ -105,6 +143,7 @@ fn preferences_json(
         .runtime
         .new_session_defaults()
         .map_err(ApiError::from)?;
+    let model_routes = state.runtime.model_routes().map_err(ApiError::from)?;
     let mut appearance = std::collections::BTreeMap::new();
     for key in [
         "theme_palette",
@@ -140,6 +179,7 @@ fn preferences_json(
         "new_session_permission_mode": new_session.permission_mode,
         "new_session_provider": new_session.provider,
         "new_session_model": new_session.model,
+        "model_routes": model_routes,
     }))
 }
 
@@ -223,6 +263,10 @@ pub(super) async fn update_tui_preferences(
     if let Some(appearance) = &body.appearance {
         validate_appearance(appearance)?;
     }
+    let model_route_updates = match &body.model_routes {
+        Some(update) => validate_model_routes(update)?,
+        None => Vec::new(),
+    };
     if let Some(defaults) = &new_session_update {
         // Validate and normalize before any other preference is written.
         state
@@ -267,6 +311,15 @@ pub(super) async fn update_tui_preferences(
                 .set_tui_text_preference(&format!("{APPEARANCE_TEXT_PREFIX}{key}"), value)
                 .map_err(ApiError::from)?;
         }
+    }
+    if body.model_routes.as_ref().is_some_and(|map| map.is_empty()) {
+        state.runtime.clear_model_routes().map_err(ApiError::from)?;
+    }
+    for (purpose, route) in &model_route_updates {
+        state
+            .runtime
+            .set_model_route(*purpose, &route.provider, &route.model)
+            .map_err(ApiError::from)?;
     }
     let Some(workspace) = workspace else {
         return preferences_json(&state, None).map(Json);
@@ -401,6 +454,7 @@ mod tests {
                 new_session_provider: None,
                 new_session_model: None,
                 appearance: None,
+                model_routes: None,
             }),
         )
         .await
@@ -440,6 +494,62 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn model_routes_round_trip_and_validate() {
+        let state = test_state();
+        let update: TuiPreferencesBody = serde_json::from_str(
+            r#"{"model_routes":{"subagent":{"provider":"crewrouter","model":"anthropic/claude-sonnet-4"},"title":{"provider":"openai","model":"gpt-4.1-mini"}}}"#,
+        )
+        .unwrap();
+        let saved = update_tui_preferences(State(state.clone()), Json(update))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.0["model_routes"]["subagent"]["model"],
+            "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(saved.0["model_routes"]["title"]["provider"], "openai");
+
+        // Empty model clears a single purpose without touching the others.
+        let clear_one: TuiPreferencesBody =
+            serde_json::from_str(r#"{"model_routes":{"title":{"model":""}}}"#).unwrap();
+        let after_one = update_tui_preferences(State(state.clone()), Json(clear_one))
+            .await
+            .unwrap();
+        assert!(after_one.0["model_routes"].get("title").is_none());
+        assert_eq!(
+            after_one.0["model_routes"]["subagent"]["provider"],
+            "crewrouter"
+        );
+
+        // Invalid purpose or missing provider rejects without clobbering stored values.
+        let unknown: TuiPreferencesBody =
+            serde_json::from_str(r#"{"model_routes":{"nope":{"provider":"p","model":"m"}}}"#)
+                .unwrap();
+        assert!(
+            update_tui_preferences(State(state.clone()), Json(unknown))
+                .await
+                .is_err()
+        );
+        let no_provider: TuiPreferencesBody =
+            serde_json::from_str(r#"{"model_routes":{"recap":{"provider":"","model":"m"}}}"#)
+                .unwrap();
+        assert!(
+            update_tui_preferences(State(state.clone()), Json(no_provider))
+                .await
+                .is_err()
+        );
+        assert_eq!(state.runtime.model_routes().unwrap().len(), 1);
+
+        // Empty map clears every route.
+        let clear_all: TuiPreferencesBody = serde_json::from_str(r#"{"model_routes":{}}"#).unwrap();
+        let after_all = update_tui_preferences(State(state.clone()), Json(clear_all))
+            .await
+            .unwrap();
+        assert_eq!(after_all.0["model_routes"], serde_json::json!({}));
+        assert!(state.runtime.model_routes().unwrap().is_empty());
     }
 
     #[test]

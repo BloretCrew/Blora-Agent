@@ -645,11 +645,10 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
             }
         }
         if let Some(settings) = context.settings_dialog.as_ref()
-            && settings.new_session.picking_model
+            && settings.picking_model_target().is_some()
             && context.provider_dialog.is_none()
         {
-            let provider = settings.new_session.provider.clone();
-            let model = settings.new_session.model.clone();
+            let (provider, model) = settings::settings_model_pick_initial(settings);
             context
                 .dialog_stack
                 .activate(crate::dialogs::DialogId::Provider);
@@ -673,7 +672,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         && context
             .settings_dialog
             .as_ref()
-            .is_some_and(|settings| settings.new_session.picking_model)
+            .is_some_and(|settings| settings.picking_model_target().is_some())
         && let Some(dialog) = context.provider_dialog.as_mut()
     {
         match provider_dialog::pointer_action(dialog, hit, true) {
@@ -682,7 +681,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
                 if let Some((provider_id, model_id)) = provider_dialog::selected_model(dialog) {
                     *context.provider_dialog = None;
                     if let Some(settings) = context.settings_dialog.as_mut() {
-                        settings::apply_picked_new_session_model(
+                        settings::apply_picked_settings_model(
                             settings,
                             context.display_preferences,
                             &provider_id,
@@ -697,7 +696,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
                 if let Some(confirmation) = dialog.confirmation.take() {
                     *context.provider_dialog = None;
                     if let Some(settings) = context.settings_dialog.as_mut() {
-                        settings::apply_picked_new_session_model(
+                        settings::apply_picked_settings_model(
                             settings,
                             context.display_preferences,
                             "crewrouter",

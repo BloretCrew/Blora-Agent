@@ -19,10 +19,26 @@ pub(crate) static INLINE_VIDEO_MODE: std::sync::atomic::AtomicU8 =
 
 pub(crate) const SETTINGS_PAGE_COUNT: usize = 11;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
+pub(crate) const MODEL_SETTINGS_PAGE: usize = 2;
 pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
 pub(crate) const NEW_SESSION_PAGE: usize = 7;
 pub(crate) const GROUP_SETTINGS_PAGE: usize = 8;
 pub(crate) const NEW_SESSION_ROWS: usize = 4;
+/// Rows on the model page: 3 current-conversation rows, one per purpose row, one reset-all row.
+pub(crate) const MODEL_CURRENT_ROWS: usize = 3;
+pub(crate) const MODEL_RESET_ALL_ROW: usize =
+    MODEL_CURRENT_ROWS + blora_runtime::ModelPurpose::ALL.len();
+pub(crate) const MODEL_PAGE_ROWS: usize = MODEL_RESET_ALL_ROW + 1;
+
+/// Map a model-page row to its purpose, if it is a purpose row.
+pub(crate) fn model_row_purpose(row: usize) -> Option<blora_runtime::ModelPurpose> {
+    if row < MODEL_CURRENT_ROWS || row >= MODEL_RESET_ALL_ROW {
+        return None;
+    }
+    blora_runtime::ModelPurpose::ALL
+        .get(row - MODEL_CURRENT_ROWS)
+        .copied()
+}
 
 /// Visual grouping used by the settings sidebar and narrow-screen tab strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,9 +92,9 @@ pub(crate) const SETTINGS_PAGES: [SettingsPageMeta; SETTINGS_PAGE_COUNT] = [
         index: 2,
         group: SettingsGroup::Model,
         icon: "◇",
-        title: "模型与内核",
+        title: "模型",
         short_title: "模型",
-        subtitle: "当前供应商、模型与上下文窗口",
+        subtitle: "当前会话与各功能的模型分配",
     },
     SettingsPageMeta {
         index: 3,
@@ -165,6 +181,41 @@ const NEW_SESSION_PERMISSIONS: [&str; 6] = [
     "plan",
     "bypassPermissions",
 ];
+
+/// Target of the settings-embedded model picker: either the new-conversation default or a
+/// per-purpose model row on the model page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelPickTarget {
+    NewSession,
+    Purpose(blora_runtime::ModelPurpose),
+}
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ModelRoutesEditor {
+    pub loaded: bool,
+    pub routes: blora_runtime::ModelRoutes,
+    pub picking: Option<blora_runtime::ModelPurpose>,
+}
+
+impl ModelRoutesEditor {
+    pub(crate) fn route_for(
+        &self,
+        purpose: blora_runtime::ModelPurpose,
+    ) -> Option<&blora_runtime::ModelRoute> {
+        self.routes.get(&purpose)
+    }
+
+    pub(crate) fn route_display(&self, purpose: blora_runtime::ModelPurpose) -> String {
+        match self.routes.get(&purpose) {
+            Some(route) => format!(
+                "{} / {}",
+                crate::view::pretty_route_id(&route.provider),
+                crate::view::display_model_name(&route.model, &route.provider)
+            ),
+            None => "跟随默认".to_owned(),
+        }
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct NewSessionEditor {
@@ -256,9 +307,135 @@ pub(crate) fn apply_picked_new_session_model(
     }
 }
 
-/// Clear the pending default-model pick flag (e.g. the model picker was closed with Esc).
-pub(crate) fn cancel_new_session_model_pick(settings: &mut view::SettingsDialog) {
+/// Save a model picked from the provider/model dialog into whichever settings target is
+/// waiting for it (the new-conversation default or a model-page purpose row).
+pub(crate) fn apply_picked_settings_model(
+    settings: &mut view::SettingsDialog,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    provider: &str,
+    model: &str,
+    status: &mut String,
+) {
+    match settings.picking_model_target() {
+        Some(ModelPickTarget::NewSession) => {
+            apply_picked_new_session_model(settings, preferences, provider, model, status)
+        }
+        Some(ModelPickTarget::Purpose(purpose)) => {
+            apply_picked_model_route(settings, preferences, purpose, provider, model, status)
+        }
+        None => {}
+    }
+}
+
+/// Initial provider/model shown when the embedded model picker opens for the pending target.
+pub(crate) fn settings_model_pick_initial(settings: &view::SettingsDialog) -> (String, String) {
+    match settings.picking_model_target() {
+        Some(ModelPickTarget::NewSession) => (
+            settings.new_session.provider.clone(),
+            settings.new_session.model.clone(),
+        ),
+        Some(ModelPickTarget::Purpose(purpose)) => settings
+            .model_routes
+            .route_for(purpose)
+            .map(|route| (route.provider.clone(), route.model.clone()))
+            .unwrap_or_default(),
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Clear the pending model-pick target (e.g. the picker was closed with Esc).
+pub(crate) fn cancel_settings_model_pick(settings: &mut view::SettingsDialog) {
+    settings.model_routes.picking = None;
     settings.new_session.picking_model = false;
+}
+
+fn route_display(route: &blora_runtime::ModelRoute) -> String {
+    format!(
+        "{} / {}",
+        crate::view::pretty_route_id(&route.provider),
+        crate::view::display_model_name(&route.model, &route.provider)
+    )
+}
+
+/// Save a model picked from the provider/model dialog for a model-page purpose row.
+pub(crate) fn apply_picked_model_route(
+    settings: &mut view::SettingsDialog,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    purpose: blora_runtime::ModelPurpose,
+    provider: &str,
+    model: &str,
+    status: &mut String,
+) {
+    settings.model_routes.picking = None;
+    match preferences.set_model_route(purpose, provider.trim(), model.trim()) {
+        Ok(()) => match preferences.model_routes() {
+            Ok(routes) => {
+                settings.model_routes.routes = routes;
+                settings.model_routes.loaded = true;
+            }
+            Err(error) => {
+                *status = format!("保存「{}」模型失败：{error}", purpose.label());
+                return;
+            }
+        },
+        Err(error) => {
+            *status = format!("保存「{}」模型失败：{error}", purpose.label());
+            if let Ok(routes) = preferences.model_routes() {
+                settings.model_routes.routes = routes;
+            }
+            return;
+        }
+    }
+    let saved = settings.model_routes.routes.get(&purpose);
+    *status = match saved {
+        Some(route) => format!(
+            "已为「{}」设置模型：{}",
+            purpose.label(),
+            route_display(route)
+        ),
+        None => format!("「{}」已恢复跟随默认", purpose.label()),
+    };
+}
+
+fn clear_model_route(
+    settings: &mut view::SettingsDialog,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    purpose: blora_runtime::ModelPurpose,
+    status: &mut String,
+) {
+    match preferences.set_model_route(purpose, "", "") {
+        Ok(()) => {
+            settings.model_routes.routes.remove(&purpose);
+            settings.model_routes.loaded = true;
+            *status = format!("「{}」已恢复跟随默认", purpose.label());
+        }
+        Err(error) => {
+            *status = format!("恢复「{}」默认模型失败：{error}", purpose.label());
+            if let Ok(routes) = preferences.model_routes() {
+                settings.model_routes.routes = routes;
+            }
+        }
+    }
+}
+
+fn clear_all_model_routes(
+    settings: &mut view::SettingsDialog,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) {
+    match preferences.clear_model_routes() {
+        Ok(()) => {
+            settings.model_routes.routes.clear();
+            settings.model_routes.loaded = true;
+            *status = "全部功能已恢复跟随默认模型".to_owned();
+        }
+        Err(error) => {
+            *status = format!("恢复全部默认模型失败：{error}");
+            if let Ok(routes) = preferences.model_routes() {
+                settings.model_routes.routes = routes;
+            }
+        }
+    }
 }
 
 fn display_model_text(provider: &str, model: &str) -> String {
@@ -446,12 +623,21 @@ pub(super) fn open_from_pointer(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRowAction {
+    Select,
+    Confirm,
+    Clear,
+}
+
 pub(super) enum InputOutcome {
     Stay,
     Close,
     OpenOnboarding,
     Adjust { increase: bool },
     SaveNewSession,
+    ClearModelRoute(blora_runtime::ModelPurpose),
+    ClearModelRoutes,
     Daemon(DaemonAction),
 }
 
@@ -523,6 +709,9 @@ impl InputAction {
         if dialog.page == NEW_SESSION_PAGE {
             return self.apply_new_session(dialog);
         }
+        if dialog.page == MODEL_SETTINGS_PAGE {
+            return self.apply_model_page(dialog);
+        }
         if dialog.page == CHANNELS_SETTINGS_PAGE || dialog.page == GROUP_SETTINGS_PAGE {
             return match self {
                 Self::NextPage => {
@@ -583,6 +772,68 @@ impl InputAction {
             }
             Self::Char(_) | Self::Backspace => InputOutcome::Stay,
             Self::Adjust(_) | Self::Confirm => self.activate_new_session_row(dialog),
+        }
+    }
+
+    fn apply_model_page(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        match self {
+            Self::Move(down) => {
+                dialog.move_selection(down, MODEL_PAGE_ROWS);
+                InputOutcome::Stay
+            }
+            Self::NextPage => {
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectPage(page) => {
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::Cancel | Self::Back => InputOutcome::Close,
+            Self::Char(_) | Self::Backspace => InputOutcome::Stay,
+            Self::SelectRow(row) if row >= MODEL_PAGE_ROWS => InputOutcome::Stay,
+            Self::SelectRow(row) => {
+                dialog.select_row(row, MODEL_PAGE_ROWS);
+                self.activate_model_row(dialog, ModelRowAction::Select)
+            }
+            Self::Adjust(false) => self.activate_model_row(dialog, ModelRowAction::Clear),
+            Self::Adjust(true) | Self::Confirm => {
+                self.activate_model_row(dialog, ModelRowAction::Confirm)
+            }
+        }
+    }
+
+    fn activate_model_row(
+        self,
+        dialog: &mut view::SettingsDialog,
+        action: ModelRowAction,
+    ) -> InputOutcome {
+        let row = dialog.selected;
+        if row < MODEL_CURRENT_ROWS {
+            return match action {
+                ModelRowAction::Clear => InputOutcome::Adjust { increase: false },
+                ModelRowAction::Confirm | ModelRowAction::Select => {
+                    InputOutcome::Adjust { increase: true }
+                }
+            };
+        }
+        if row == MODEL_RESET_ALL_ROW {
+            return match action {
+                ModelRowAction::Confirm => InputOutcome::ClearModelRoutes,
+                ModelRowAction::Clear | ModelRowAction::Select => InputOutcome::Stay,
+            };
+        }
+        let Some(purpose) = model_row_purpose(row) else {
+            return InputOutcome::Stay;
+        };
+        match action {
+            ModelRowAction::Clear => InputOutcome::ClearModelRoute(purpose),
+            ModelRowAction::Confirm | ModelRowAction::Select => {
+                // Open the provider/model picker dialog on top of the settings page; the chosen
+                // model is written back via `apply_picked_model_route`.
+                dialog.model_routes.picking = Some(purpose);
+                InputOutcome::Stay
+            }
         }
     }
 
@@ -1134,6 +1385,12 @@ pub(super) fn handle_input(
         InputOutcome::SaveNewSession => {
             save_new_session_editor(dialog, preferences, status);
         }
+        InputOutcome::ClearModelRoute(purpose) => {
+            clear_model_route(dialog, preferences, purpose, status);
+        }
+        InputOutcome::ClearModelRoutes => {
+            clear_all_model_routes(dialog, preferences, status);
+        }
         InputOutcome::Adjust { increase } => {
             if let Err(error) = apply_settings_row(
                 preferences,
@@ -1237,6 +1494,15 @@ pub(super) fn dispatch_input_with(
             dialog.new_session.apply_defaults(&defaults);
         }
     }
+    if let Some(dialog) = slot.as_mut()
+        && dialog.page == MODEL_SETTINGS_PAGE
+        && !dialog.model_routes.loaded
+    {
+        dialog.model_routes.loaded = true;
+        if let Ok(routes) = preferences.model_routes() {
+            dialog.model_routes.routes = routes;
+        }
+    }
     true
 }
 
@@ -1305,7 +1571,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 3,
         1 => 8,
-        2 => 3,
+        MODEL_SETTINGS_PAGE => MODEL_PAGE_ROWS,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
         crate::github_settings::PAGE => crate::github_settings::ROWS,
@@ -1818,6 +2084,131 @@ mod input_tests {
     }
 
     #[test]
+    fn model_page_sets_clears_and_clears_all_purpose_routes() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut slot = Some(view::SettingsDialog::new(MODEL_SETTINGS_PAGE));
+        let mut stack = crate::dialogs::DialogStack::default();
+        stack.activate(crate::dialogs::DialogId::Settings);
+        let mut onboarding = None;
+        let mut status = String::new();
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut permission = PermissionMode::Auto;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        macro_rules! step {
+            ($action:expr) => {{
+                assert!(dispatch_input_with(
+                    $action,
+                    Some(crate::dialogs::DialogId::Settings),
+                    &mut slot,
+                    &mut stack,
+                    &mut onboarding,
+                    &runtime,
+                    &mut Values {
+                        reduce_motion: &mut reduce_motion,
+                        message_roles: &mut message_roles,
+                        permission: &mut permission,
+                        hide_tools: &mut hide_tools,
+                        model: &mut model,
+                        provider: &mut provider,
+                    },
+                    &mut status,
+                    &mut None,
+                ));
+            }};
+        }
+        let subagent_row = MODEL_CURRENT_ROWS;
+        let status_row = MODEL_RESET_ALL_ROW + 1;
+        assert_eq!(settings_page_len(MODEL_SETTINGS_PAGE), MODEL_PAGE_ROWS);
+        assert_eq!(status_row, MODEL_PAGE_ROWS);
+
+        // First interaction lazily loads routes from the backend.
+        step!(InputAction::Move(true));
+        assert!(slot.as_ref().unwrap().model_routes.loaded);
+
+        // Enter on a purpose row requests the model picker for that purpose.
+        step!(InputAction::SelectRow(subagent_row));
+        assert_eq!(
+            slot.as_ref().unwrap().picking_model_target(),
+            Some(ModelPickTarget::Purpose(
+                blora_runtime::ModelPurpose::Subagent
+            ))
+        );
+        apply_picked_settings_model(
+            slot.as_mut().unwrap(),
+            &runtime,
+            "crewrouter",
+            "anthropic/claude-sonnet-4",
+            &mut status,
+        );
+        assert_eq!(slot.as_ref().unwrap().picking_model_target(), None);
+        let saved = runtime
+            .model_route(blora_runtime::ModelPurpose::Subagent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.provider, "crewrouter");
+        assert_eq!(saved.model, "anthropic/claude-sonnet-4");
+        assert!(status.contains("子代理"), "{status}");
+        assert_eq!(
+            slot.as_ref()
+                .unwrap()
+                .model_routes
+                .route_display(blora_runtime::ModelPurpose::Subagent),
+            "CrewRouter / anthropic/claude-sonnet-4"
+        );
+
+        // A second purpose row can be configured independently.
+        let title_row = MODEL_CURRENT_ROWS + 1;
+        step!(InputAction::SelectRow(title_row));
+        step!(InputAction::Confirm);
+        assert_eq!(
+            slot.as_ref().unwrap().picking_model_target(),
+            Some(ModelPickTarget::Purpose(blora_runtime::ModelPurpose::Title))
+        );
+        apply_picked_settings_model(
+            slot.as_mut().unwrap(),
+            &runtime,
+            "openai",
+            "gpt-4.1-mini",
+            &mut status,
+        );
+        assert_eq!(runtime.model_routes().unwrap().len(), 2);
+
+        // Left arrow clears the selected purpose back to following the default.
+        step!(InputAction::SelectRow(subagent_row));
+        step!(InputAction::Adjust(false));
+        assert!(
+            runtime
+                .model_route(blora_runtime::ModelPurpose::Subagent)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(runtime.model_routes().unwrap().len(), 1);
+        assert_eq!(
+            slot.as_ref()
+                .unwrap()
+                .model_routes
+                .route_display(blora_runtime::ModelPurpose::Subagent),
+            "跟随默认"
+        );
+
+        // The reset-all row clears every remaining route.
+        step!(InputAction::SelectRow(MODEL_RESET_ALL_ROW));
+        step!(InputAction::Confirm);
+        assert!(runtime.model_routes().unwrap().is_empty());
+        assert!(slot.as_ref().unwrap().model_routes.routes.is_empty());
+
+        // Esc cancels a pending pick without touching the stored route.
+        step!(InputAction::SelectRow(subagent_row));
+        assert!(slot.as_ref().unwrap().picking_model_target().is_some());
+        cancel_settings_model_pick(slot.as_mut().unwrap());
+        assert_eq!(slot.as_ref().unwrap().picking_model_target(), None);
+    }
+
+    #[test]
     fn local_tui_network_page_is_unavailable_without_daemon() {
         let mut dialog = view::SettingsDialog::new(crate::network_settings::PAGE);
         assert!(!dialog.daemon.available);
@@ -1905,14 +2296,22 @@ pub(super) fn apply_settings_row(
         }
         (1, 3) => {
             let next = !focus_mode();
-            appearance_prefs::save_kv(preferences, "focus_mode", if next { "true" } else { "false" })
-                .map_err(blora_types::BloraError::Other)?;
+            appearance_prefs::save_kv(
+                preferences,
+                "focus_mode",
+                if next { "true" } else { "false" },
+            )
+            .map_err(blora_types::BloraError::Other)?;
             FOCUS_MODE.store(next, Ordering::Relaxed);
         }
         (1, 4) => {
             let next = !hide_empty_sessions();
-            appearance_prefs::save_kv(preferences, "hide_empty_sessions", if next { "true" } else { "false" })
-                .map_err(blora_types::BloraError::Other)?;
+            appearance_prefs::save_kv(
+                preferences,
+                "hide_empty_sessions",
+                if next { "true" } else { "false" },
+            )
+            .map_err(blora_types::BloraError::Other)?;
             HIDE_EMPTY_SESSIONS.store(next, Ordering::Relaxed);
         }
         (1, 5) => {
@@ -1970,8 +2369,12 @@ pub(super) fn apply_settings_row(
         }
         (0, 1) => {
             let next = !*hide_tools;
-            appearance_prefs::save_kv(preferences, "hide_tools", if next { "true" } else { "false" })
-                .map_err(blora_types::BloraError::Other)?;
+            appearance_prefs::save_kv(
+                preferences,
+                "hide_tools",
+                if next { "true" } else { "false" },
+            )
+            .map_err(blora_types::BloraError::Other)?;
             *hide_tools = next;
         }
         (2, 0) => provider.clear(),
@@ -2182,13 +2585,9 @@ mod appearance_settings_tests {
 
     #[test]
     fn appearance_settings_rows_persist_and_reload() {
-        let store = std::sync::Arc::new(
-            blora_storage::SqliteStore::open_in_memory().unwrap(),
-        );
-        let runtime = blora_runtime::Runtime::from_store(
-            store,
-            blora_runtime::RuntimeConfig::legacy(),
-        );
+        let store = std::sync::Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let runtime =
+            blora_runtime::Runtime::from_store(store, blora_runtime::RuntimeConfig::legacy());
         let prefs: &dyn display_preferences::DisplayPreferencesBackend = &runtime;
         let original_palette = theme::palette();
         let original_scheme = theme::scheme();

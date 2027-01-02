@@ -22,7 +22,9 @@ mod lifecycle;
 mod roles;
 pub(crate) mod summary;
 use cancellation::child_was_cancelled;
-use roles::{child_run_options, format_agent, normalize_role, resolve_role, subagent_brief};
+use roles::{
+    child_run_options, format_agent, normalize_role, resolve_role, subagent_brief, subagent_purpose,
+};
 use summary::summarize_for_parent;
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
@@ -565,7 +567,8 @@ impl Runtime {
             &self.config.home,
             self.config.inherit_env,
         )?;
-        let child_options = child_run_options(options, &role_spec, depth);
+        let mut child_options = child_run_options(options, &role_spec, depth);
+        self.apply_purpose_route(&mut child_options, subagent_purpose(&role));
         let child_session = self.create_session(CreateSession {
             title: Some(format!("subagent:{role}")),
             workspace_path: parent.workspace_path.clone(),
@@ -992,6 +995,7 @@ impl Runtime {
             self.config.inherit_env,
         )?;
         let mut child_options = child_run_options(options, &role_spec, agent.depth);
+        self.apply_purpose_route(&mut child_options, subagent_purpose(&agent.role));
         if agent.workspace_read_only {
             child_options.read_only = true;
             child_options.auto_approve = false;
@@ -1134,6 +1138,7 @@ impl Runtime {
             self.config.inherit_env,
         )?;
         let mut child_options = child_run_options(options, &role_spec, agent.depth);
+        self.apply_purpose_route(&mut child_options, subagent_purpose(&agent.role));
         if agent.workspace_read_only {
             child_options.read_only = true;
             child_options.auto_approve = false;

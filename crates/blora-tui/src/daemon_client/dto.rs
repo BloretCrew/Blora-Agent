@@ -246,6 +246,16 @@ pub struct TuiPreferences {
     pub new_session_model: String,
     #[serde(default)]
     pub appearance: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub model_routes: std::collections::BTreeMap<String, ModelRouteDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelRouteDto {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

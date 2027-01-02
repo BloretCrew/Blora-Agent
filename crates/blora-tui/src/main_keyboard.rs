@@ -518,11 +518,10 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                 context.values.display_preferences,
             );
             if let Some(settings) = context.modal_presence.settings_dialog.as_ref()
-                && settings.new_session.picking_model
+                && settings.picking_model_target().is_some()
                 && context.modal_presence.provider_dialog.is_none()
             {
-                let provider = settings.new_session.provider.clone();
-                let model = settings.new_session.model.clone();
+                let (provider, model) = crate::settings::settings_model_pick_initial(settings);
                 context
                     .modal_presence
                     .dialog_stack
@@ -751,7 +750,7 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
         .modal_presence
         .settings_dialog
         .as_ref()
-        .is_some_and(|settings| settings.new_session.picking_model);
+        .is_some_and(|settings| settings.picking_model_target().is_some());
     let display_preferences = context.values.display_preferences;
     use provider_dialog::KeyAction;
     match provider_dialog::key_action(dialog, code) {
@@ -759,7 +758,7 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
         KeyAction::Close => {
             *context.modal_presence.provider_dialog = None;
             if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
-                settings::cancel_new_session_model_pick(settings);
+                settings::cancel_settings_model_pick(settings);
             }
         }
         KeyAction::CancelConfirmation => {
@@ -778,7 +777,7 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 if let Some((provider_id, model_id)) = picked {
                     *context.modal_presence.provider_dialog = None;
                     if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
-                        settings::apply_picked_new_session_model(
+                        settings::apply_picked_settings_model(
                             settings,
                             display_preferences,
                             &provider_id,
@@ -819,7 +818,7 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 if let Some((provider_id, model_id)) = provider_dialog::selected_model(dialog) {
                     *context.modal_presence.provider_dialog = None;
                     if let Some(settings) = context.modal_presence.settings_dialog.as_mut() {
-                        settings::apply_picked_new_session_model(
+                        settings::apply_picked_settings_model(
                             settings,
                             display_preferences,
                             &provider_id,

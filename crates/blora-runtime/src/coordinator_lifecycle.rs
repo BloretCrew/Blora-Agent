@@ -35,6 +35,8 @@ pub(super) struct RunLifecycleRequest<'a> {
     pub(super) exec_root: &'a str,
     /// True when reusing a paused run: skip `run.created` and title generation.
     pub(super) resume: bool,
+    /// The run options of the main run; used to resolve purpose-routed auxiliary models.
+    pub(super) options: &'a RunOptions,
 }
 
 pub(super) enum RunGate {
@@ -151,6 +153,22 @@ impl Runtime {
             ChatMessage::text("system", system),
             ChatMessage::text("user", format!("Subagent report:\n{review}")),
         ];
+        // The direct decision call shares the TurnLimit route with the limit_review subagent.
+        let mut routed_options = options.clone();
+        self.apply_purpose_route(&mut routed_options, crate::ModelPurpose::TurnLimit);
+        let routed = (routed_options.model != model || routed_options.provider != options.provider)
+            .then(|| {
+                let route_provider = if routed_options.provider.trim().is_empty() {
+                    options.provider.clone()
+                } else {
+                    routed_options.provider.clone()
+                };
+                routed_options.provider = route_provider;
+                self.provider_chain(&routed_options, &routed_options.provider)
+                    .ok()
+                    .filter(|chain| !chain.is_empty())
+            })
+            .flatten();
         let request = match self.completion_request(
             session_id,
             model.to_owned(),
@@ -164,16 +182,36 @@ impl Runtime {
             }
             Err(error) => return Err(error),
         };
-        let response = self.call_with_retry(
-            session_id,
-            run_id,
-            turn_id,
-            providers,
-            provider_index,
-            model,
-            &request,
-            cancel,
-        );
+        let response = match routed {
+            Some(chain) => {
+                let mut chain_index = 0usize;
+                let mut routed_request = request;
+                if !routed_options.model.trim().is_empty() {
+                    routed_request.model = routed_options.model.clone();
+                }
+                let routed_model = routed_request.model.clone();
+                self.call_with_retry(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &chain,
+                    &mut chain_index,
+                    &routed_model,
+                    &routed_request,
+                    cancel,
+                )
+            }
+            _ => self.call_with_retry(
+                session_id,
+                run_id,
+                turn_id,
+                providers,
+                provider_index,
+                model,
+                &request,
+                cancel,
+            ),
+        };
         let (completion, streamed, _) = match response {
             Ok(response) => response,
             Err(BloraError::Cancelled) if cancel.is_cancelled() => {
@@ -343,6 +381,7 @@ impl Runtime {
             title_prompt,
             exec_root,
             resume,
+            options,
         } = request;
         let turn_id = TurnId::generate();
         let wall_started = std::time::Instant::now();
@@ -389,6 +428,7 @@ impl Runtime {
             model,
             title_prompt,
             cancel,
+            Some(options),
         )?;
         let environment = EnvSnapshot::capture_with_options(
             exec_root,
@@ -420,7 +460,7 @@ impl Runtime {
         Err(BloraError::Other(turn_policy::DOOM_LOOP_ERROR.to_owned()))
     }
 
-    pub(super) fn maybe_generate_run_title(
+    pub(crate) fn maybe_generate_run_title(
         &self,
         session_id: &SessionId,
         projection: &SessionProjection,
@@ -429,11 +469,39 @@ impl Runtime {
         model: &str,
         prompt: &str,
         cancel: &CancelToken,
+        options: Option<&RunOptions>,
     ) -> Result<()> {
         if !enabled || !self.session_needs_title(session_id, projection)? {
             return Ok(());
         }
-        let title = generate_session_title(provider, model, prompt, cancel)
+        // A configured Title route runs with its own provider/model; otherwise inherit the
+        // main run route. A route whose provider cannot be built falls back to the main run.
+        let routed = {
+            let mut routed_options = RunOptions {
+                passport_user_token: options
+                    .as_ref()
+                    .and_then(|options| options.passport_user_token.clone()),
+                ..RunOptions::default()
+            };
+            self.apply_purpose_route(&mut routed_options, crate::ModelPurpose::Title);
+            if routed_options.model.trim().is_empty() {
+                None
+            } else {
+                self.provider_chain(&routed_options, &routed_options.provider)
+                    .ok()
+                    .and_then(|chain| {
+                        chain
+                            .into_iter()
+                            .next()
+                            .map(|provider| (provider, routed_options.model.clone()))
+                    })
+            }
+        };
+        let (provider_ref, model_ref): (&dyn Provider, &str) = match routed.as_ref() {
+            Some((provider, routed_model)) => (provider.as_ref(), routed_model.as_str()),
+            None => (provider, model),
+        };
+        let title = generate_session_title(provider_ref, model_ref, prompt, cancel)
             .ok()
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| derive_session_title(prompt));

@@ -865,7 +865,7 @@ pub(super) fn models_for_provider(id: &str) -> Vec<view::ModelOption> {
     }
 }
 
-pub(super) fn open_provider_dialog(
+pub(crate) fn open_provider_dialog(
     provider_override: &str,
     model_override: &str,
     logged_in: bool,

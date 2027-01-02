@@ -218,14 +218,35 @@ impl Runtime {
             .unwrap_or_default();
         let safe_request = shadow_text(user_request, 600);
         let safe_arguments = shadow_arguments(arguments);
-        let requested = if options.provider.is_empty() {
-            projection.provider.as_deref().unwrap_or_default()
+        // A configured Review route overrides the run's provider/model for the evaluator; if
+        // the routed provider cannot be built, keep the run's own provider/model.
+        let mut review_options = options.clone();
+        self.apply_purpose_route(&mut review_options, crate::ModelPurpose::Review);
+        let review_requested = if review_options.provider.is_empty() {
+            projection
+                .provider
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned()
         } else {
-            &options.provider
+            review_options.provider.clone()
         };
-        let Ok(providers) = self.provider_chain(options, requested) else {
-            return;
+        let review_chain = self.provider_chain(&review_options, &review_requested);
+        let (review_options, providers) = match review_chain {
+            Ok(chain) if !chain.is_empty() => (review_options, chain),
+            _ => {
+                let requested = if options.provider.is_empty() {
+                    projection.provider.as_deref().unwrap_or_default()
+                } else {
+                    &options.provider
+                };
+                let Ok(providers) = self.provider_chain(options, requested) else {
+                    return;
+                };
+                (options.clone(), providers)
+            }
         };
+        let options = &review_options;
         let Some(provider) = providers.into_iter().next() else {
             return;
         };
@@ -341,16 +362,38 @@ impl Runtime {
         {
             return None;
         }
-        let requested = if options.provider.is_empty() {
-            projection.provider.as_deref().unwrap_or_default()
-        } else {
-            &options.provider
+        let mut review_options = options.clone();
+        self.apply_purpose_route(&mut review_options, crate::ModelPurpose::Review);
+        let review_provider = {
+            let requested = if review_options.provider.is_empty() {
+                projection
+                    .provider
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                review_options.provider.clone()
+            };
+            self.provider_chain(&review_options, &requested)
+                .ok()
+                .and_then(|chain| chain.into_iter().next())
         };
-        let provider = self
-            .provider_chain(options, requested)
-            .ok()?
-            .into_iter()
-            .next()?;
+        let (options, provider) = match review_provider {
+            Some(provider) => (&review_options, provider),
+            None => {
+                let requested = if options.provider.is_empty() {
+                    projection.provider.as_deref().unwrap_or_default()
+                } else {
+                    &options.provider
+                };
+                let provider = self
+                    .provider_chain(options, requested)
+                    .ok()?
+                    .into_iter()
+                    .next()?;
+                (options, provider)
+            }
+        };
         let model = config::resolve_run_model(
             options,
             &projection,

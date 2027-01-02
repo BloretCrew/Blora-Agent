@@ -2430,8 +2430,8 @@ pub(crate) struct DrainResult {
     pub projection_resync_required: bool,
 }
 
-/// Open the provider/model picker dialog above the settings page when the "new conversation
-/// default model" row asked for it.
+/// Open the provider/model picker dialog above the settings page when a settings row (the
+/// new-conversation default model or a model-page purpose row) asked for it.
 fn open_new_session_model_picker<'scope>(
     settings_dialog: Option<&crate::view::SettingsDialog>,
     provider_dialog: &mut Option<crate::view::ProviderDialog>,
@@ -2443,11 +2443,13 @@ fn open_new_session_model_picker<'scope>(
     let Some(settings) = settings_dialog else {
         return;
     };
-    if !settings.new_session.picking_model || provider_dialog.is_some() {
+    let Some(_target) = settings.picking_model_target() else {
+        return;
+    };
+    if provider_dialog.is_some() {
         return;
     }
-    let provider = settings.new_session.provider.clone();
-    let model = settings.new_session.model.clone();
+    let (provider, model) = crate::settings::settings_model_pick_initial(settings);
     dialog_stack.activate(crate::dialogs::DialogId::Provider);
     *provider_dialog = Some(crate::provider_dialog::open_provider_dialog(
         &provider, &model, logged_in,
@@ -3782,7 +3784,7 @@ impl Ui {
                 let pick_target = dialogs
                     .settings_dialog
                     .as_ref()
-                    .is_some_and(|settings| settings.new_session.picking_model);
+                    .is_some_and(|settings| settings.picking_model_target().is_some());
                 let display_preferences = dialogs.display_preferences;
                 if let Some(code) = key_for_dialog {
                     match crate::provider_dialog::key_action(dialog, code) {
@@ -3790,7 +3792,7 @@ impl Ui {
                         crate::provider_dialog::KeyAction::Close => {
                             *dialogs.provider_dialog = None;
                             if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                crate::settings::cancel_new_session_model_pick(settings);
+                                crate::settings::cancel_settings_model_pick(settings);
                             }
                         }
                         crate::provider_dialog::KeyAction::CancelConfirmation => {
@@ -3814,7 +3816,7 @@ impl Ui {
                                 {
                                     *dialogs.provider_dialog = None;
                                     if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                        crate::settings::apply_picked_new_session_model(
+                                        crate::settings::apply_picked_settings_model(
                                             settings,
                                             display_preferences,
                                             &provider_id,
@@ -3860,7 +3862,7 @@ impl Ui {
                             if pick_target {
                                 *dialogs.provider_dialog = None;
                                 if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                    crate::settings::apply_picked_new_session_model(
+                                    crate::settings::apply_picked_settings_model(
                                         settings,
                                         display_preferences,
                                         "crewrouter",
@@ -3916,7 +3918,7 @@ impl Ui {
                                 if let Some((provider_id, model_id)) = picked {
                                     *dialogs.provider_dialog = None;
                                     if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                        crate::settings::apply_picked_new_session_model(
+                                        crate::settings::apply_picked_settings_model(
                                             settings,
                                             display_preferences,
                                             &provider_id,
@@ -4015,7 +4017,7 @@ impl Ui {
                                 {
                                     *dialogs.provider_dialog = None;
                                     if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                        crate::settings::apply_picked_new_session_model(
+                                        crate::settings::apply_picked_settings_model(
                                             settings,
                                             display_preferences,
                                             &provider_id,
@@ -4036,7 +4038,7 @@ impl Ui {
                             *dialogs.provider_dialog = None;
                             if pick_target {
                                 if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                    crate::settings::apply_picked_new_session_model(
+                                    crate::settings::apply_picked_settings_model(
                                         settings,
                                         display_preferences,
                                         "crewrouter",
@@ -4071,7 +4073,7 @@ impl Ui {
                                 {
                                     *dialogs.provider_dialog = None;
                                     if let Some(settings) = dialogs.settings_dialog.as_mut() {
-                                        crate::settings::apply_picked_new_session_model(
+                                        crate::settings::apply_picked_settings_model(
                                             settings,
                                             display_preferences,
                                             &provider_id,

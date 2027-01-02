@@ -57,6 +57,7 @@ pub(crate) enum Control {
         armed: bool,
     },
     Info,
+    Picker,
 }
 
 #[derive(Clone, Debug)]
@@ -211,7 +212,7 @@ fn build_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     match dialog.page {
         0 => general_page(model),
         1 => appearance_page(model),
-        2 => model_page(model),
+        2 => model_page(model, dialog),
         settings::SETTINGS_DAEMON_PAGE => daemon_page(model, dialog),
         web_settings::PAGE => web_page(model, dialog),
         network_settings::PAGE => network_page(model, dialog),
@@ -520,7 +521,7 @@ fn appearance_page(model: &FrameModel<'_>) -> PageContent {
     )
 }
 
-fn model_page(model: &FrameModel<'_>) -> PageContent {
+fn model_page(model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
     let context_label = match blora_catalog::context_limit(model.model) {
         Some(limit) if limit > 0 => format!("{}K", limit / 1000),
         _ => "自动".to_owned(),
@@ -545,15 +546,55 @@ fn model_page(model: &FrameModel<'_>) -> PageContent {
     } else {
         Control::Reset
     };
-    PageContent::new(
-        None,
-        vec![
-            Item::Section("当前会话"),
-            Item::Row(RowModel::new(0, "供应商", provider, provider_control)),
-            Item::Row(RowModel::new(1, "模型", model_name, model_control)),
-            Item::Row(RowModel::new(2, "上下文窗口", context_label, Control::Info)),
-        ],
-    )
+    let mut items = vec![
+        Item::Section("当前会话"),
+        Item::Row(RowModel::new(0, "供应商", provider, provider_control)),
+        Item::Row(RowModel::new(1, "模型", model_name, model_control)),
+        Item::Row(RowModel::new(2, "上下文窗口", context_label, Control::Info)),
+        Item::Section("功能模型"),
+    ];
+    for (offset, purpose) in blora_runtime::ModelPurpose::ALL.into_iter().enumerate() {
+        let row = settings::MODEL_CURRENT_ROWS + offset;
+        let label = if purpose == blora_runtime::ModelPurpose::Suggest {
+            format!("{}（待实现）", purpose.label())
+        } else {
+            purpose.label().to_owned()
+        };
+        let control = if purpose == blora_runtime::ModelPurpose::Suggest {
+            Control::Info
+        } else {
+            Control::Picker
+        };
+        items.push(Item::Row(RowModel::new(
+            row,
+            label,
+            dialog.model_routes.route_display(purpose),
+            control,
+        )));
+    }
+    let any_configured = !dialog.model_routes.routes.is_empty();
+    items.push(Item::Row(RowModel::new(
+        settings::MODEL_RESET_ALL_ROW,
+        "全部恢复跟随默认",
+        if any_configured {
+            "Enter 清除".to_owned()
+        } else {
+            "无自定义".to_owned()
+        },
+        if any_configured {
+            Control::Action {
+                label: "清除".to_owned(),
+                danger: false,
+                armed: false,
+            }
+        } else {
+            Control::Info
+        },
+    )));
+    items.push(Item::Note(
+        "未配置的功能跟随当前会话默认模型；群聊唤醒判定仍优先使用群/渠道级配置。".to_owned(),
+    ));
+    PageContent::new(None, items)
 }
 
 fn daemon_page(_model: &FrameModel<'_>, dialog: &SettingsDialog) -> PageContent {
@@ -1814,6 +1855,15 @@ fn build_control_spans(row: &RowModel, width: u16, theme: &Theme) -> Vec<Span<'s
             let shown = ellipsize(&row.value, usize::from(width));
             spans.push(Span::styled(shown, value_style(&row.value, theme)));
         }
+        Control::Picker => {
+            let arrow = theme.fg(theme.accent);
+            let remaining = usize::from(width).saturating_sub(4);
+            spans.push(Span::styled(
+                ellipsize(&row.value, remaining.max(1)),
+                value_style(&row.value, theme),
+            ));
+            spans.push(Span::styled("  ›", arrow));
+        }
     }
     spans
 }
@@ -2064,7 +2114,7 @@ mod tests {
             "◈ 通用",
             "◐ 外观",
             "✦ 新对话默认",
-            "◇ 模型与内核",
+            "◇ 模型",
             "⌁ 联网访问",
             "⚙ Daemon",
             "⇄ 远程访问",
@@ -2096,6 +2146,48 @@ mod tests {
             assert!(!text.contains(removed), "unexpected {removed}: {text}");
         }
         assert!(text.contains("●━") || text.contains("━○"), "{text}");
+    }
+
+    #[test]
+    fn model_page_renders_current_session_and_purpose_routes() {
+        let mut dialog = SettingsDialog::new(2);
+        dialog.model_routes.loaded = true;
+        dialog.model_routes.routes.insert(
+            blora_runtime::ModelPurpose::Subagent,
+            blora_runtime::ModelRoute {
+                provider: "crewrouter".to_owned(),
+                model: "anthropic/claude-sonnet-4".to_owned(),
+            },
+        );
+        let (text, hits) = render_page(&dialog, 110, 40, false);
+        for needle in [
+            "模型",
+            "当前会话",
+            "功能模型",
+            "子代理",
+            "自动标题",
+            "上下文压缩",
+            "完成度复查",
+            "权限复核",
+            "轮次上限审查",
+            "Git 提交信息",
+            "群聊唤醒判定",
+            "输入建议",
+            "跟随默认",
+            "CrewRouter",
+            "全部恢复跟随默认",
+        ] {
+            assert!(text.contains(needle), "missing {needle}: {text}");
+        }
+        assert_eq!(hits.settings_rows.len(), settings::MODEL_PAGE_ROWS);
+        let subagent_row = settings::MODEL_CURRENT_ROWS;
+        assert_eq!(
+            hits.hit(
+                hits.settings_rows[subagent_row].0.x,
+                hits.settings_rows[subagent_row].0.y
+            ),
+            Some(Hit::SettingsRow(subagent_row))
+        );
     }
 
     #[test]

@@ -63,6 +63,16 @@ fn child_tool_denylist(depth: u32, role_spec: &RoleSpec) -> BTreeSet<String> {
     denied
 }
 
+/// Purpose used by a subagent role: the turn-limit reviewer has its own route, every other
+/// role (including workflow/team workers) shares the subagent route.
+pub(crate) fn subagent_purpose(role: &str) -> crate::ModelPurpose {
+    if role == "limit_review" {
+        crate::ModelPurpose::TurnLimit
+    } else {
+        crate::ModelPurpose::Subagent
+    }
+}
+
 pub(super) fn child_run_options(
     parent: &RunOptions,
     role_spec: &RoleSpec,

@@ -244,6 +244,7 @@ impl Runtime {
         {
             review_options.model.clone_from(model);
         }
+        self.apply_purpose_route(&mut review_options, crate::ModelPurpose::Recap);
         let options = &review_options;
         let packet = self.build_recap_packet(session_id, run_id)?;
         let packet = match options.passport_user_token.as_deref() {

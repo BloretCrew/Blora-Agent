@@ -170,7 +170,28 @@ pub(super) fn compact_if_needed(
     if !budget.should_compact(effective_tokens) {
         return Ok(CompactionResult::NotNeeded(messages));
     }
-    match runtime.compact_with(session_id, Some((provider, model)), cancel, "auto") {
+    // A configured Compact route runs the summary with its own provider/model; if the route
+    // cannot be built, fall back to the main run provider/model.
+    let mut routed_options = RunOptions::default();
+    runtime.apply_purpose_route(&mut routed_options, crate::ModelPurpose::Compact);
+    let routed = match runtime.provider_chain(&routed_options, &routed_options.provider) {
+        Ok(chain) => chain
+            .into_iter()
+            .next()
+            .filter(|_| !routed_options.model.trim().is_empty())
+            .map(|provider| (provider, routed_options.model.clone())),
+        Err(_) => None,
+    };
+    let (compact_provider, compact_model): (&dyn Provider, &str) = match routed.as_ref() {
+        Some((provider, routed_model)) => (provider.as_ref(), routed_model.as_str()),
+        None => (provider, model),
+    };
+    match runtime.compact_with(
+        session_id,
+        Some((compact_provider, compact_model)),
+        cancel,
+        "auto",
+    ) {
         Ok(_) => {
             *events = runtime.store.load_events(session_id)?;
             compile_after_compaction(

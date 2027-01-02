@@ -119,6 +119,9 @@ impl Runtime {
         context: &str,
         options: &RunOptions,
     ) -> Result<String> {
+        let mut routed_options = options.clone();
+        self.apply_purpose_route(&mut routed_options, crate::ModelPurpose::GitCommit);
+        let options = &routed_options;
         let providers = self.provider_chain(options, &options.provider)?;
         let provider = &providers[0];
         let model = config::resolve_run_model(

@@ -664,6 +664,7 @@ pub struct SettingsDialog {
     pub daemon_confirm: Option<usize>,
     pub channels: crate::channels_wizard::ChannelsState,
     pub(crate) new_session: crate::settings::NewSessionEditor,
+    pub(crate) model_routes: crate::settings::ModelRoutesEditor,
     pub update_page: crate::update_settings::UpdatePageState,
 }
 
@@ -690,8 +691,20 @@ impl SettingsDialog {
             daemon_confirm: None,
             channels: crate::channels_wizard::ChannelsState::new(),
             new_session: Default::default(),
+            model_routes: Default::default(),
             update_page: Default::default(),
         }
+    }
+
+    /// Target of the embedded model picker dialog, if one was requested.
+    pub fn picking_model_target(&self) -> Option<crate::settings::ModelPickTarget> {
+        if let Some(purpose) = self.model_routes.picking {
+            return Some(crate::settings::ModelPickTarget::Purpose(purpose));
+        }
+        if self.new_session.picking_model {
+            return Some(crate::settings::ModelPickTarget::NewSession);
+        }
+        None
     }
 
     /// Settings opened from a daemon-attached TUI can manage the running daemon.
