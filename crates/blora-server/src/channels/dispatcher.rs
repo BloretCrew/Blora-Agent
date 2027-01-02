@@ -932,6 +932,40 @@ fn group_blocked_reason(
     None
 }
 
+/// Strip media placeholders such as `[图片: ...]`, `[表情 538]` and URLs to
+/// see whether a group message carries actual text. Stickers and image-only
+/// messages should not drive proactive wake decisions on their own.
+fn message_has_substantive_text(text: &str) -> bool {
+    let mut cleaned = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        cleaned.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find(']') else {
+            rest = "";
+            break;
+        };
+        rest = &rest[open + close + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
+        .split_whitespace()
+        .filter(|token| !token.starts_with("http://") && !token.starts_with("https://"))
+        .flat_map(str::chars)
+        .any(char::is_alphanumeric)
+}
+
+fn record_has_substantive_text(record: &GroupMessageRecord) -> bool {
+    message_has_substantive_text(&record.content)
+}
+
+fn text_is_sticker(text: &str) -> bool {
+    text.contains("[动画表情]") || text.contains("[表情")
+}
+
+fn record_is_sticker(record: &GroupMessageRecord) -> bool {
+    text_is_sticker(&record.content)
+}
+
 async fn handle_group_observed(
     app_state: &crate::AppState,
     mgr: &Arc<ChannelManager>,
@@ -985,9 +1019,10 @@ async fn handle_group_observed(
         return;
     }
 
+    let substantive_text = message_has_substantive_text(&msg.text);
     let activity_key = format!("{}|{}", cfg.id, msg.chat_id);
     let now = Instant::now();
-    let activity_count = {
+    let activity_count = if substantive_text {
         let queue = pipeline.activity.entry(activity_key.clone()).or_default();
         queue.push_back(now);
         while queue.front().is_some_and(|t| {
@@ -996,6 +1031,12 @@ async fn handle_group_observed(
             queue.pop_front();
         }
         queue.len()
+    } else {
+        pipeline
+            .activity
+            .get(&activity_key)
+            .map(|queue| queue.len())
+            .unwrap_or(0)
     };
 
     if let Some(reason) = group_blocked_reason(mgr, &group, &msg.chat_id) {
@@ -1027,10 +1068,10 @@ async fn handle_group_observed(
             triggers.push(format!("alias:{alias}"));
         }
     }
-    if activity_count >= GROUP_ACTIVITY_THRESHOLD {
+    if substantive_text && activity_count >= GROUP_ACTIVITY_THRESHOLD {
         triggers.push(format!("activity:{activity_count}"));
     }
-    if group.wake_sample_probability > 0.0 {
+    if substantive_text && group.wake_sample_probability > 0.0 {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -1319,10 +1360,28 @@ async fn run_patrol(
         let channel_id = group.channel_id.clone();
         let group_id = group.group_id.clone();
         let has_unseen = tokio::task::spawn_blocking(move || {
-            runtime
-                .unseen_group_messages(&channel_id, &group_id, 1)
-                .map(|rows| !rows.is_empty())
-                .unwrap_or(false)
+            let Ok(rows) = runtime.unseen_group_messages(&channel_id, &group_id, 100) else {
+                return false;
+            };
+            if rows.iter().any(record_has_substantive_text) {
+                return true;
+            }
+            // Sticker/emoji-only batches do not need a patrol wake; consume
+            // them so they don't keep re-triggering checks. Other media-only
+            // messages stay unread so an image plus a follow-up question in
+            // the next message can still be delivered together.
+            if !rows.is_empty()
+                && rows.iter().all(record_is_sticker)
+                && let Some(seq) = rows.iter().map(|record| record.seq).max()
+            {
+                let _ = runtime.mark_group_messages_consumed(
+                    &channel_id,
+                    &group_id,
+                    seq,
+                    chrono::Utc::now(),
+                );
+            }
+            false
         })
         .await
         .ok()
@@ -1541,7 +1600,7 @@ fn proactive_prompt(
             platform: cfg.platform.clone(),
             chat_type: "group".to_owned(),
             guide: Some(format!(
-                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。上方 <group-timeline> 包含群内近期完整上下文（含各位成员的昵称、openid、消息与引用关系；[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息）。你可以回应时间线中任何一位成员的消息：需要发言时调用 im_send 工具（@某人写 <@其openid>，引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，没有合适话题时只输出 [SILENT]。群名：{}。",
+                "这是定时巡场（每 {} 秒检查一次未读群消息，没有特定触发人，不要把它当成某位群成员的发言）。上方 <group-timeline> 包含群内近期完整上下文（含各位成员的昵称、openid、消息与引用关系；[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息）。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有出现明确的文字问题、有人点名参与或真正值得加入的讨论时才发言。需要发言时调用 im_send 工具（@某人写 <@其openid>，引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，没有合适话题时只输出 [SILENT]。群名：{}。",
                 group.patrol_interval_secs,
                 msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
             )),
@@ -1571,7 +1630,7 @@ fn proactive_prompt(
         platform: cfg.platform.clone(),
         chat_type: "group".to_owned(),
         guide: Some(format!(
-            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 包含群内近期完整上下文：带 [trigger] 标记的行是本轮触发消息，其他行是各位群成员之前的聊天记录，[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息。你可以回应时间线中任何成员的消息（不限于触发者）：需要发言时调用 im_send 工具（用 <@{id}> 可 @ 该成员；引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
+            "本条消息由群成员「{sender_name}」（openid: {id}）触发主动唤醒（触发原因：{trigger}；群模式：{mode}）。<group-timeline> 包含群内近期完整上下文：带 [trigger] 标记的行是本轮触发消息，其他行是各位群成员之前的聊天记录，[reply_to: 昵称「原文」] 表示该消息引用/回复了哪条消息。表情包、动画表情、纯表情或无文字的图片通常只是互动装饰，不要主动回应，也不要逐条评论图片；只有明确的文字问题或真正值得加入的讨论才发言。你可以回应时间线中任何成员的消息（不限于触发者）：需要发言时调用 im_send 工具（用 <@{id}> 可 @ 该成员；引用某条消息可把该消息的 message_id 填进 reply_to_message_id）或直接输出回复，不需要时只输出 [SILENT]。群名：{chat}。",
             id = msg.user_id,
             mode = group.group_mode_label(),
             chat = msg.chat_name.as_deref().unwrap_or(&msg.chat_id),
@@ -2301,6 +2360,7 @@ fn collect_run_attachments(
     trigger_message_id: Option<&str>,
     msg: &InboundMessage,
     is_group: bool,
+    proactive: bool,
 ) -> Vec<SelectedRunAttachment> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
@@ -2321,6 +2381,12 @@ fn collect_run_attachments(
                 .collect(),
         };
         for record in candidates {
+            // Proactive runs should not automatically react to sticker-only
+            // messages; explicit mentions or a sticker accompanied by a real
+            // question can still deliver it.
+            if proactive && record_is_sticker(record) && !record_has_substantive_text(record) {
+                continue;
+            }
             for reference in super::media::parse_local_attachments(&record.attachments) {
                 push_run_attachment(
                     &mut selected,
@@ -2332,9 +2398,11 @@ fn collect_run_attachments(
             }
         }
     }
-    for attachment in &msg.attachments {
-        if let Some(reference) = attachment.local.clone() {
-            push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference, None);
+    if !(proactive && text_is_sticker(&msg.text) && !message_has_substantive_text(&msg.text)) {
+        for attachment in &msg.attachments {
+            if let Some(reference) = attachment.local.clone() {
+                push_run_attachment(&mut selected, &mut seen, &mut total_bytes, reference, None);
+            }
         }
     }
     selected
@@ -2724,7 +2792,7 @@ async fn start_run_for_session(
     let timeline_block =
         format_group_timeline_with_lookup(&filtered, &lookup_records, trigger_message_id);
     let selected_attachments =
-        collect_run_attachments(&filtered, trigger_message_id, msg, is_group);
+        collect_run_attachments(&filtered, trigger_message_id, msg, is_group, proactive);
     let attachment_map = format_run_attachment_map(&selected_attachments);
     let run_attachments: Vec<blora_content::AttachmentRef> = selected_attachments
         .into_iter()
@@ -3570,7 +3638,7 @@ mod tests {
                 local: Some(reference.clone()),
             }],
         };
-        let run = collect_run_attachments(&[record], Some("m1"), &msg, true);
+        let run = collect_run_attachments(&[record], Some("m1"), &msg, true, false);
         assert_eq!(
             run.into_iter()
                 .map(|item| item.reference)
@@ -3649,7 +3717,7 @@ mod tests {
         // The newest image failed to download, so a patrol run must not attach
         // the old image from the timeline to answer the newest question.
         let patrol_run =
-            collect_run_attachments(&[old.clone(), newest.clone()], None, &patrol, true);
+            collect_run_attachments(&[old.clone(), newest.clone()], None, &patrol, true, true);
         assert!(patrol_run.is_empty());
 
         // A triggered run only carries the trigger message's own attachment.
@@ -3660,6 +3728,7 @@ mod tests {
             Some("m_old"),
             &triggered_msg,
             true,
+            false,
         );
         assert_eq!(
             triggered_run
@@ -3671,7 +3740,7 @@ mod tests {
 
         // Patrol attaches unread image messages and maps them back to the source message.
         newest.attachments = serde_json::to_string(&vec![new_ref.clone()]).unwrap();
-        let patrol_run = collect_run_attachments(&[old, newest], None, &patrol, true);
+        let patrol_run = collect_run_attachments(&[old, newest], None, &patrol, true, true);
         assert_eq!(
             patrol_run
                 .iter()
@@ -3682,6 +3751,123 @@ mod tests {
         let map = format_run_attachment_map(&patrol_run);
         assert!(map.contains("message_id: m_new"), "{map}");
         assert!(!map.contains("message_id: m_old"), "{map}");
+    }
+
+    #[test]
+    fn media_placeholders_are_not_substantive_text() {
+        assert!(!message_has_substantive_text(
+            "[图片: [动画表情]] https://multimedia.nt.qq.com.cn/download?fileid=1"
+        ));
+        assert!(!message_has_substantive_text("[表情 538]"));
+        assert!(!message_has_substantive_text(
+            "[图片: [图片]] https://multimedia.nt.qq.com.cn/download?fileid=2"
+        ));
+        assert!(message_has_substantive_text(
+            "[图片: [图片]] https://multimedia.nt.qq.com.cn/download?fileid=2 这是什么"
+        ));
+        assert!(message_has_substantive_text("现在哪里0点"));
+    }
+
+    #[test]
+    fn stickers_are_not_attached_to_proactive_runs() {
+        let now = chrono::Utc::now();
+        let gif_ref = blora_content::AttachmentRef {
+            id: "att_sticker".to_owned(),
+            kind: "image".to_owned(),
+            mime: "image/gif".to_owned(),
+            name: Some("sticker.gif".to_owned()),
+            path: ".blora/attachments/im/sticker.gif".to_owned(),
+            sha256: "sticker".to_owned(),
+            bytes: 3,
+            width: Some(100),
+            height: Some(100),
+        };
+        let mut sticker = GroupMessageRecord {
+            seq: 1,
+            id: "gm-sticker".to_owned(),
+            channel_id: "snowluma-main".to_owned(),
+            group_id: "G1".to_owned(),
+            message_id: "m_sticker".to_owned(),
+            timestamp: now,
+            sender_id: "u1".to_owned(),
+            sender_name: Some("小明".to_owned()),
+            sender_role: Some("member".to_owned()),
+            content: "[图片: [动画表情]] https://example.com/sticker.gif".to_owned(),
+            mentions: Vec::new(),
+            reply_to_message_id: None,
+            attachments: serde_json::to_string(&vec![gif_ref.clone()]).unwrap(),
+            mentioned_bot: false,
+            consumed_at: None,
+            created_at: now,
+        };
+        let patrol = InboundMessage {
+            channel_id: "snowluma-main".to_owned(),
+            platform: "snowluma".to_owned(),
+            chat_id: "G1".to_owned(),
+            chat_type: ChatType::Group,
+            thread_id: None,
+            user_id: "system:patrol".to_owned(),
+            user_name: Some("定时巡场".to_owned()),
+            message_id: String::new(),
+            text: String::new(),
+            reply_to_message_id: None,
+            mentioned_bot: false,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
+            attachments: Vec::new(),
+        };
+        assert!(collect_run_attachments(&[sticker.clone()], None, &patrol, true, true).is_empty());
+        let trigger_msg = InboundMessage {
+            message_id: "m_sticker".to_owned(),
+            user_id: "u1".to_owned(),
+            ..patrol.clone()
+        };
+        assert!(
+            collect_run_attachments(
+                &[sticker.clone()],
+                Some("m_sticker"),
+                &trigger_msg,
+                true,
+                true
+            )
+            .is_empty()
+        );
+        // Direct mention runs can still see a sticker the member addressed to the bot.
+        let direct = collect_run_attachments(
+            &[sticker.clone()],
+            Some("m_sticker"),
+            &trigger_msg,
+            true,
+            false,
+        );
+        assert_eq!(
+            direct
+                .into_iter()
+                .map(|item| item.reference)
+                .collect::<Vec<_>>(),
+            vec![gif_ref.clone()]
+        );
+
+        // A normal image that accompanies real text is still attached on patrol.
+        sticker.content = "[图片: [图片]] https://example.com/pic.png 这是什么".to_owned();
+        let png_ref = blora_content::AttachmentRef {
+            id: "att_pic".to_owned(),
+            kind: "image".to_owned(),
+            mime: "image/png".to_owned(),
+            path: ".blora/attachments/im/pic.png".to_owned(),
+            sha256: "pic".to_owned(),
+            ..gif_ref
+        };
+        sticker.attachments = serde_json::to_string(&vec![png_ref.clone()]).unwrap();
+        let patrol_run = collect_run_attachments(&[sticker], None, &patrol, true, true);
+        assert_eq!(
+            patrol_run
+                .into_iter()
+                .map(|item| item.reference)
+                .collect::<Vec<_>>(),
+            vec![png_ref]
+        );
     }
 
     #[test]
