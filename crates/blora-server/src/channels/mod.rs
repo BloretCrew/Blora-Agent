@@ -8,6 +8,8 @@ pub(crate) mod api;
 pub(crate) mod authz;
 pub(crate) mod dispatcher;
 pub(crate) mod group_bridge;
+pub(crate) mod im_recall;
+pub(crate) mod im_search;
 pub(crate) mod im_send;
 pub(crate) mod login;
 pub(crate) mod manager;

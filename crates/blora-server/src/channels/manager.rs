@@ -124,6 +124,19 @@ impl ChannelManager {
         {
             tracing::debug!(error = %error, "im_send host tool not registered (may already exist)");
         }
+        if let Err(error) = app_state.runtime.register_tool(std::sync::Arc::new(
+            super::im_recall::ImRecallTool::new(self.clone(), tokio::runtime::Handle::current()),
+        )) {
+            tracing::debug!(error = %error, "im_recall host tool not registered (may already exist)");
+        }
+        if let Err(error) = app_state.runtime.register_tool(std::sync::Arc::new(
+            super::im_search::ImSearchMessagesTool::new(self.clone()),
+        )) {
+            tracing::debug!(
+                error = %error,
+                "im_search_messages host tool not registered (may already exist)"
+            );
+        }
         {
             let mut rx_slot = self.event_rx.lock().await;
             if let Some(rx) = rx_slot.take() {

@@ -151,6 +151,7 @@ async fn update_channel(
             "wakeClassifierModel",
             "timelineRetentionDays",
             "timelineMaxMessagesPerGroup",
+            "timelineAutoPrune",
             "arkTemplateId",
         ] {
             if !obj.contains_key(key)
@@ -761,6 +762,7 @@ struct GroupChannelSettingsBody {
     wake_classifier_model: Option<String>,
     timeline_retention_days: Option<u32>,
     timeline_max_messages_per_group: Option<u32>,
+    timeline_auto_prune: Option<bool>,
     ark_template_id: Option<String>,
     group_policy: Option<String>,
 }
@@ -777,19 +779,13 @@ async fn update_group_channel_settings(
         return err_json(StatusCode::NOT_FOUND, "渠道不存在");
     };
     if let Some(days) = body.timeline_retention_days {
-        if days == 0 {
-            return err_json(StatusCode::BAD_REQUEST, "timelineRetentionDays 必须 >= 1");
-        }
         cfg.timeline_retention_days = days;
     }
     if let Some(max) = body.timeline_max_messages_per_group {
-        if max == 0 {
-            return err_json(
-                StatusCode::BAD_REQUEST,
-                "timelineMaxMessagesPerGroup 必须 >= 1",
-            );
-        }
         cfg.timeline_max_messages_per_group = max;
+    }
+    if let Some(auto_prune) = body.timeline_auto_prune {
+        cfg.timeline_auto_prune = auto_prune;
     }
     let normalize = |value: String| {
         let trimmed = value.trim();
@@ -848,6 +844,7 @@ async fn qq_status(Extension(mgr): Extension<Arc<ChannelManager>>) -> axum::resp
             "groupPolicy": info.config.group_policy,
             "timelineRetentionDays": info.config.timeline_retention_days,
             "timelineMaxMessagesPerGroup": info.config.timeline_max_messages_per_group,
+            "timelineAutoPrune": info.config.timeline_auto_prune,
             "wakeClassifierProvider": info.config.wake_classifier_provider,
             "wakeClassifierModel": info.config.wake_classifier_model,
             "arkTemplateId": info.config.ark_template_id,

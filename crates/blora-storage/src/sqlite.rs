@@ -39,9 +39,10 @@ mod value;
 pub use inbox::InboxItem;
 pub use records::{
     AgentMessageMetrics, AgentRunDurationMetrics, ArtifactRecord, CreateSession, GoalRecord,
-    GroupMessageRecord, GroupWakeLogRecord, MemoryRecord, RunRequestRecord, SessionSpan,
-    SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
-    TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+    GroupMessageRecord, GroupMessageSearch, GroupWakeLogRecord, MemoryRecord, RunRequestRecord,
+    SessionSpan, SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord,
+    TeamRecord, TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord,
+    WorkflowRunRecord,
 };
 
 pub struct SqliteStore {
@@ -64,7 +65,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 32;
+    pub const STORE_VERSION: u32 = 33;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn

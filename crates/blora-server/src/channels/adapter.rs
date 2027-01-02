@@ -83,6 +83,13 @@ pub enum ChannelEvent {
     /// Non-mentioned group message observed from a platform that supports
     /// full group message delivery (e.g. QQ `GROUP_MESSAGE_CREATE`).
     GroupObserved(InboundMessage),
+    /// A platform notice reporting that a group message was recalled.
+    MessageRecalled {
+        channel_id: String,
+        group_id: String,
+        message_id: String,
+        operator_id: Option<String>,
+    },
     ApprovalDecision {
         channel_id: String,
         approval_id: String,
@@ -283,6 +290,16 @@ pub trait ChannelAdapter: Send + Sync {
         _finalize: bool,
     ) -> BoxFuture<'a, Result<(), AdapterError>> {
         Box::pin(async { Err(AdapterError::unsupported("message editing not supported")) })
+    }
+
+    /// Recall/withdraw a message previously sent by the bot. Platforms that do
+    /// not expose a recall API keep the default unsupported error.
+    fn recall_message<'a>(
+        &'a self,
+        _target: &'a ChatTarget,
+        _message_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::unsupported("当前渠道不支持撤回消息")) })
     }
 
     fn send_typing<'a>(&'a self, _target: &'a ChatTarget, _typing: bool) -> BoxFuture<'a, ()> {

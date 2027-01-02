@@ -25,9 +25,10 @@ pub use sqlite::AgentMessageMetrics;
 pub use sqlite::InboxItem;
 pub use sqlite::{
     AgentRunDurationMetrics, ArtifactRecord, CreateSession, GoalRecord, GroupMessageRecord,
-    GroupWakeLogRecord, MemoryRecord, RunRequestRecord, SessionSpan, SessionSummary, SqliteStore,
-    TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord, TeamTaskRecord,
-    UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+    GroupMessageSearch, GroupWakeLogRecord, MemoryRecord, RunRequestRecord, SessionSpan,
+    SessionSummary, SqliteStore, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord,
+    TeamRecord, TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord,
+    WorkflowRunRecord,
 };
 pub use store::RuntimeStore;
 pub use tasks::{

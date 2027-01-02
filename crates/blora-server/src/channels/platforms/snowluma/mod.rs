@@ -198,6 +198,25 @@ impl SnowLumaShared {
                         message = value.get("message").and_then(serde_json::Value::as_str).unwrap_or(""),
                         "SnowLuma 上报机器人账号离线"
                     );
+                } else if notice_type == "group_recall" {
+                    let group_id = value.get("group_id").and_then(value_to_id);
+                    let message_id = value.get("message_id").and_then(value_to_id);
+                    let operator_id = value.get("operator_id").and_then(value_to_id);
+                    tracing::info!(
+                        channel = %self.channel_id,
+                        group_id = group_id.as_deref().unwrap_or(""),
+                        message_id = message_id.as_deref().unwrap_or(""),
+                        operator_id = operator_id.as_deref().unwrap_or(""),
+                        "SnowLuma 群消息撤回通知"
+                    );
+                    if let (Some(group_id), Some(message_id)) = (group_id, message_id) {
+                        return Some(ChannelEvent::MessageRecalled {
+                            channel_id: self.channel_id.clone(),
+                            group_id,
+                            message_id,
+                            operator_id,
+                        });
+                    }
                 } else {
                     tracing::info!(
                         channel = %self.channel_id,
@@ -1195,6 +1214,27 @@ impl ChannelAdapter for SnowLumaAdapter {
             };
             self.send_rich(&target, &text, None, &SendOptions::default(), Some(kind))
                 .await
+        })
+    }
+
+    fn recall_message<'a>(
+        &'a self,
+        _target: &'a ChatTarget,
+        message_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), AdapterError>> {
+        let message_id = message_id.trim().to_owned();
+        Box::pin(async move {
+            if message_id.is_empty() {
+                return Err(AdapterError::fatal("message_id 不能为空"));
+            }
+            let id_value = match message_id.parse::<i64>() {
+                Ok(value) => json!(value),
+                Err(_) => json!(message_id),
+            };
+            self.shared
+                .call_action("delete_msg", json!({ "message_id": id_value }))
+                .await?;
+            Ok(())
         })
     }
 

@@ -508,8 +508,9 @@
               </label>
               <label><span>默认判定模型供应商</span><input name="wakeClassifierProvider" class="blora-input" value="${escapeHtml(channel.wakeClassifierProvider || '')}"></label>
               <label><span>默认判定模型名称</span><input name="wakeClassifierModel" class="blora-input" value="${escapeHtml(channel.wakeClassifierModel || '')}"></label>
-              <label><span>时间线保留天数</span><input name="timelineRetentionDays" type="number" min="1" class="blora-input" value="${escapeHtml(channel.timelineRetentionDays || 7)}"></label>
-              <label><span>每群最多保留消息数</span><input name="timelineMaxMessagesPerGroup" type="number" min="1" class="blora-input" value="${escapeHtml(channel.timelineMaxMessagesPerGroup || 2000)}"></label>
+              <label><span>自动清理旧消息（关闭时永久保留全部本地消息）</span><input name="timelineAutoPrune" type="checkbox"${channel.timelineAutoPrune ? ' checked' : ''}></label>
+              <label><span>时间线保留天数（0 表示不按天数清理）</span><input name="timelineRetentionDays" type="number" min="0" class="blora-input" value="${escapeHtml(channel.timelineRetentionDays ?? 7)}"></label>
+              <label><span>每群最多保留消息数（0 表示不按数量清理）</span><input name="timelineMaxMessagesPerGroup" type="number" min="0" class="blora-input" value="${escapeHtml(channel.timelineMaxMessagesPerGroup ?? 2000)}"></label>
               <label><span>QQ Ark 模板 ID（可选）</span><input name="arkTemplateId" class="blora-input" value="${escapeHtml(channel.arkTemplateId || '')}"></label>
             </div>
             <div class="ba-group-actions">
@@ -614,6 +615,7 @@
       wakeClassifierModel: String(data.get('wakeClassifierModel') || '').trim(),
       timelineRetentionDays: parseOptionalInt(data.get('timelineRetentionDays')),
       timelineMaxMessagesPerGroup: parseOptionalInt(data.get('timelineMaxMessagesPerGroup')),
+      timelineAutoPrune: data.get('timelineAutoPrune') === 'on',
       arkTemplateId: String(data.get('arkTemplateId') || '').trim(),
     };
     await requestJson('/api/channels/groups/channel-settings', {

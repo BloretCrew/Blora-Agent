@@ -125,12 +125,15 @@ CREATE TABLE IF NOT EXISTS group_messages (
     mentioned_bot INTEGER NOT NULL DEFAULT 0,
     consumed_at TEXT,
     created_at TEXT NOT NULL,
+    recalled_at TEXT,
     UNIQUE(channel_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_group_messages_group_time
     ON group_messages(channel_id, group_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_group_messages_group_consumed
     ON group_messages(channel_id, group_id, consumed_at, seq);
+CREATE INDEX IF NOT EXISTS idx_group_messages_group_sender
+    ON group_messages(channel_id, group_id, sender_id, seq);
 
 CREATE TABLE IF NOT EXISTS group_wake_logs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

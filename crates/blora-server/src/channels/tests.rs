@@ -3419,6 +3419,7 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
             mentioned_bot: false,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         })
         .unwrap();
     runtime
@@ -3655,6 +3656,44 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
             .is_empty()
     );
 
+    // 更新渠道级 Group 设置：默认保留全部本地消息（不自动清理），并可切换自动清理。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/channels/groups/channel-settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channelId": "qq-main",
+                        "timelineRetentionDays": 14,
+                        "timelineMaxMessagesPerGroup": 1234,
+                        "timelineAutoPrune": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let channel_settings_body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        channel_settings_body["config"]["timelineAutoPrune"],
+        json!(true),
+        "unexpected response: {channel_settings_body}"
+    );
+    assert_eq!(
+        channel_settings_body["config"]["timelineRetentionDays"],
+        json!(14)
+    );
+    assert_eq!(
+        channel_settings_body["config"]["timelineMaxMessagesPerGroup"],
+        json!(1234)
+    );
+
     // Old channel-update payloads that omit group settings must not reset them.
     let resp = app
         .clone()
@@ -3691,6 +3730,7 @@ async fn group_api_settings_timeline_logs_and_qq_status() {
     assert_eq!(stored.wake_classifier_model.as_deref(), Some("mini"));
     assert_eq!(stored.timeline_retention_days, 14);
     assert_eq!(stored.timeline_max_messages_per_group, 1234);
+    assert!(stored.timeline_auto_prune);
     assert_eq!(stored.ark_template_id.as_deref(), Some("23"));
     assert_eq!(stored.app_secret.as_deref(), Some("qq-secret"));
 }

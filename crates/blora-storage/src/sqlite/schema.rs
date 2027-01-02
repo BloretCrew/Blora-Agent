@@ -240,6 +240,15 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     record_migration(&tx, 31, &now)?;
     // Migration 32: persistent group chat timeline and wake logs.
     record_migration(&tx, 32, &now)?;
+    // Migration 33: local message archive keeps recall state and sender search index.
+    ensure_column(&tx, "group_messages", "recalled_at", "TEXT")?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_group_messages_group_sender
+         ON group_messages(channel_id, group_id, sender_id, seq)",
+        [],
+    )
+    .map_err(BloraError::storage)?;
+    record_migration(&tx, 33, &now)?;
     inbox::recover_abandoned(&tx)?;
     tx.commit().map_err(BloraError::storage)
 }

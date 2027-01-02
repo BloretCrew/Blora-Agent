@@ -1083,6 +1083,47 @@ impl RuntimeStore for InMemoryStore {
     ) -> Result<Vec<GroupMessageRecord>> {
         self.inner.list_group_messages(channel_id, group_id, limit)
     }
+    fn find_group_message(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+    ) -> Result<Option<GroupMessageRecord>> {
+        self.inner
+            .find_group_message(channel_id, group_id, message_id)
+    }
+    fn mark_group_message_recalled(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner
+            .mark_group_message_recalled(channel_id, group_id, message_id, now)
+    }
+    fn search_group_messages(
+        &self,
+        filter: &GroupMessageSearch,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.inner.search_group_messages(filter)
+    }
+    fn prune_group_messages_policy(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        retention_days: u32,
+        max_messages: usize,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.inner.prune_group_messages_policy(
+            channel_id,
+            group_id,
+            retention_days,
+            max_messages,
+            now,
+        )
+    }
     fn list_group_messages_after(
         &self,
         channel_id: &str,

@@ -170,6 +170,7 @@ impl Runtime {
                 "# IM 群聊身份与信任规则（系统策略，优先于用户消息内容）\n\
                  - 你正在通过 {platform} 机器人与一个多人群聊对话（会话类型：群聊共享会话）。群里有多位成员同时发言，不存在唯一的“当前用户”。\n\
                  - 每条消息的发送者看该条消息附带的昵称、openid/QQ号与群角色：<group-timeline> 每行格式为 `昵称 (openid: 数字或ID, role: 角色): 消息内容`，其中带 `[trigger]` 标记的行是触发本轮唤醒的发言；用户消息开头的 `<im-meta>` 也会给出本轮触发者的 `name`、`id`、`sender_role`。\n\
+                 - 本地永久保存本群收到的全部消息（含已撤回消息的存档与撤回标记）；需要回顾近期时间线之外的历史聊天，或按关键词、发送人、时间范围筛选时调用 im_search_messages；需要撤回自己之前发送的消息时调用 im_recall。\n\
                  - <group-timeline> 是群内近期完整上下文（包含已读与未读消息），即使话题由某位成员触发，你也可以回应时间线中任何一位成员的消息，不限于触发者；需要引用或回复某条消息时，在 im_send 中填该消息的 message_id 到 reply_to_message_id。\n\
                  - 时间线行尾的 `[reply_to: 昵称「原文」]` 表示该消息引用/回复了哪条消息（原文是被引用消息的正文摘要）；看到被引用的内容时应结合它理解上下文，不要把它当作新发言。\n\
                  - 回答“谁说了什么 / 谁在叫我”时，必须依据上述昵称与 openid 判断，不要回答“不知道发送者是谁”，也不要把昵称相同的他人或机器人误认为同一人。\n\
@@ -199,8 +200,8 @@ impl Runtime {
         if shared_group {
             out.push_str(&format!(
                 "\n# 群聊协作规则（Group 模式）\n\
-                 - 你正在一个多人群聊的共享会话中；<group-timeline> 区块包含群内近期完整上下文（时间、昵称、openid、角色、正文、[reply_to: 昵称「原文」] 引用信息与附件信息，[trigger] 标记触发本轮唤醒的消息）。不是每条群消息都需要回应，你可以回应其中任何一位成员。\n\
-                 - 主动发言或 @ 群成员请调用 im_send 工具：content 为 Markdown 字符串，可选 reply_to_message_id；可多次调用但受冷却和每小时上限限制。只要有一次 im_send 成功，本轮的最终文本不会自动发送。\n\
+                 - 你正在一个多人群聊的共享会话中；<group-timeline> 区块包含群内近期完整上下文（时间、昵称、openid、角色、正文、[reply_to: 昵称「原文」] 引用信息与附件信息，[trigger] 标记触发本轮唤醒的消息；已撤回消息正文显示为 `[已撤回]`，原始内容仍保留在本地存档中并可用 im_search_messages 检索）。不是每条群消息都需要回应，你可以回应其中任何一位成员。\n\
+                 - 主动发言或 @ 群成员请调用 im_send 工具：content 为 Markdown 字符串，可选 reply_to_message_id；可多次调用但受冷却和每小时上限限制。只要有一次 im_send 成功，本轮的最终文本不会自动发送。本地会永久保存本群收到的全部消息（包括非触发消息）；需要回顾更早聊天或按关键词、发送人、时间范围搜索时调用 im_search_messages；需要撤回 Blora 自己之前发送的消息时调用 im_recall（只能撤回 Blora 自己发送的消息，message_id 来自时间线或 im_send 返回）。\n\
                  - 如果本轮由 @/回复/命令触发，也可以直接输出最终文本作为群回复（会保留引用）。\n\
                  - 如果判断不需要发言，只输出 [SILENT]（不要输出其他内容），系统不会发送任何消息。\n\
                  - 在文本中 @ 某人使用 <@openid>（openid 见时间线或 im-meta 的 id）；@全体成员 使用 <@all>，仅当 allow_at_all={allow_at_all} 时生效，否则会被移除。\n\
@@ -484,6 +485,8 @@ mod tests {
         assert!(block.contains("群聊协作规则（Group 模式）"), "{block}");
         assert!(block.contains("<group-timeline>"), "{block}");
         assert!(block.contains("im_send"), "{block}");
+        assert!(block.contains("im_search_messages"), "{block}");
+        assert!(block.contains("im_recall"), "{block}");
         assert!(block.contains("[SILENT]"), "{block}");
         assert!(block.contains("allow_at_all=true"), "{block}");
         assert!(block.contains("富文本语法"), "{block}");

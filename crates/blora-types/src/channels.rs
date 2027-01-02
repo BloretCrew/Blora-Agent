@@ -108,6 +108,11 @@ pub struct ChannelConfig {
     pub timeline_retention_days: u32,
     #[serde(default = "default_timeline_max_messages_per_group")]
     pub timeline_max_messages_per_group: u32,
+    /// Whether to automatically prune old local group messages. Off by default
+    /// so the local archive keeps every message; retention fields only apply
+    /// when this is enabled.
+    #[serde(default)]
+    pub timeline_auto_prune: bool,
     /// Optional QQ Ark/card template id. When set, outbound QQ messages may try an Ark card
     /// first and degrade to Markdown/text on failure.
     pub ark_template_id: Option<String>,
@@ -152,6 +157,7 @@ impl Default for ChannelConfig {
             wake_classifier_model: None,
             timeline_retention_days: default_timeline_retention_days(),
             timeline_max_messages_per_group: default_timeline_max_messages_per_group(),
+            timeline_auto_prune: false,
             ark_template_id: None,
         }
     }

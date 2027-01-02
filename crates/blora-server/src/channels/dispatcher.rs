@@ -313,6 +313,35 @@ async fn handle_event(
         ChannelEvent::GroupObserved(msg) => {
             handle_group_observed(app_state, mgr, pipeline, msg).await
         }
+        ChannelEvent::MessageRecalled {
+            channel_id,
+            group_id,
+            message_id,
+            operator_id,
+        } => {
+            let Some(runtime) = mgr.runtime() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let marked = runtime
+                    .mark_group_message_recalled(
+                        &channel_id,
+                        &group_id,
+                        &message_id,
+                        chrono::Utc::now(),
+                    )
+                    .unwrap_or(false);
+                tracing::info!(
+                    channel = %channel_id,
+                    group = %group_id,
+                    message_id = %message_id,
+                    operator = operator_id.as_deref().unwrap_or(""),
+                    marked,
+                    "群消息撤回通知已记录"
+                );
+            })
+            .await;
+        }
         ChannelEvent::ApprovalDecision {
             channel_id,
             approval_id,
@@ -671,27 +700,30 @@ async fn record_group_timeline(
         mentioned_bot,
         consumed_at: None,
         created_at: now,
+        recalled_at: None,
     };
     let runtime = app_state.runtime.clone();
     let rec = record.clone();
-    let retention_days = cfg.timeline_retention_days.max(1);
+    let auto_prune = cfg.timeline_auto_prune;
+    let retention_days = cfg.timeline_retention_days;
     let max_messages = cfg.timeline_max_messages_per_group as usize;
     let inserted = tokio::task::spawn_blocking(move || {
         let inserted = runtime.insert_group_message(&rec).unwrap_or(false);
-        let cutoff = now - chrono::Duration::days(i64::from(retention_days));
-        let _ = runtime.prune_group_messages(&rec.channel_id, &rec.group_id, cutoff, max_messages);
+        if auto_prune {
+            let _ = runtime.prune_group_messages_policy(
+                &rec.channel_id,
+                &rec.group_id,
+                retention_days,
+                max_messages,
+                now,
+            );
+        }
         inserted
     })
     .await
     .ok()
     .unwrap_or(false);
     if inserted { Some(record) } else { None }
-}
-
-fn is_bot_group_record(record: &GroupMessageRecord) -> bool {
-    record.sender_id == "bot"
-        || record.sender_name.as_deref() == Some("Blora")
-        || record.sender_role.as_deref() == Some("bot")
 }
 
 /// Whether `reply_id` refers to a message sent by Blora (exact platform id or a
@@ -747,6 +779,7 @@ pub(crate) fn insert_bot_timeline_record(
         mentioned_bot: false,
         consumed_at: Some(now),
         created_at: now,
+        recalled_at: None,
     };
     match runtime.insert_group_message(&record) {
         Ok(true) => Some(record),
@@ -797,6 +830,22 @@ fn format_local_timestamp(timestamp: chrono::DateTime<chrono::Utc>) -> String {
         .to_string()
 }
 
+/// Group timeline text hides recalled content; the original body remains in the
+/// local archive and searchable through `im_search_messages`.
+fn rendered_message_content(record: &GroupMessageRecord) -> String {
+    if record.recalled_at.is_some() {
+        "[已撤回]".to_owned()
+    } else {
+        record.content.replace('\n', " ")
+    }
+}
+
+pub(crate) fn is_bot_group_record(record: &GroupMessageRecord) -> bool {
+    record.sender_id == "bot"
+        || record.sender_name.as_deref() == Some("Blora")
+        || record.sender_role.as_deref() == Some("bot")
+}
+
 fn format_group_timeline_with_lookup(
     records: &[GroupMessageRecord],
     lookup: &[GroupMessageRecord],
@@ -827,7 +876,7 @@ fn format_group_timeline_with_lookup(
             name,
             record.sender_id,
             role,
-            record.content.replace('\n', " ")
+            rendered_message_content(record)
         );
         if record.mentioned_bot {
             line.push_str(" [mentioned_bot]");
@@ -853,18 +902,17 @@ fn format_group_timeline_with_lookup(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(target.sender_id.as_str());
-                    let snippet: String = target
-                        .content
-                        .replace('\n', " ")
-                        .chars()
-                        .take(120)
-                        .collect();
+                    let snippet: String =
+                        rendered_message_content(target).chars().take(120).collect();
                     line.push_str(&format!(" [reply_to: {target_name}「{snippet}」]"));
                 }
                 None => line.push_str(&format!(" [reply_to: {reply}]")),
             }
         }
-        if !record.attachments.trim().is_empty() && record.attachments.trim() != "[]" {
+        if record.recalled_at.is_none()
+            && !record.attachments.trim().is_empty()
+            && record.attachments.trim() != "[]"
+        {
             let local = super::media::parse_local_attachments(&record.attachments);
             if !local.is_empty() {
                 line.push_str(&format!(
@@ -1449,23 +1497,31 @@ async fn prune_group_storage(app_state: &crate::AppState, mgr: &Arc<ChannelManag
     let mut max_retention = 7u32;
     for group in snapshot.approved {
         if let Some(cfg) = mgr.channel_config(&group.channel_id).await {
-            let days = cfg.timeline_retention_days.max(1);
-            max_retention = max_retention.max(days);
-            tasks.push((
-                group.channel_id,
-                group.group_id,
-                days,
-                cfg.timeline_max_messages_per_group,
-            ));
+            if cfg.timeline_auto_prune {
+                let days = cfg.timeline_retention_days;
+                if days > 0 {
+                    max_retention = max_retention.max(days);
+                }
+                tasks.push((
+                    group.channel_id,
+                    group.group_id,
+                    days,
+                    cfg.timeline_max_messages_per_group,
+                ));
+            }
         }
     }
     let runtime = app_state.runtime.clone();
     let now = chrono::Utc::now();
     let _ = tokio::task::spawn_blocking(move || {
         for (channel_id, group_id, days, max_messages) in tasks {
-            let cutoff = now - chrono::Duration::days(i64::from(days));
-            let _ =
-                runtime.prune_group_messages(&channel_id, &group_id, cutoff, max_messages as usize);
+            let _ = runtime.prune_group_messages_policy(
+                &channel_id,
+                &group_id,
+                days,
+                max_messages as usize,
+                now,
+            );
         }
         let _ = runtime.prune_group_wake_logs(max_retention, now);
     })
@@ -3574,6 +3630,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: None,
             created_at: timestamp,
+            recalled_at: None,
         };
         let timeline = format_group_timeline_with_lookup(&[record], &[], None);
         let expected = timestamp
@@ -3606,6 +3663,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         };
         let records = vec![make("m1", "先说一句"), make("m2", "在吗 Blora")];
         let timeline = format_group_timeline_with_lookup(&records, &records, Some("m2"));
@@ -3656,6 +3714,7 @@ mod tests {
             mentioned_bot: true,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         };
         let timeline = format_group_timeline_with_lookup(
             std::slice::from_ref(&record),
@@ -3738,6 +3797,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: Some(now),
             created_at: now,
+            recalled_at: None,
         };
         let mut newest = old.clone();
         newest.seq = 2;
@@ -3848,6 +3908,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         };
         let patrol = InboundMessage {
             channel_id: "snowluma-main".to_owned(),
@@ -3956,6 +4017,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         };
         let mut reply = first.clone();
         reply.seq = 2;

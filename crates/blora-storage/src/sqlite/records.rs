@@ -231,6 +231,27 @@ pub struct GroupMessageRecord {
     pub mentioned_bot: bool,
     pub consumed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// When this message was recalled/withdrawn (local archive keeps the row).
+    #[serde(default)]
+    pub recalled_at: Option<DateTime<Utc>>,
+}
+
+/// Filters for local group-message archive search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupMessageSearch {
+    pub channel_id: String,
+    pub group_id: String,
+    /// Whitespace-separated terms; all must match the message content.
+    pub query: Option<String>,
+    /// Sender id (exact) or sender display name (substring).
+    pub sender: Option<String>,
+    /// Inclusive lower timestamp bound.
+    pub from: Option<DateTime<Utc>>,
+    /// Inclusive upper timestamp bound.
+    pub to: Option<DateTime<Utc>>,
+    pub include_recalled: bool,
+    pub oldest_first: bool,
+    pub limit: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

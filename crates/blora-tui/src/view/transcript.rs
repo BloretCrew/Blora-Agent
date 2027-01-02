@@ -6135,6 +6135,7 @@ mod tests {
                     mentioned_bot: false,
                     consumed_at: Some(ts),
                     created_at: ts,
+                    recalled_at: None,
                 }
             };
         let records = vec![

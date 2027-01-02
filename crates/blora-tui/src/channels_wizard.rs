@@ -4866,6 +4866,7 @@ mod tests {
             mentioned_bot: false,
             consumed_at: None,
             created_at: now,
+            recalled_at: None,
         });
         settings.channels.group_logs.push(GroupWakeLogRecord {
             seq: 1,

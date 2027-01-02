@@ -754,6 +754,39 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Vec<GroupMessageRecord>> {
         Err(BloraError::storage("group timeline not supported"))
     }
+    fn find_group_message(
+        &self,
+        _channel_id: &str,
+        _group_id: &str,
+        _message_id: &str,
+    ) -> Result<Option<GroupMessageRecord>> {
+        Err(BloraError::storage("group timeline not supported"))
+    }
+    fn mark_group_message_recalled(
+        &self,
+        _channel_id: &str,
+        _group_id: &str,
+        _message_id: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<bool> {
+        Err(BloraError::storage("group timeline not supported"))
+    }
+    fn search_group_messages(
+        &self,
+        _filter: &GroupMessageSearch,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        Err(BloraError::storage("group timeline not supported"))
+    }
+    fn prune_group_messages_policy(
+        &self,
+        _channel_id: &str,
+        _group_id: &str,
+        _retention_days: u32,
+        _max_messages: usize,
+        _now: DateTime<Utc>,
+    ) -> Result<usize> {
+        Err(BloraError::storage("group timeline not supported"))
+    }
     fn list_group_messages_after(
         &self,
         _channel_id: &str,
@@ -1891,6 +1924,46 @@ impl RuntimeStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<GroupMessageRecord>> {
         SqliteStore::list_group_messages(self, channel_id, group_id, limit)
+    }
+    fn find_group_message(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+    ) -> Result<Option<GroupMessageRecord>> {
+        SqliteStore::find_group_message(self, channel_id, group_id, message_id)
+    }
+    fn mark_group_message_recalled(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::mark_group_message_recalled(self, channel_id, group_id, message_id, now)
+    }
+    fn search_group_messages(
+        &self,
+        filter: &GroupMessageSearch,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        SqliteStore::search_group_messages(self, filter)
+    }
+    fn prune_group_messages_policy(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        retention_days: u32,
+        max_messages: usize,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        SqliteStore::prune_group_messages_policy(
+            self,
+            channel_id,
+            group_id,
+            retention_days,
+            max_messages,
+            now,
+        )
     }
     fn list_group_messages_after(
         &self,

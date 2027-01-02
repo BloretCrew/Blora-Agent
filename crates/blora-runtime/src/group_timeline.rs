@@ -68,6 +68,51 @@ impl Runtime {
         self.store.list_group_messages(channel_id, group_id, limit)
     }
 
+    pub fn find_group_message(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+    ) -> Result<Option<GroupMessageRecord>> {
+        self.store
+            .find_group_message(channel_id, group_id, message_id)
+    }
+
+    pub fn mark_group_message_recalled(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.store
+            .mark_group_message_recalled(channel_id, group_id, message_id, now)
+    }
+
+    pub fn search_group_messages(
+        &self,
+        filter: &blora_storage::GroupMessageSearch,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        self.store.search_group_messages(filter)
+    }
+
+    pub fn prune_group_messages_policy(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        retention_days: u32,
+        max_messages: usize,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.store.prune_group_messages_policy(
+            channel_id,
+            group_id,
+            retention_days,
+            max_messages,
+            now,
+        )
+    }
+
     pub fn list_group_messages_after(
         &self,
         channel_id: &str,
