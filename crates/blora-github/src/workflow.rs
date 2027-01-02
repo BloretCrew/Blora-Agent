@@ -235,7 +235,7 @@ pub fn install_instructions_for(opts: &WorkflowOptions, path: &Path) -> String {
     if !opts.crewrouter_oidc_base.trim().is_empty() {
         let base = opts.crewrouter_oidc_base.trim();
         return format!(
-            "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml（无需添加 BLORA_API_KEY secret，使用 GitHub Actions OIDC 向 CrewRouter 换取短期 token）。\n2. 把本仓库绑定到你本人的 CrewRouter API Key：推荐运行 `blora github setup` 用一次浏览器授权完成；也可以登录 CrewRouter 控制台「安全设置 → GitHub Actions 仓库绑定」添加。\n3. 管理员需在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启按用户绑定开关（旧版 config.json 的 githubActionsOidc 全局配置模式仍兼容，audience 为 {base}/oauth/github-actions）。\n4. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区（issue_comment 事件）评论（注意：PR 的 Files 行内评论属于 pull_request_review_comment 事件，请在 Conversation 页评论）。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。只有你本人账号的评论会使用你绑定的 Key 计费；Blora 会先校验评论者写权限再换 token，并在运行中自动续期。",
+            "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml（无需添加 BLORA_API_KEY secret，使用 GitHub Actions OIDC 向 CrewRouter 换取短期 token）。\n2. 把本仓库绑定到你本人的 CrewRouter API Key：推荐运行 `blora github setup` 用一次浏览器授权完成；也可以登录 CrewRouter 控制台「安全设置 → GitHub Actions 模型绑定」添加。\n3. 管理员需在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启按用户绑定开关（旧版 config.json 的 githubActionsOidc 全局配置模式仍兼容，audience 为 {base}/oauth/github-actions）。\n4. 用有写权限的账号在 Issue 或 Pull Request 的 Conversation 评论区（issue_comment 事件）评论（注意：PR 的 Files 行内评论属于 pull_request_review_comment 事件，请在 Conversation 页评论）。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。只有你本人账号的评论会使用你绑定的 Key 计费；Blora 会先校验评论者写权限再换 token，并在运行中自动续期。",
             path.display()
         );
     }

@@ -26,7 +26,7 @@ blora github setup
 
 命令会读取本地已登录的 CrewRouter 地址和当前仓库的 `git origin`（也可用 `--server`、`--repository` 指定），打开浏览器授权页：确认仓库、你的 GitHub 用户名并选择本人名下的一把 API Key 后，仓库就绑定到你本人。随后它会生成带 `BLORA_CREWROUTER_OIDC_BASE` 的 `.github/workflows/blora.yml`。只有你本人账号在该仓库发表的触发评论才会使用你的 Key 计费，其他协作者的评论不会消耗你的额度。管理员需要在 CrewRouter 管理后台「系统设置 → 认证 → GitHub Actions OIDC」开启按用户绑定开关（旧版 `config.json` 的 `githubActionsOidc` 全局模式仍兼容）。
 
-也可以只生成工作流，稍后在 CrewRouter 控制台「安全设置 → GitHub Actions 仓库绑定」或再次运行 `blora github setup` 完成绑定：
+也可以只生成工作流，稍后在 CrewRouter 控制台「安全设置 → GitHub Actions 模型绑定」或再次运行 `blora github setup` 完成绑定：
 
 ```bash
 blora github install --crewrouter-oidc https://你的CrewRouter地址
