@@ -155,6 +155,7 @@ fn text(error: impl std::fmt::Display) -> String {
 #[derive(Default)]
 pub(crate) struct Ui {
     pending: bool,
+    discard_reply: bool,
     confirmation: Option<Request>,
     last_click: Option<(usize, std::time::Instant)>,
 }
@@ -165,7 +166,7 @@ impl Ui {
         commands: &crate::main_daemon::CommandSender,
         id: SessionId,
         request: Request,
-        dialog: Option<&mut GitDialog>,
+        mut dialog: Option<&mut GitDialog>,
     ) -> Result<(), String> {
         if self.pending {
             return Err("Git 请求正在处理".into());
@@ -176,8 +177,17 @@ impl Ui {
         let commit_action = matches!(request, Request::CommitAction(..));
         commands
             .try_send(crate::main_daemon::Command::GitPanel(id, request))
-            .map_err(text)?;
+            .map_err(|error| {
+                if let Some(dialog) = dialog.as_deref_mut() {
+                    dialog.generating_message = false;
+                    dialog.syncing = false;
+                    dialog.commit_loading = false;
+                    dialog.commit_working = false;
+                }
+                text(error)
+            })?;
         self.pending = true;
+        self.discard_reply = false;
         if let Some(dialog) = dialog {
             dialog.generating_message = generating;
             dialog.syncing = syncing;
@@ -185,6 +195,11 @@ impl Ui {
             dialog.commit_working = commit_action;
         }
         Ok(())
+    }
+
+    pub(crate) fn discard_stale_reply(&mut self) {
+        self.pending = false;
+        self.discard_reply = false;
     }
 
     pub fn finish(
@@ -195,6 +210,12 @@ impl Ui {
         message: &mut String,
     ) {
         self.pending = false;
+        if std::mem::take(&mut self.discard_reply) {
+            if let Err(error) = result {
+                *message = error;
+            }
+            return;
+        }
         if let Ok(Response::Open(info)) = result {
             *status = Some(info.clone());
             *dialog = Some(GitDialog::new(info));
@@ -287,9 +308,6 @@ impl Ui {
             _ => None,
         };
         let code = key.map(|key| key.code);
-        if self.pending {
-            return None;
-        }
         if self.confirmation.is_some() {
             match code {
                 Some(KeyCode::Char('y')) if !dirty => {
@@ -310,6 +328,9 @@ impl Ui {
                 && !open.editing_message
                 && !(open.page == 1 && open.commit_hash.is_some())
         {
+            if self.pending {
+                self.discard_reply = true;
+            }
             *dialog = None;
             return None;
         }
@@ -328,6 +349,9 @@ impl Ui {
                 return None;
             }
             _ => {}
+        }
+        if self.pending {
+            return None;
         }
         if open.minimized {
             if code == Some(KeyCode::Enter) || matches!(hit, Some(Hit::GitStatus)) {
@@ -543,5 +567,67 @@ impl Ui {
         let files = open.info.changed_files();
         let path = &files.get(open.selected)?.path;
         (open.diff_path.as_ref() != Some(path)).then(|| Request::Diff(path.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_info() -> GitStatusInfo {
+        GitStatusInfo {
+            branch: "main".to_owned(),
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            behind: 0,
+            stashes: 0,
+            clean: false,
+            raw: String::new(),
+            files: None,
+            diff: String::new(),
+            log: String::new(),
+        }
+    }
+
+    #[test]
+    fn close_button_works_while_a_git_request_is_pending() {
+        let mut ui = Ui {
+            pending: true,
+            ..Ui::default()
+        };
+        let mut dialog = Some(GitDialog::new(status_info()));
+        let mut status = String::new();
+        let event = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            ui.event(
+                &mut dialog,
+                &event,
+                Some(Hit::TrafficClose),
+                false,
+                &mut status
+            )
+            .is_none()
+        );
+        assert!(dialog.is_none());
+
+        let mut git_status = None;
+        let mut message = String::new();
+        ui.finish(
+            &mut dialog,
+            &mut git_status,
+            Ok(Response::Open(status_info())),
+            &mut message,
+        );
+        assert!(
+            dialog.is_none(),
+            "stale reply must not reopen a closed dialog"
+        );
+        assert!(!ui.pending);
     }
 }

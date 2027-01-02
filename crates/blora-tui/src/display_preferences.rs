@@ -440,9 +440,327 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
     }
 }
 
+/// Caches the daemon's preference snapshot in memory and replays writes in a
+/// background thread so settings clicks never wait on HTTP in the UI thread.
+pub(crate) struct CachedDisplayPreferences {
+    state: std::sync::Mutex<CachedPrefsState>,
+    tx: std::sync::mpsc::Sender<PrefWrite>,
+}
+
+struct CachedPrefsState {
+    reduce_motion: Option<bool>,
+    message_roles: Option<bool>,
+    permission_mode: Option<blora_policy::PermissionMode>,
+    permission_shadow: Option<bool>,
+    shadow_evaluations: Option<Vec<crate::daemon_client::PermissionShadowEvaluation>>,
+    new_session: Option<blora_storage::NewSessionDefaults>,
+    appearance: Option<std::collections::BTreeMap<String, String>>,
+    model_routes: Option<blora_runtime::ModelRoutes>,
+    workspace_defaults: std::collections::HashMap<String, Option<(String, String)>>,
+}
+
+enum PrefWrite {
+    ReduceMotion(bool),
+    MessageRoles(bool),
+    PermissionMode(blora_policy::PermissionMode),
+    ShadowEvaluation(bool),
+    ShadowLabel(String, String),
+    NewSession(blora_storage::NewSessionDefaults),
+    Appearance(std::collections::BTreeMap<String, String>),
+    ModelRoute(blora_runtime::ModelPurpose, String, String),
+    ClearModelRoutes,
+    WorkspaceDefault(String, String, String),
+}
+
+fn routes_from_prefs(
+    preferences: &crate::daemon_client::TuiPreferences,
+) -> blora_runtime::ModelRoutes {
+    let mut routes = blora_runtime::ModelRoutes::new();
+    for (key, route) in &preferences.model_routes {
+        let Some(purpose) = blora_runtime::ModelPurpose::parse(key) else {
+            continue;
+        };
+        if route.provider.trim().is_empty() || route.model.trim().is_empty() {
+            continue;
+        }
+        routes.insert(
+            purpose,
+            blora_runtime::ModelRoute {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+            },
+        );
+    }
+    routes
+}
+
+impl CachedDisplayPreferences {
+    pub(crate) fn from_client(client: crate::daemon_client::DaemonClient) -> Self {
+        let prefs = client.tui_preferences().ok();
+        let reduce_motion = prefs.as_ref().map(|p| p.reduce_motion);
+        let message_roles = prefs.as_ref().map(|p| p.message_roles);
+        let permission_mode = prefs.as_ref().and_then(|p| {
+            p.permission_mode
+                .as_deref()
+                .and_then(blora_policy::PermissionMode::parse)
+        });
+        let permission_shadow = prefs.as_ref().map(|p| p.permission_shadow_evaluation);
+        let shadow_evaluations = prefs
+            .as_ref()
+            .map(|p| p.permission_shadow_evaluations.clone());
+        let new_session = prefs.as_ref().map(|p| blora_storage::NewSessionDefaults {
+            mode: p.new_session_mode.clone(),
+            permission_mode: p.new_session_permission_mode.clone(),
+            provider: p.new_session_provider.clone(),
+            model: p.new_session_model.clone(),
+        });
+        let appearance = prefs.as_ref().map(|p| p.appearance.clone());
+        let model_routes = prefs.as_ref().map(routes_from_prefs);
+        let (tx, rx) = std::sync::mpsc::channel::<PrefWrite>();
+        std::thread::spawn(move || {
+            while let Ok(write) = rx.recv() {
+                match write {
+                    PrefWrite::ReduceMotion(v) => {
+                        let _ = client.update_tui_preferences(Some(v), None, None, None);
+                    }
+                    PrefWrite::MessageRoles(v) => {
+                        let _ = client.update_tui_preferences(None, Some(v), None, None);
+                    }
+                    PrefWrite::PermissionMode(v) => {
+                        let _ = client.update_tui_preferences(None, None, None, Some(v.as_str()));
+                    }
+                    PrefWrite::ShadowEvaluation(v) => {
+                        let _ =
+                            crate::daemon_client::DaemonClient::set_permission_shadow_evaluation(
+                                &client, v,
+                            );
+                    }
+                    PrefWrite::ShadowLabel(candidate, verdict) => {
+                        let _ =
+                            crate::daemon_client::DaemonClient::label_permission_shadow_evaluation(
+                                &client, &candidate, &verdict,
+                            );
+                    }
+                    PrefWrite::NewSession(defaults) => {
+                        let _ = client.update_new_session_defaults(
+                            defaults.mode.trim(),
+                            defaults.permission_mode.trim(),
+                            defaults.provider.trim(),
+                            defaults.model.trim(),
+                        );
+                    }
+                    PrefWrite::Appearance(fields) => {
+                        let _ = client.update_tui_appearance(&fields);
+                    }
+                    PrefWrite::ModelRoute(purpose, provider, model) => {
+                        let _ = client.update_tui_model_routes(serde_json::json!({
+                            purpose.id(): { "provider": provider, "model": model }
+                        }));
+                    }
+                    PrefWrite::ClearModelRoutes => {
+                        let _ = client.update_tui_model_routes(serde_json::json!({}));
+                    }
+                    PrefWrite::WorkspaceDefault(workspace, provider, model) => {
+                        let _ = client.update_tui_workspace_default(&workspace, &provider, &model);
+                    }
+                }
+            }
+        });
+        Self {
+            state: std::sync::Mutex::new(CachedPrefsState {
+                reduce_motion,
+                message_roles,
+                permission_mode,
+                permission_shadow,
+                shadow_evaluations,
+                new_session,
+                appearance,
+                model_routes,
+                workspace_defaults: std::collections::HashMap::new(),
+            }),
+            tx,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CachedPrefsState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl DisplayPreferencesBackend for CachedDisplayPreferences {
+    fn reduce_motion(&self) -> Result<bool, String> {
+        Ok(self.lock().reduce_motion.unwrap_or(false))
+    }
+
+    fn set_reduce_motion(&self, enabled: bool) -> Result<(), String> {
+        self.lock().reduce_motion = Some(enabled);
+        let _ = self.tx.send(PrefWrite::ReduceMotion(enabled));
+        Ok(())
+    }
+
+    fn message_roles(&self) -> Result<bool, String> {
+        Ok(self.lock().message_roles.unwrap_or(true))
+    }
+
+    fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
+        self.lock().message_roles = Some(enabled);
+        let _ = self.tx.send(PrefWrite::MessageRoles(enabled));
+        Ok(())
+    }
+
+    fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
+        Ok(self.lock().permission_mode)
+    }
+
+    fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+        self.lock().permission_mode = Some(mode);
+        let _ = self.tx.send(PrefWrite::PermissionMode(mode));
+        Ok(())
+    }
+
+    fn permission_shadow_evaluation(&self) -> Result<bool, String> {
+        Ok(self.lock().permission_shadow.unwrap_or(false))
+    }
+
+    fn set_permission_shadow_evaluation(&self, enabled: bool) -> Result<(), String> {
+        self.lock().permission_shadow = Some(enabled);
+        let _ = self.tx.send(PrefWrite::ShadowEvaluation(enabled));
+        Ok(())
+    }
+
+    fn label_permission_shadow_evaluation(
+        &self,
+        candidate_id: &str,
+        verdict: &str,
+    ) -> Result<(), String> {
+        if let Some(records) = self.lock().shadow_evaluations.as_mut() {
+            if let Some(row) = records
+                .iter_mut()
+                .find(|row| row.candidate_id == candidate_id)
+            {
+                row.human_verdict = Some(verdict.to_owned());
+            }
+        }
+        let _ = self.tx.send(PrefWrite::ShadowLabel(
+            candidate_id.to_owned(),
+            verdict.to_owned(),
+        ));
+        Ok(())
+    }
+
+    fn permission_shadow_evaluations(
+        &self,
+    ) -> Result<Vec<crate::daemon_client::PermissionShadowEvaluation>, String> {
+        Ok(self.lock().shadow_evaluations.clone().unwrap_or_default())
+    }
+
+    fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
+        Ok(self
+            .lock()
+            .workspace_defaults
+            .get(workspace)
+            .cloned()
+            .flatten())
+    }
+
+    fn set_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        self.lock().workspace_defaults.insert(
+            workspace.to_owned(),
+            Some((provider.to_owned(), model.to_owned())),
+        );
+        let _ = self.tx.send(PrefWrite::WorkspaceDefault(
+            workspace.to_owned(),
+            provider.to_owned(),
+            model.to_owned(),
+        ));
+        Ok(())
+    }
+
+    fn new_session_defaults(&self) -> Result<blora_storage::NewSessionDefaults, String> {
+        Ok(self.lock().new_session.clone().unwrap_or_default())
+    }
+
+    fn save_new_session_defaults(
+        &self,
+        defaults: &blora_storage::NewSessionDefaults,
+    ) -> Result<blora_storage::NewSessionDefaults, String> {
+        self.lock().new_session = Some(defaults.clone());
+        let _ = self.tx.send(PrefWrite::NewSession(defaults.clone()));
+        Ok(defaults.clone())
+    }
+
+    fn appearance(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(self.lock().appearance.clone().unwrap_or_default())
+    }
+
+    fn set_appearance(
+        &self,
+        fields: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.lock();
+            let appearance = guard.appearance.get_or_insert_with(Default::default);
+            for (key, value) in fields {
+                appearance.insert(key.clone(), value.clone());
+            }
+        }
+        let _ = self.tx.send(PrefWrite::Appearance(fields.clone()));
+        Ok(())
+    }
+
+    fn model_routes(&self) -> Result<blora_runtime::ModelRoutes, String> {
+        Ok(self.lock().model_routes.clone().unwrap_or_default())
+    }
+
+    fn set_model_route(
+        &self,
+        purpose: blora_runtime::ModelPurpose,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.lock();
+            let routes = guard.model_routes.get_or_insert_with(Default::default);
+            let provider = provider.trim();
+            let model = model.trim();
+            if model.is_empty() {
+                routes.remove(&purpose);
+            } else if !provider.is_empty() {
+                routes.insert(
+                    purpose,
+                    blora_runtime::ModelRoute {
+                        provider: provider.to_owned(),
+                        model: model.to_owned(),
+                    },
+                );
+            }
+        }
+        let _ = self.tx.send(PrefWrite::ModelRoute(
+            purpose,
+            provider.trim().to_owned(),
+            model.trim().to_owned(),
+        ));
+        Ok(())
+    }
+
+    fn clear_model_routes(&self) -> Result<(), String> {
+        self.lock().model_routes = Some(Default::default());
+        let _ = self.tx.send(PrefWrite::ClearModelRoutes);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     pub(crate) struct MemoryAppearancePrefs {
         values: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -749,5 +1067,67 @@ pub(crate) mod tests {
             DisplayPreferencesBackend::set_workspace_default(&client, "/work/a", "p", "m").is_err()
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cached_preferences_serve_reads_from_memory_and_write_in_background() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (tx_seen, rx_seen) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            // GET /health
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("GET /health"), "{request}");
+            let health = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist","tui.workspace_routing"]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", health.len(), health).unwrap();
+            // GET /api/tui/preferences
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("GET /api/tui/preferences"), "{request}");
+            let body = r#"{"reduce_motion":true,"message_roles":false,"permission_shadow_evaluation":false,"new_session_mode":"code","new_session_permission_mode":"auto","new_session_provider":"","new_session_model":"","appearance":{"theme_palette":"coral"},"model_routes":{"title":{"provider":"openai","model":"gpt-4o-mini"}},"onboarding_version":1}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            stream.flush().unwrap();
+            // Subsequent writes may take arbitrarily long; cache must not block on them.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            let _ = tx_seen.send(());
+            std::thread::sleep(Duration::from_millis(800));
+        });
+        let client =
+            crate::daemon_client::DaemonClient::connect_with_token(endpoint, Some("t".to_owned()))
+                .unwrap();
+        let cached = CachedDisplayPreferences::from_client(client);
+        assert!(cached.reduce_motion().unwrap());
+        assert!(!cached.message_roles().unwrap());
+        assert_eq!(
+            cached
+                .model_routes()
+                .unwrap()
+                .get(&blora_runtime::ModelPurpose::Title)
+                .map(|r| r.model.as_str()),
+            Some("gpt-4o-mini")
+        );
+        let start = std::time::Instant::now();
+        cached.set_reduce_motion(false).unwrap();
+        cached
+            .set_model_route(blora_runtime::ModelPurpose::Subagent, "openai", "gpt-5")
+            .unwrap();
+        assert_eq!(
+            start.elapsed().max(Duration::from_millis(0)).as_millis() < 50,
+            true
+        );
+        assert!(!cached.reduce_motion().unwrap());
+        assert_eq!(
+            cached
+                .model_routes()
+                .unwrap()
+                .get(&blora_runtime::ModelPurpose::Subagent)
+                .map(|r| r.model.as_str()),
+            Some("gpt-5")
+        );
+        assert!(rx_seen.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(server.join());
     }
 }

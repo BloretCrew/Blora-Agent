@@ -88,9 +88,15 @@ pub(crate) struct ContentAnimation {
     screen_intro: Option<ScreenIntro>,
     screen_regions: IntroRegions,
     session_intros: HashMap<String, SessionIntroState>,
+    suppress_cell_transitions: bool,
 }
 
 impl ContentAnimation {
+    /// During live agent streaming every token changes cells; cell-level fades
+    /// never settle and force continuous full-screen compositing. Skip them.
+    pub(crate) fn set_suppress_cell_transitions(&mut self, suppress: bool) {
+        self.suppress_cell_transitions = suppress;
+    }
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.area = None;
@@ -215,6 +221,9 @@ impl ContentAnimation {
     }
 
     pub(crate) fn active(&self, now: Instant) -> bool {
+        if self.suppress_cell_transitions {
+            return false;
+        }
         self.screen_intro.is_some_and(|intro| {
             let regions = self.screen_regions;
             now.saturating_duration_since(intro.started) < intro_total(regions)
@@ -384,6 +393,17 @@ impl ContentAnimation {
             self.area = Some(area);
             self.raw.clone_from(&buffer.content);
             self.transitions.clear();
+            return;
+        }
+        if self.suppress_cell_transitions {
+            if !self.transitions.is_empty() {
+                self.transitions.clear();
+            }
+            if self.raw.len() == cells {
+                self.raw.clone_from_slice(&buffer.content);
+            } else {
+                self.raw.clone_from(&buffer.content);
+            }
             return;
         }
         if self.transitions.is_empty() && self.raw == buffer.content {
@@ -1014,5 +1034,25 @@ mod tests {
         assert!(!animation.active(start));
         assert_eq!(buffer[(1, 0)].fg, theme.text);
         assert_eq!(buffer[(1, 3)].fg, theme.text);
+    }
+
+    #[test]
+    fn streaming_suppression_skips_cell_transitions_until_disabled() {
+        let mut animation = ContentAnimation::default();
+        let area = Rect::new(0, 0, 4, 1);
+        let theme = theme_for_buffer();
+        animation.set_suppress_cell_transitions(true);
+        let mut first = Buffer::empty(area);
+        first[(0, 0)] = cell("a", theme.text, theme.bg);
+        animation.present_buffer(&mut first, area, Instant::now(), false);
+        assert!(!animation.active(Instant::now()));
+        let later = Instant::now() + Duration::from_millis(16);
+        let mut second = Buffer::empty(area);
+        second[(0, 0)] = cell("b", theme.text, theme.bg);
+        animation.present_buffer(&mut second, area, later, false);
+        assert!(animation.transitions.is_empty());
+        assert_eq!(second[(0, 0)].symbol(), "b");
+        animation.set_suppress_cell_transitions(false);
+        assert!(!animation.active(later));
     }
 }

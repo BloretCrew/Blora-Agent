@@ -146,6 +146,12 @@ pub(crate) enum Reply {
         status: Box<Result<blora_types::update::UpdateStatus, String>>,
         restart_like: bool,
     },
+    AsyncJob {
+        tag: &'static str,
+        message: Result<String, String>,
+        session: Option<SessionId>,
+        payload: Option<serde_json::Value>,
+    },
 }
 
 pub(crate) struct McpPayload {
@@ -170,6 +176,8 @@ pub(crate) struct MainDaemon {
     pub client: DaemonClient,
     pub commands: CommandSender,
     pub replies: Receiver<Reply>,
+    reply_tx: Sender<Reply>,
+    wake: WakeSender,
 }
 
 const MAX_PENDING_COMMANDS: usize = 256;
@@ -281,12 +289,14 @@ impl MainDaemon {
         let client_handle = client.clone();
         let inbox = WorkerInbox::new();
         let (reply_tx, replies) = mpsc::channel();
+        let worker_tx = reply_tx.clone();
+        let worker_wake = wake.clone();
         let commands = CommandSender(Arc::clone(&inbox));
         std::thread::spawn(move || {
             let mut worker = Worker {
                 client,
-                tx: reply_tx,
-                wake,
+                tx: worker_tx,
+                wake: worker_wake,
                 inbox: Arc::clone(&inbox),
                 attached: None,
                 pending_attach: None,
@@ -376,7 +386,22 @@ impl MainDaemon {
             client: client_handle,
             commands,
             replies,
+            reply_tx,
+            wake,
         }
+    }
+
+    pub fn spawn_background<F>(&self, task: F)
+    where
+        F: FnOnce(&DaemonClient, Sender<Reply>) + Send + 'static,
+    {
+        let client = self.client.clone();
+        let tx = self.reply_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            task(&client, tx);
+            wake.notify();
+        });
     }
 }
 
@@ -2542,7 +2567,7 @@ pub(crate) struct Ui {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_daemon_permission_change(
-    client: Option<&crate::daemon_client::DaemonClient>,
+    daemon: Option<&MainDaemon>,
     active_session: Option<&SessionId>,
     main_owner: bool,
     previous_main: blora_policy::PermissionMode,
@@ -2557,18 +2582,32 @@ fn apply_daemon_permission_change(
     if main_owner {
         let previous = *permission;
         if let Some(active_session) = active_session {
-            let Some(client) = client else {
+            let Some(daemon) = daemon else {
                 *status = "权限切换失败：daemon 客户端不可用".to_owned();
                 return false;
             };
-            if let Err(error) = client.set_session_permission(
-                active_session.as_str(),
-                selected,
-                selected == blora_policy::PermissionMode::Yolo,
-            ) {
-                *status = format!("权限切换失败：{error}");
-                return false;
-            }
+            let target = active_session.clone();
+            daemon.spawn_background(move |client, tx| {
+                let result = client
+                    .set_session_permission(
+                        target.as_str(),
+                        selected,
+                        selected == blora_policy::PermissionMode::Yolo,
+                    )
+                    .map(|_| "权限已更新".to_owned())
+                    .map_err(|error| error.to_string());
+                let message = result.map_err(|error| format!("权限切换失败：{error}"));
+                let _ = tx.send(Reply::AsyncJob {
+                    tag: if message.is_ok() {
+                        "permission_ok"
+                    } else {
+                        "permission_err"
+                    },
+                    message,
+                    session: Some(target),
+                    payload: Some(serde_json::json!({ "mode": selected.as_str() })),
+                });
+            });
         }
         *permission = selected;
         *status =
@@ -2588,25 +2627,38 @@ fn apply_daemon_permission_change(
             *status = "侧聊会话不可用，权限切换失败".to_owned();
             return false;
         };
-        let Some(client) = client else {
+        let Some(daemon) = daemon else {
             *status = "侧聊权限切换失败：daemon 客户端不可用".to_owned();
             return false;
         };
-        if let Err(error) = client.set_session_permission(
-            chat_id.as_str(),
-            selected,
-            selected == blora_policy::PermissionMode::Yolo,
-        ) {
-            *status = format!("侧聊权限切换失败：{error}");
-            return false;
-        }
+        daemon.spawn_background(move |client, tx| {
+            let result = client
+                .set_session_permission(
+                    chat_id.as_str(),
+                    selected,
+                    selected == blora_policy::PermissionMode::Yolo,
+                )
+                .map(|_| "权限已更新".to_owned())
+                .map_err(|error| error.to_string());
+            let message = result.map_err(|error| format!("侧聊权限切换失败：{error}"));
+            let _ = tx.send(Reply::AsyncJob {
+                tag: if message.is_ok() {
+                    "permission_ok"
+                } else {
+                    "permission_err"
+                },
+                message,
+                session: Some(chat_id.clone()),
+                payload: Some(serde_json::json!({ "mode": selected.as_str() })),
+            });
+        });
         *status = crate::traffic_controls::commit_side_mode(previous, selected, *permission, right);
         false
     }
 }
 
 fn apply_daemon_picker_permission(
-    client: &crate::daemon_client::DaemonClient,
+    daemon: &MainDaemon,
     active_session: Option<&SessionId>,
     main_owner: bool,
     input: crate::traffic_controls::PickerInput<'_>,
@@ -2624,7 +2676,7 @@ fn apply_daemon_picker_permission(
         return false;
     };
     apply_daemon_permission_change(
-        Some(client),
+        Some(daemon),
         active_session,
         main_owner,
         *permission,
@@ -2694,16 +2746,27 @@ fn commit_daemon_routing(
         return Err("侧聊会话不可用，模型路由切换失败".to_owned());
     };
     let chat_id = chat.id.clone();
-    if let Err(error) = daemon
-        .client
-        .set_session_routing(chat_id.as_str(), &provider, &model)
-    {
-        *status = format!("侧聊模型路由切换失败：{error}");
-        return Err(error.to_string());
-    }
     if let Some(chat) = right.chat.as_mut().filter(|chat| chat.id == chat_id) {
         chat.set_route(model.clone(), provider.clone());
     }
+    let route_provider = provider.clone();
+    let route_model = model.clone();
+    daemon.spawn_background(move |client, tx| {
+        let result = client
+            .set_session_routing(chat_id.as_str(), &route_provider, &route_model)
+            .map(|_| ())
+            .map_err(|error| format!("侧聊模型路由切换失败：{error}"));
+        let _ = tx.send(Reply::AsyncJob {
+            tag: if result.is_ok() {
+                "side_route_ok"
+            } else {
+                "side_route_err"
+            },
+            message: result.map(|()| "侧聊路由已更新".to_owned()),
+            session: Some(chat_id),
+            payload: Some(serde_json::json!({ "provider": route_provider, "model": route_model })),
+        });
+    });
     *status = format!(
         "侧聊已切换为 {} / {}",
         crate::view::pretty_route_id(&provider),
@@ -2933,6 +2996,7 @@ impl Ui {
                         workspace_default,
                     } = *update;
                     self.workspace_default = workspace_default;
+                    self.switching = false;
                     let target = list
                         .as_ref()
                         .and_then(|rows| rows.iter().position(|row| row.id == active))
@@ -3032,6 +3096,64 @@ impl Ui {
                         *notice = Some(format!("未确认发送 · {id}\n{prompt}"));
                     }
                 }
+                Ok(Reply::AsyncJob {
+                    tag,
+                    message,
+                    session,
+                    payload,
+                }) => match (tag, message) {
+                    ("permission_ok", Ok(_)) => {}
+                    ("permission_ok", Err(error)) | ("permission_err", Err(error)) => {
+                        *status = error;
+                        changed = true;
+                    }
+                    ("side_route_ok", Ok(_)) => {
+                        if let (Some(sid), Some(model)) = (
+                            session,
+                            payload
+                                .as_ref()
+                                .and_then(|p| p.get("model"))
+                                .and_then(|v| v.as_str()),
+                        ) {
+                            if let Some(chat) = right.chat.as_mut().filter(|chat| chat.id == sid) {
+                                if let Some(provider) = payload
+                                    .as_ref()
+                                    .and_then(|p| p.get("provider"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    chat.set_route(model.to_owned(), provider.to_owned());
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+                    ("side_chat_created", Ok(id)) => {
+                        match SessionId::parse(&id) {
+                            Ok(sid) => {
+                                let workspace_path = payload
+                                    .as_ref()
+                                    .and_then(|p| p.get("workspace"))
+                                    .and_then(|v| v.as_str())
+                                    .map(std::path::PathBuf::from)
+                                    .unwrap_or_else(|| {
+                                        active_session_workspace(sessions, self.active.as_ref())
+                                    });
+                                right.finish_daemon_chat_created(sid, &workspace_path);
+                            }
+                            Err(error) => right.set_daemon_chat_error(error.to_string()),
+                        }
+                        changed = true;
+                    }
+                    ("side_chat_created", Err(error)) => {
+                        right.set_daemon_chat_error(error);
+                        changed = true;
+                    }
+                    (_, Err(error)) => {
+                        *status = error;
+                        changed = true;
+                    }
+                    _ => {}
+                },
                 Ok(Reply::Status(message)) => {
                     changed = true;
                     if right.editor_focused() {
@@ -3039,6 +3161,7 @@ impl Ui {
                     }
                     *status = message;
                     self.switching = false;
+                    self.browsing = false;
                 }
                 Ok(Reply::CrewRouted(model_id, result)) => {
                     changed = true;
@@ -3223,6 +3346,8 @@ impl Ui {
                     changed = true;
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         self.git.finish(git_dialog, git_status, *result, status);
+                    } else {
+                        self.git.discard_stale_reply();
                     }
                 }
                 Ok(Reply::GitIndicator(id, info)) => {
@@ -3375,6 +3500,60 @@ impl Ui {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn poll_side_chat_open(
+        &mut self,
+        daemon: &MainDaemon,
+        right: &mut crate::right_panel::RightPanel,
+        sessions: &[SessionSummary],
+    ) {
+        if right.take_daemon_chat_open_request() {
+            let workspace = active_session_workspace(sessions, self.active.as_ref());
+            let workspace_path = workspace.display().to_string();
+            daemon.spawn_background(move |client, tx| {
+                let result = client
+                    .create_side_session(&workspace_path)
+                    .map_err(|error| format!("无法创建侧聊会话：{error}"));
+                match result {
+                    Ok(value) => {
+                        let id = value
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .ok_or_else(|| "daemon 未返回侧聊会话 ID".to_owned());
+                        match id {
+                            Ok(id) => {
+                                let _ = tx.send(Reply::AsyncJob {
+                                    tag: "side_chat_created",
+                                    message: Ok(id),
+                                    session: None,
+                                    payload: Some(serde_json::json!({
+                                        "workspace": workspace.display().to_string()
+                                    })),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.send(Reply::AsyncJob {
+                                    tag: "side_chat_created",
+                                    message: Err(error),
+                                    session: None,
+                                    payload: None,
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Reply::AsyncJob {
+                            tag: "side_chat_created",
+                            message: Err(error),
+                            session: None,
+                            payload: None,
+                        });
+                    }
+                }
+            });
+        }
+    }
+
     pub fn event(
         &mut self,
         daemon: &MainDaemon,
@@ -3409,7 +3588,6 @@ impl Ui {
         let quit = crate::global_quit(&event);
         if !quit
             && !self.confirm_exit
-            && !self.switching
             && question.is_none()
             && let Some(close) = crate::mcp_dialog_actions::handle_event(
                 dialogs.top_dialog,
@@ -3461,7 +3639,7 @@ impl Ui {
             }
             return;
         }
-        if !quit && !self.confirm_exit && !self.switching && question.is_none() {
+        if !quit && !self.confirm_exit && question.is_none() {
             let side_chat = right.chat.as_ref().map(|chat| (&chat.id, &chat.projection));
             if route_tool_event(
                 &event,
@@ -3474,6 +3652,37 @@ impl Ui {
                     detail: &mut *dialogs.tool_detail_dialog,
                 },
             ) {
+                return;
+            }
+        }
+        if let Event::Mouse(mouse) = &event
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && !quit
+            && !self.confirm_exit
+        {
+            let raw_hit = hits.hit(mouse.column, mouse.row);
+            if question.is_none()
+                && dialogs.top_dialog.is_none()
+                && raw_hit == Some(Hit::TranscriptJumpBottom)
+            {
+                *scroll = 0;
+                return;
+            }
+            if let Some(Hit::Image(target)) = raw_hit.clone()
+                && question.is_none()
+                && dialogs.top_dialog.is_none()
+            {
+                if target.kind == crate::view::ImageKind::Video {
+                    match crate::video::open_external(&target.path) {
+                        Ok(()) => *status = format!("正在打开视频：{}", target.label),
+                        Err(error) => *status = error,
+                    }
+                } else {
+                    *dialogs.image_zoom = Some(crate::view::ImageZoomDialog::new(target));
+                    dialogs
+                        .dialog_stack
+                        .activate(crate::dialogs::DialogId::ImageZoom);
+                }
                 return;
             }
         }
@@ -3508,7 +3717,7 @@ impl Ui {
             }
             return;
         }
-        if !quit && !self.confirm_exit && !self.switching && question.is_none() {
+        if !quit && !self.confirm_exit && question.is_none() {
             let hit_for_dialog = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                     hits.hit(mouse.column, mouse.row)
@@ -4226,7 +4435,7 @@ impl Ui {
                     if settings_permission != previous_effective {
                         self.apply_permission_result(
                             apply_daemon_permission_change(
-                                Some(&daemon.client),
+                                Some(daemon),
                                 self.active.as_ref(),
                                 main_owner,
                                 previous_permission,
@@ -4287,7 +4496,7 @@ impl Ui {
                     if settings_permission != previous_effective {
                         self.apply_permission_result(
                             apply_daemon_permission_change(
-                                Some(&daemon.client),
+                                Some(daemon),
                                 self.active.as_ref(),
                                 main_owner,
                                 previous_permission,
@@ -4337,7 +4546,7 @@ impl Ui {
                 };
                 self.apply_permission_result(
                     apply_daemon_picker_permission(
-                        &daemon.client,
+                        daemon,
                         self.active.as_ref(),
                         main_owner,
                         input,
@@ -4717,12 +4926,7 @@ impl Ui {
                 }
             }
         }
-        if !quit
-            && !self.confirm_exit
-            && !self.switching
-            && question.is_none()
-            && git_dialog.is_some()
-        {
+        if !quit && !self.confirm_exit && question.is_none() && git_dialog.is_some() {
             let hit = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                     hits.hit(mouse.column, mouse.row)
@@ -4740,7 +4944,6 @@ impl Ui {
             return;
         }
         if !quit
-            && !self.switching
             && question.is_none()
             && !self.confirm_exit
             && context.is_none()
@@ -4838,7 +5041,7 @@ impl Ui {
                     let next = previous.cycle();
                     self.apply_permission_result(
                         apply_daemon_permission_change(
-                            Some(&daemon.client),
+                            Some(daemon),
                             self.active.as_ref(),
                             true,
                             previous,
@@ -5042,6 +5245,24 @@ impl Ui {
             }
             return;
         }
+        let mut slash_menu_submit = false;
+        if let Some(Hit::Slash(index)) = &hit {
+            let slash_hits = crate::slash::matches(input);
+            crate::slash::select_pointer(slash_selected, *index, slash_hits.len());
+            match crate::slash::pointer_action(&slash_hits, *index, self.active.is_some()) {
+                crate::slash::PointerAction::Complete(command) => {
+                    *input = crate::slash::complete(command);
+                    *slash_selected = 0;
+                    return;
+                }
+                crate::slash::PointerAction::Execute(command) => {
+                    *input = command;
+                    *slash_selected = 0;
+                    slash_menu_submit = true;
+                }
+                crate::slash::PointerAction::Ignore => return,
+            }
+        }
         let id = self.active.clone();
         let code = key.map(|key| key.code);
         let open_picker = || {
@@ -5059,17 +5280,36 @@ impl Ui {
             } else {
                 Some(Command::Exit("continue"))
             }
-        } else if self.switching {
-            return;
         } else if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
             use crate::question::QuestionAction;
             let action = match hit {
-                Some(Hit::QuestionOption(q, option)) => {
+                Some(Hit::TrafficClose) => QuestionAction::Dismiss,
+                Some(Hit::TrafficMinimize) => {
+                    crate::traffic_controls::apply_window_action(
+                        crate::traffic_controls::WindowAction::Minimize,
+                        &mut form.minimized,
+                        &mut form.fullscreen,
+                    );
+                    QuestionAction::None
+                }
+                Some(Hit::TrafficOpenBrowser) => {
+                    crate::traffic_controls::apply_window_action(
+                        crate::traffic_controls::WindowAction::ToggleFullscreen,
+                        &mut form.minimized,
+                        &mut form.fullscreen,
+                    );
+                    QuestionAction::None
+                }
+                Some(Hit::QuestionOption(q, option)) if !form.minimized => {
                     form.click_option(q, option);
                     QuestionAction::None
                 }
-                Some(Hit::QuestionTab(tab)) => {
+                Some(Hit::QuestionTab(tab)) if !form.minimized => {
                     form.click_tab(tab);
+                    QuestionAction::None
+                }
+                Some(Hit::QuestionRow(row)) if !form.minimized => {
+                    form.click_row(row, workspace);
                     QuestionAction::None
                 }
                 _ => match &event {
@@ -5077,7 +5317,17 @@ impl Ui {
                         form.paste(text);
                         QuestionAction::None
                     }
-                    _ => code.map_or(QuestionAction::None, |code| form.on_key(code, workspace)),
+                    _ => code.map_or(QuestionAction::None, |code| {
+                        if form.minimized {
+                            if code == KeyCode::Esc {
+                                QuestionAction::Dismiss
+                            } else {
+                                QuestionAction::None
+                            }
+                        } else {
+                            form.on_key(code, workspace)
+                        }
+                    }),
                 },
             };
             match action {
@@ -5228,6 +5478,14 @@ impl Ui {
                 return;
             }
             match (code, hit) {
+                (_, Some(Hit::Allow | Hit::Hint(HintAction::Allow))) => id
+                    .clone()
+                    .zip(self.approvals.first())
+                    .map(|(id, approval)| Command::Approval(id, approval.id.to_string(), true)),
+                (_, Some(Hit::Deny | Hit::Hint(HintAction::Deny))) => id
+                    .clone()
+                    .zip(self.approvals.first())
+                    .map(|(id, approval)| Command::Approval(id, approval.id.to_string(), false)),
                 (_, Some(Hit::SidebarSession(row))) => {
                     *dialogs.settings_dialog = None;
                     sessions.get(row).map(|row| Command::Select(row.id.clone()))
@@ -5476,17 +5734,6 @@ impl Ui {
                     *menu = Some(mode_menu(projection));
                     None
                 }
-                (_, Some(Hit::Allow | Hit::Deny)) => {
-                    id.clone()
-                        .zip(self.approvals.first())
-                        .map(|(id, approval)| {
-                            Command::Approval(
-                                id,
-                                approval.id.to_string(),
-                                matches!(hits_for_event(hits, &event), Some(Hit::Allow)),
-                            )
-                        })
-                }
                 (Some(KeyCode::Char(ch @ ('y' | 'n'))), _)
                     if input.is_empty() && !self.approvals.is_empty() =>
                 {
@@ -5516,7 +5763,10 @@ impl Ui {
                     sidebar.set_drawer(MobileDrawer::None);
                     None
                 }
-                (Some(KeyCode::Enter), _) if input.starts_with('/') => {
+                (Some(KeyCode::Enter), _) | (None, _)
+                    if slash_menu_submit
+                        || (code == Some(KeyCode::Enter) && input.starts_with('/')) =>
+                {
                     let mut command = input.clone();
                     if crate::slash::is_open(&command) {
                         let hits = crate::slash::matches(&command);
@@ -5550,7 +5800,7 @@ impl Ui {
                             crate::slash_commands::PermissionCommandPlan::Set(next) => {
                                 self.apply_permission_result(
                                     apply_daemon_permission_change(
-                                        Some(&daemon.client),
+                                        Some(daemon),
                                         self.active.as_ref(),
                                         main_owner,
                                         *permission,
@@ -5622,7 +5872,7 @@ impl Ui {
                             if settings_permission != previous_effective {
                                 self.apply_permission_result(
                                     apply_daemon_permission_change(
-                                        Some(&daemon.client),
+                                        Some(daemon),
                                         self.active.as_ref(),
                                         main_owner,
                                         previous_permission,
@@ -6037,17 +6287,6 @@ impl Ui {
                 Err(error) => *status = error,
             }
         }
-    }
-}
-
-fn hits_for_event(
-    hits: &crate::view::HitMap,
-    event: &crossterm::event::Event,
-) -> Option<crate::view::Hit> {
-    if let crossterm::event::Event::Mouse(mouse) = event {
-        hits.hit(mouse.column, mouse.row)
-    } else {
-        None
     }
 }
 
@@ -6468,8 +6707,19 @@ mod tool_event_tests {
         let mut status = String::new();
         let session = SessionId::generate();
 
+        let inbox = WorkerInbox::new();
+        let pump = crate::event_pump::EventPump::new();
+        let (tx, rx) = mpsc::channel();
+        let daemon = MainDaemon {
+            client: client.clone(),
+            commands: CommandSender(Arc::clone(&inbox)),
+            replies: rx,
+            reply_tx: tx,
+            wake: pump.wake_sender(),
+        };
+
         assert!(apply_daemon_permission_change(
-            Some(&client),
+            Some(&daemon),
             Some(&session),
             true,
             Ask,
@@ -6482,9 +6732,16 @@ mod tool_event_tests {
             &mut status,
         ));
         assert_eq!(permission, Plan);
+        assert!(matches!(
+            daemon.replies.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Reply::AsyncJob {
+                tag: "permission_ok",
+                ..
+            }
+        ));
 
         assert!(!apply_daemon_permission_change(
-            Some(&client),
+            Some(&daemon),
             Some(&session),
             false,
             Plan,
@@ -6498,6 +6755,13 @@ mod tool_event_tests {
         ));
         assert_eq!(permission, Plan);
         assert_eq!(panel.control_chat().unwrap().permission(Plan), Yolo);
+        assert!(matches!(
+            daemon.replies.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Reply::AsyncJob {
+                tag: "permission_ok",
+                ..
+            }
+        ));
         assert!(!apply_daemon_permission_change(
             None,
             Some(&session),
@@ -6514,8 +6778,16 @@ mod tool_event_tests {
         assert_eq!(permission, Plan);
 
         let paths = server.join().unwrap();
-        assert!(paths[1].contains(&format!("/api/sessions/{session}/permission")));
-        assert!(paths[2].contains(&format!("/api/sessions/{side_id}/permission")));
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains(&format!("/api/sessions/{session}/permission")))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains(&format!("/api/sessions/{side_id}/permission")))
+        );
     }
 
     #[test]
@@ -6585,12 +6857,13 @@ mod daemon_project_pointer_tests {
         });
         let client = crate::daemon_client::DaemonClient::connect(endpoint).unwrap();
         let (reply_tx, replies) = std::sync::mpsc::channel();
-        // Keep the sender alive for the duration of the test.
-        std::mem::forget(reply_tx);
+        let pump = crate::event_pump::EventPump::new();
         MainDaemon {
             client,
             commands: CommandSender(WorkerInbox::new()),
             replies,
+            reply_tx,
+            wake: pump.wake_sender(),
         }
     }
 
@@ -7160,4 +7433,265 @@ mod daemon_project_pointer_tests {
         ));
         assert!(image_zoom.is_some());
     }
+
+    struct DaemonTestUi {
+        daemon: MainDaemon,
+        permissions: NoopPreferences,
+        ui: Ui,
+        input: String,
+        status: String,
+        notice: Option<String>,
+        scroll: usize,
+        sidebar: crate::view::SidebarState,
+        picker: Option<crate::session_picker::SessionPicker>,
+        coordinator: crate::session_picker::PickerCoordinator,
+        sessions: Vec<SessionSummary>,
+        menu: Option<crate::view::ModeMenu>,
+        question: Option<crate::question::QuestionForm>,
+        permission: blora_policy::PermissionMode,
+        confirmed_permission: blora_policy::PermissionMode,
+        right: crate::right_panel::RightPanel,
+        context: Option<crate::view::ContextDialog>,
+        git_dialog: Option<crate::view::GitDialog>,
+        slash_selected: usize,
+        stack: DialogStack,
+        project_picker: Option<ProjectPicker>,
+        folder_picker: Option<crate::view::FolderPicker>,
+        mcp_dialog: Option<crate::view::McpDialog>,
+        settings_dialog: Option<crate::view::SettingsDialog>,
+        provider_dialog: Option<crate::view::ProviderDialog>,
+        add_dialog: Option<crate::view::AddProviderDialog>,
+        provider_jobs: crate::provider_jobs::ProviderJobs,
+        theme_dialog: Option<crate::view::ThemeDialog>,
+        connect_dialog: Option<crate::view::ConnectDialog>,
+        permission_dialog: Option<crate::view::PermissionDialog>,
+        harness_dialog: Option<crate::view::HarnessDialog>,
+        tool_dialog: Option<crate::view::ToolDialog>,
+        tool_detail_dialog: Option<crate::view::ToolDetailDialog>,
+        onboarding: Option<crate::onboarding::Onboarding>,
+        image_zoom: Option<crate::view::ImageZoomDialog>,
+        reduce_motion: bool,
+        message_roles: bool,
+        hide_tools: bool,
+        model: String,
+        provider: String,
+        search: Option<String>,
+    }
+
+    impl DaemonTestUi {
+        fn new(active: Option<SessionId>) -> Self {
+            let sessions = active
+                .clone()
+                .map(|id| vec![session(id, "/workspace/project")])
+                .unwrap_or_default();
+            let mut ui = Ui::default();
+            ui.active = active;
+            Self {
+                daemon: fake_daemon(),
+                permissions: NoopPreferences,
+                ui,
+                input: String::new(),
+                status: String::new(),
+                notice: None,
+                scroll: 0,
+                sidebar: crate::view::SidebarState::default(),
+                picker: None,
+                coordinator: crate::session_picker::PickerCoordinator::new(2),
+                sessions,
+                menu: None,
+                question: None,
+                permission: blora_policy::PermissionMode::Ask,
+                confirmed_permission: blora_policy::PermissionMode::Ask,
+                right: crate::right_panel::RightPanel::default(),
+                context: None,
+                git_dialog: None,
+                slash_selected: 0,
+                stack: DialogStack::default(),
+                project_picker: None,
+                folder_picker: None,
+                mcp_dialog: None,
+                settings_dialog: None,
+                provider_dialog: None,
+                add_dialog: None,
+                provider_jobs: crate::provider_jobs::ProviderJobs::default(),
+                theme_dialog: None,
+                connect_dialog: None,
+                permission_dialog: None,
+                harness_dialog: None,
+                tool_dialog: None,
+                tool_detail_dialog: None,
+                onboarding: None,
+                image_zoom: None,
+                reduce_motion: false,
+                message_roles: true,
+                hide_tools: false,
+                model: String::new(),
+                provider: String::new(),
+                search: None,
+            }
+        }
+
+        fn send(&mut self, event: Event, hits: &HitMap) {
+            let workspace = std::path::Path::new("/workspace/project");
+            let this = &mut *self;
+            std::thread::scope(|scope| {
+                this.ui.event(
+                    &this.daemon,
+                    event,
+                    hits,
+                    &mut this.input,
+                    &mut this.status,
+                    &mut this.notice,
+                    &mut this.scroll,
+                    &mut this.sidebar,
+                    &mut this.picker,
+                    &this.coordinator,
+                    &this.sessions,
+                    &mut this.menu,
+                    None,
+                    &mut this.question,
+                    workspace,
+                    &mut this.permission,
+                    &mut this.right,
+                    &mut this.context,
+                    &mut this.git_dialog,
+                    &mut this.slash_selected,
+                    DaemonDialogTargets {
+                        top_dialog: this.stack.top(),
+                        dialog_stack: &mut this.stack,
+                        mcp_dialog: &mut this.mcp_dialog,
+                        settings_dialog: &mut this.settings_dialog,
+                        provider_dialog: &mut this.provider_dialog,
+                        add_dialog: &mut this.add_dialog,
+                        provider_jobs: &mut this.provider_jobs,
+                        scope,
+                        theme_dialog: &mut this.theme_dialog,
+                        connect_dialog: &mut this.connect_dialog,
+                        permission_dialog: &mut this.permission_dialog,
+                        confirmed_permission: &mut this.confirmed_permission,
+                        harness_dialog: &mut this.harness_dialog,
+                        project_picker: &mut this.project_picker,
+                        folder_picker: &mut this.folder_picker,
+                        tool_dialog: &mut this.tool_dialog,
+                        tool_detail_dialog: &mut this.tool_detail_dialog,
+                        onboarding: &mut this.onboarding,
+                        image_zoom: &mut this.image_zoom,
+                        logged_in: false,
+                        display_preferences: &this.permissions,
+                        reduce_motion: &mut this.reduce_motion,
+                        message_roles: &mut this.message_roles,
+                        hide_tools: &mut this.hide_tools,
+                        model: &mut this.model,
+                        provider: &mut this.provider,
+                        search: &mut this.search,
+                    },
+                );
+            });
+        }
+
+        fn click(&mut self, hits: &HitMap, column: u16, row: u16) {
+            self.send(left_down(column, row), hits);
+        }
+
+        fn queued_commands(&self) -> Vec<Command> {
+            self.daemon.commands.0.lock().commands.drain(..).collect()
+        }
+    }
+
+    #[test]
+    fn transcript_jump_bottom_click_scrolls_to_latest_in_daemon_tui() {
+        let mut t = DaemonTestUi::new(Some(SessionId::generate()));
+        let mut hits = HitMap::default();
+        hits.transcript_jump_bottom = Some(Rect::new(10, 8, 4, 1));
+        t.scroll = 42;
+        t.click(&hits, 11, 8);
+        assert_eq!(t.scroll, 0);
+    }
+
+    #[test]
+    fn slash_menu_click_executes_in_daemon_tui() {
+        let mut t = DaemonTestUi::new(Some(SessionId::generate()));
+        t.input = "/sett".to_owned();
+        let matches = crate::slash::matches(&t.input);
+        let index = matches
+            .iter()
+            .position(|command| command.name == "settings")
+            .expect("settings command is offered");
+        let mut hits = HitMap::default();
+        hits.slash_open = true;
+        hits.slash_rows.push((Rect::new(2, 10, 20, 1), index));
+        t.click(&hits, 3, 10);
+        assert!(
+            t.settings_dialog.is_some(),
+            "clicking the slash row must open settings; status: {}",
+            t.status
+        );
+        assert_eq!(t.stack.top(), Some(DialogId::Settings));
+    }
+
+    #[test]
+    fn approval_buttons_click_dispatches_in_daemon_tui() {
+        let active = SessionId::generate();
+        let mut t = DaemonTestUi::new(Some(active.clone()));
+        let approval_id = blora_types::ApprovalId::generate();
+        t.ui.approvals = vec![crate::approval_backend::ApprovalSummary {
+            id: approval_id.clone(),
+            session_id: active.clone(),
+            summary: "run".to_owned(),
+            status: "pending".to_owned(),
+        }];
+        let mut hits = HitMap::default();
+        hits.hints
+            .push((Rect::new(4, 20, 8, 1), crate::view::HintAction::Allow));
+        hits.deny = Some(Rect::new(14, 20, 8, 1));
+        t.click(&hits, 5, 20);
+        let commands = t.queued_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            Command::Approval(id, got, allow) => {
+                assert_eq!(id, &active);
+                assert_eq!(got, approval_id.as_str());
+                assert!(*allow);
+            }
+            _ => panic!("expected approval command"),
+        }
+        t.click(&hits, 15, 20);
+        let commands = t.queued_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            Command::Approval(id, got, allow) => {
+                assert_eq!(id, &active);
+                assert_eq!(got, approval_id.as_str());
+                assert!(!*allow);
+            }
+            _ => panic!("expected approval command"),
+        }
+    }
+
+    #[test]
+    fn local_controls_stay_clickable_while_switching_sessions() {
+        let mut t = DaemonTestUi::new(Some(SessionId::generate()));
+        t.ui.switching = true;
+        let mut hits = HitMap::default();
+        hits.sidebar_rows
+            .push((Rect::new(2, 4, 10, 1), crate::view::Hit::SidebarSettings));
+        t.click(&hits, 3, 4);
+        assert!(
+            t.settings_dialog.is_some(),
+            "settings must open during a session switch; status: {}",
+            t.status
+        );
+    }
+}
+
+fn active_session_workspace(
+    sessions: &[SessionSummary],
+    active: Option<&SessionId>,
+) -> std::path::PathBuf {
+    active
+        .and_then(|id| sessions.iter().find(|row| &row.id == id))
+        .map(|row| std::path::PathBuf::from(&row.workspace_path))
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        })
 }

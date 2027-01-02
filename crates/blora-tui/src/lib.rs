@@ -171,10 +171,14 @@ fn run_main(
     connect_wizard::set_connector_wake(background_wake_sender.clone());
     channels_wizard::set_channels_wake(background_wake_sender.clone());
     // CrewRouter account state drives the default provider and identity label.
+    let cached_preferences: Option<display_preferences::CachedDisplayPreferences> = client
+        .as_ref()
+        .map(|client| display_preferences::CachedDisplayPreferences::from_client(client.clone()));
     let preferences: &dyn display_preferences::DisplayPreferencesBackend =
-        match (runtime, client.as_ref()) {
-            (Some(runtime), None) => runtime,
-            (None, Some(client)) => client,
+        match (runtime, cached_preferences.as_ref(), client.as_ref()) {
+            (Some(runtime), _, _) => runtime,
+            (None, Some(cached), _) => cached,
+            (None, None, Some(client)) => client,
             _ => unreachable!("exactly one TUI backend is required"),
         };
     let mut reduce_motion = preferences.reduce_motion().unwrap_or(false);
@@ -346,8 +350,10 @@ fn run_main(
         let mut next_update_check = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let mut last_announced_update: Option<String> = None;
         let mut needs_redraw = true;
-        let frame_interval = Duration::from_millis(16);
-        let mut last_draw_at = Instant::now() - frame_interval;
+        let ui_frame_interval = Duration::from_millis(16);
+        let stream_frame_interval = Duration::from_millis(66);
+        let mut current_frame_interval;
+        let mut last_draw_at = Instant::now() - ui_frame_interval;
         if let Some(daemon) = &daemon {
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
@@ -468,6 +474,7 @@ fn run_main(
                     &mut provider_override,
                     &mut model_override,
                 );
+                daemon_ui.poll_side_chat_open(daemon, &mut right_panel, &sessions);
                 if drained.exit {
                     break Ok(());
                 }
@@ -1169,13 +1176,22 @@ fn run_main(
                 animation_now,
                 reduce_motion,
             );
-            let animating = dialog_visuals.active(animation_now)
+            let stream_animating = !reduce_motion
+                && (transcript_cache.reveal_active(animation_now)
+                    || presentation.running
+                    || right_panel.chat.as_ref().is_some_and(|chat| chat.running));
+            content_animation.set_suppress_cell_transitions(stream_animating);
+            let ui_animating = dialog_visuals.active(animation_now)
                 || scroll_animation.active(animation_now)
                 || drawer_animation.active(animation_now)
                 || right_panel.motion_active(animation_now)
-                || content_animation.active(animation_now)
-                || transcript_cache.reveal_active(animation_now)
+                || (!stream_animating && content_animation.active(animation_now))
                 || terminal_color_animating;
+            current_frame_interval = if ui_animating || !stream_animating {
+                ui_frame_interval
+            } else {
+                stream_frame_interval
+            };
             let subagent_running = projection.is_some_and(|projection| {
                 projection
                     .subagents
@@ -1199,10 +1215,10 @@ fn run_main(
                 || session_picker
                     .as_ref()
                     .is_some_and(|picker| picker.searching);
-            if animating || active_work {
+            if ui_animating || active_work || transcript_cache.reveal_active(animation_now) {
                 needs_redraw = true;
             }
-            let draw_due = last_draw_at.elapsed() >= frame_interval;
+            let draw_due = last_draw_at.elapsed() >= current_frame_interval;
             if needs_redraw && draw_due {
                 media_sequences.extend(
                     transcript_cache.prepare_visible_transmits(media_inner_height, media_scroll),
@@ -1350,7 +1366,10 @@ fn run_main(
                 wait = wait.min(Duration::from_millis(50));
             }
             if needs_redraw {
-                wait = wait.min(frame_interval.saturating_sub(last_draw_at.elapsed()));
+                let remaining = current_frame_interval.saturating_sub(last_draw_at.elapsed());
+                if !remaining.is_zero() {
+                    wait = remaining;
+                }
             }
             let wake = match event_pump.recv_timeout(wait) {
                 Ok(wake) => wake,

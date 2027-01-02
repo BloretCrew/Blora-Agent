@@ -63,6 +63,43 @@ impl RightPanel {
         self.focused = true;
     }
 
+    pub(crate) fn open_daemon_chat_async_placeholder(&mut self) {
+        self.collapsed = false;
+        if !self.tabs.contains(&Tab::Chat) {
+            self.tabs.push(Tab::Chat);
+        }
+        self.active = Tab::Chat;
+        self.focused = true;
+        self.chat_error.clear();
+        self.chat_open_requested = true;
+        if self.chat.is_none() {
+            self.transitions
+                .start_page(self.reduce_motion, std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn take_daemon_chat_open_request(&mut self) -> bool {
+        std::mem::take(&mut self.chat_open_requested)
+    }
+
+    pub(crate) fn finish_daemon_chat_created(&mut self, id: SessionId, workspace: &Path) {
+        self.chat = Some(SideChat::new(id, workspace));
+        self.chat_projection_dirty = true;
+        self.chat_error.clear();
+        self.daemon_chat_request = None;
+        self.daemon_chat_synced = None;
+        self.daemon_chat_stream = None;
+        self.daemon_chat_dirty_sequence = 0;
+        self.daemon_chat_force_full = true;
+        self.daemon_chat_generation = self.daemon_chat_generation.wrapping_add(1);
+        self.daemon_chat_job = None;
+        self.activate_daemon_chat();
+    }
+
+    pub(crate) fn chat_open_pending(&self) -> bool {
+        self.chat_open_requested
+    }
+
     pub(crate) fn open_daemon_chat(
         &mut self,
         client: &DaemonClient,
@@ -146,9 +183,7 @@ impl RightPanel {
                 true
             }
             Some(Action::Tab(Tab::Chat)) => {
-                if let Err(error) = self.open_daemon_chat(client, workspace) {
-                    self.set_daemon_chat_error(error);
-                }
+                self.open_daemon_chat_async_placeholder();
                 true
             }
             Some(Action::Tab(Tab::Info)) if self.active != Tab::Files => {
